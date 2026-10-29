@@ -25,6 +25,8 @@
 | [`09-declarative-output/`](./09-declarative-output/) | JSON/manifest | manifest `capabilities:["output"]` + `output` 块 | **可用/已实现**：声明式把结果发到 MQTT/HTTP/UART/WS + HA Discovery，app.py 零输出代码（`ConfigurableSink`，活样本 yolo-detector） |
 | [`10-video-backends/`](./10-video-backends/) | Python | kit `FrameSource` ABC + GStreamer/FFmpeg/OpenCV | 第三方视频框架旁路拉 RTSP 取帧，与 kit 原生 `frames()` 对照（取舍：丢 RGA 硬件 letterbox） |
 | [`11-overlay-geometry/`](./11-overlay-geometry/) | Python | kit `frames()` + `kit.geometry` + v2 `geometry[]` | 在浏览器叠加层自由绘制骨骼、文字面板、折线图（不进码流） |
+| [`12-overlay-plugin/`](./12-overlay-plugin/) | Python + Web | kit v2 `geometry[]` + iframe / Web plugin | 沙箱浏览器叠加插件，自定义 Web Canvas 绘制与双向通信 |
+| [`13-rehab-posture-analysis/`](./13-rehab-posture-analysis/) | Python | kit `frames()` + `kit.geometry` + COCO-17 运动学分析 | 复健姿态分析：关节角度量化、代偿动作防抖判定与叠加层高亮看板 |
 
 建议阅读顺序：01 → 02 → 03（03 是"方案商自带流水线"的核心示例），04/05/06 按需。
 
