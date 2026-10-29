@@ -191,6 +191,14 @@ class _FakePoseModel:
         k = self.calls
         self.calls += 1
 
+        box_80 = np.zeros((1, 4 * REG_MAX, 80, 80), dtype=np.float32)
+        cls_80 = np.full((1, 1, 80, 80), 0.02, dtype=np.float32)
+        kpt_80 = np.zeros((1, N_KPT * 3, 80, 80), dtype=np.float32)
+
+        box_40 = np.zeros((1, 4 * REG_MAX, 40, 40), dtype=np.float32)
+        cls_40 = np.full((1, 1, 40, 40), 0.02, dtype=np.float32)
+        kpt_40 = np.zeros((1, N_KPT * 3, 40, 40), dtype=np.float32)
+
         box = np.zeros((1, 4 * REG_MAX, GRID, GRID), dtype=np.float32)
         cls = np.full((1, 1, GRID, GRID), 0.02, dtype=np.float32)
         kpt = np.zeros((1, N_KPT * 3, GRID, GRID), dtype=np.float32)
@@ -211,7 +219,7 @@ class _FakePoseModel:
                 kpt[0, j * 3 + 0, CELL_ROW, CELL_COL] = rx
                 kpt[0, j * 3 + 1, CELL_ROW, CELL_COL] = ry
                 kpt[0, j * 3 + 2, CELL_ROW, CELL_COL] = CONF_HI_RAW
-        return [box, cls, kpt]
+        return [box_80, cls_80, kpt_80, box_40, cls_40, kpt_40, box, cls, kpt]
 
     def release(self):
         self.released = True
