@@ -66,6 +66,9 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import queue
+import subprocess
+import threading
 import time
 
 from kit import config as kit_cfg
@@ -74,7 +77,7 @@ from kit.logic.tracker import Tracker, TrackerConfig
 from kit.runtime.postprocess import classify as clf
 from kit.runtime.postprocess.detect import postprocess as detect_post
 
-from logic import (BEHAVIOR_LABELS, SEX_LABELS, SEX_UNKNOWN, TEMPORAL_INPUT,
+from logic import (BEHAVIOR_EVENT_LABELS, BEHAVIOR_LABELS, SEX_LABELS, SEX_UNKNOWN, TEMPORAL_INPUT,
                    TEMPORAL_LABELS, TEMPORAL_PAD_VALUE, TEMPORAL_TILE,
                    BehaviorStateMachine, CaptureDecider, CaptureQuota,
                    PairFrameBuffer, ProximityWindow, SexVoter,
@@ -109,7 +112,7 @@ class CrayfishFightApp(App):
     # self.crop_roi_hw. NOT "hw-direct" (no cropper; frame.data is the
     # letterbox) -- see the module docstring.
     model_frame = "hw-roi"
-    model_dma_input = True  # detector DMA input and ROIs share this frame lease
+    model_dma_input = False  # FIX 2026-11-30: revert DMA lease path (behavior regression suspect)
     class_names = CRAYFISH_CLASSES
 
     # Fallbacks for the auto-bound config_schema keys (the manifest supplies
@@ -121,10 +124,13 @@ class CrayfishFightApp(App):
     sex_min_conf = 0.65
     sex_crop_pad = 0.10
     proximity_k = 1.2
-    proximity_window = 8
-    proximity_hits = 5
+    # FIX v7 (2026-11-30): <=3 s confirmation budget at ~2.9 fps. Trigger on
+    # 2 close frames of the last 4 (~0.7 s) instead of 5/8 (~1.7 s).
+    proximity_window = 4
+    proximity_hits = 2
     roi_pad = 0.15
-    behavior_streak = 3
+    # FIX v7: one confirming temporal verdict (weight 2) alone raises.
+    behavior_streak = 2
     behavior_release = 3
     behavior_min_conf = 0.5
     track_max_lost = 30
@@ -137,9 +143,17 @@ class CrayfishFightApp(App):
     capture_mode = "trigger"
     temporal_enabled = True
     max_pairs = 6
-    temporal_stride = 4
-    temporal_budget = 1
+    # FIX v7: run both active pairs every 2nd frame (was: 1 pair / 4 frames,
+    # which stretched two temporal passes over ~16 frames with 2-3 pairs).
+    temporal_stride = 2
+    temporal_budget = 2
     temporal_min_conf = 0.5
+    # v8: behavior-triggered recording (manifest group `record`)
+    record_enabled = True
+    record_max_seconds = 30
+    record_dir = "/userdata/crayfish-recordings"
+    record_fps = 5
+    record_width = 640
 
     def setup(self, config):
         """Build the stateful helpers from the already-bound params."""
@@ -166,6 +180,15 @@ class CrayfishFightApp(App):
         self._temporal_warned = False
         self._prev_pairs = set()
         self._capture_warned = False
+        self._recorder = BehaviorRecorder(
+            self, self.record_enabled, self.record_max_seconds,
+            self.record_dir, self.record_fps, self.record_width)
+        print(f"[crayfish-fight] record={self.record_enabled} "
+              f"max={self.record_max_seconds}s fps={self.record_fps} "
+              f"width={self.record_width} dir={self.record_dir} "
+              f"(max_active={RECORD_MAX_ACTIVE}, "
+              f"{RECORD_PER_MINUTE}/min, {RECORD_PER_DAY}/day, "
+              f"min_free={RECORD_MIN_FREE_MB}MB)", flush=True)
         print(f"[crayfish-fight] setup conf={self.conf} iou={self.iou} "
               f"max_animals={self.max_animals} "
               f"sex(vote={self.sex_vote_frames}, min_conf={self.sex_min_conf}) "
@@ -237,6 +260,11 @@ class CrayfishFightApp(App):
             new = self._tracker_config().clamp()
             self._tracker.cfg.max_lost_frames_center = new.max_lost_frames_center
             self._tracker.cfg.max_lost_frames_edge = new.max_lost_frames_edge
+        if changed & {"record_enabled", "record_max_seconds",
+                      "record_fps", "record_width"}:
+            self._recorder.update_cfg(self.record_enabled,
+                                      self.record_max_seconds,
+                                      self.record_fps, self.record_width)
         print(f"[crayfish-fight] hot-reload changed={sorted(changed)}", flush=True)
 
     # -- main loop --------------------------------------------------------- #
@@ -246,7 +274,7 @@ class CrayfishFightApp(App):
 
             # -- 1. detect ------------------------------------------------ #
             x = self.pre(frame)
-            outs = self.models[DET_ID].infer(x)
+            outs = self.models[DET_ID].infer(x.data)  # FIX 2026-11-30: core-v012 input path
             results = detect_post(outs, x.info, conf_thres=self.conf,
                                   iou_thres=self.iou,
                                   class_names=self.class_names)
@@ -307,9 +335,30 @@ class CrayfishFightApp(App):
                 # The single-frame verdict is the IMMEDIATE coarse screen: one
                 # vote, available on the very first triggered frame. Stage D
                 # below may add a heavier, slower, better-informed one.
-                ev = self._fsm.update(key, head["label"], head["confidence"], t)
-                if ev is not None:
-                    events.append(self._behavior_event(ev, key, ub, boxes))
+                # FIX v6 (2026-11-30): a FRESH confirming temporal verdict
+                # outranks the coarse screen. Feeding C's non-confirming vote
+                # here would zero the streak the temporal path is building,
+                # so "two temporal confirmations alone clear min_streak"
+                # (BehaviorStateMachine.update docstring) was unreachable
+                # whenever C consistently said `none` -- e.g. a static scene.
+                # Suppress only the redundant non-confirming C vote while a
+                # confirming temporal verdict is still fresh (<= 3 x stride
+                # scheduler frames, covering the round-robin gap between two
+                # temporal passes over the same pair). Confirming C votes and
+                # stale/abstaining temporal paths are untouched.
+                c_confirming = (head["label"] in BEHAVIOR_EVENT_LABELS
+                                and head["confidence"] >= float(self.behavior_min_conf))
+                tl = self._tlast.get(key)
+                t_fresh_confirming = (
+                    tl is not None
+                    and tl["label"] in BEHAVIOR_EVENT_LABELS
+                    and tl["confidence"] >= float(self.temporal_min_conf)
+                    and (self._tsched.frame - tl["frame"])
+                    <= 3 * max(1, int(self.temporal_stride)))
+                if c_confirming or not t_fresh_confirming:
+                    ev = self._fsm.update(key, head["label"], head["confidence"], t)
+                    if ev is not None:
+                        events.append(self._behavior_event(ev, key, ub, boxes))
                 # Same crop, no extra RGA pass: park it for the collage.
                 if self.temporal_enabled:
                     self._tbuf.push(key, roi, t)
@@ -370,8 +419,20 @@ class CrayfishFightApp(App):
             self._prev_pairs = set(triggered)
 
             # -- 6. emit -------------------------------------------------- #
+            for r in results:  # FIX 2026-11-30: frontend Fo() reads label/class_name, not cls_name
+                # v9: fold settled sex into display label (ASCII hyphen only)
+                if r.get("sex_settled") is True and r.get("sex") in ("male", "female"):
+                    r["label"] = "crayfish-" + r["sex"]
+                else:
+                    r.setdefault("label", r.get("cls_name", "crayfish"))
             events.extend(self._detection_event(r) for r in results)
             self.emit(events, t, results=results)
+
+            # -- 7. v8: behavior-triggered recording (non-blocking) ---- #
+            try:
+                self._recorder.handle(events, frame, t)
+            except Exception as e:
+                self._recorder.fail(e)
 
     # -- event builders (mechanical) --------------------------------------- #
     @staticmethod
@@ -552,6 +613,289 @@ class CrayfishFightApp(App):
                 self._capture_warned = True
                 print(f"[crayfish-fight] capture disabled for this run ({e})",
                       flush=True)
+
+    def finish(self) -> None:
+        """v8: finalize open recordings before the kit tears down."""
+        try:
+            self._recorder.close_all()
+        except Exception:
+            pass
+        super().finish()
+
+
+# -- v8 (2026-11-30): behavior-triggered recording ------------------------- #
+# RAISE ("start"/"change", label fight/harass) opens one segment per pair;
+# RELEASE ("end"), record_max_seconds or quota/disk guards close it. Stage A
+# (sex voting) and plain proximity (no RAISE) NEVER record. Frames come from
+# the proven full-frame crop_roi_hw path (square letterbox, same as _capture)
+# into a bounded queue; a daemon thread does the blocking pipe writes so the
+# inference loop never waits on ffmpeg. Busy queue => drop frame, never block.
+RECORD_MAX_ACTIVE = 1        # concurrent segments cap (CPU/disk guard)
+RECORD_PER_MINUTE = 6        # segment quota per minute
+RECORD_PER_DAY = 300         # segment quota per day
+RECORD_MIN_FREE_MB = 512     # stop recording below this /userdata free space
+RECORD_QUEUE = 3             # bounded frame queue (~0.6 s at 5 fps)
+RECORD_CLOSE_GRACE = 6.0     # ffmpeg flush window after EOF
+
+
+def _resolve_ffmpeg():
+    # v13 (0.1.7): bundled static ffmpeg (libx264) ships inside the package;
+    # fall back to the board-side copy, then to system ffmpeg as last resort.
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.path.join(here, "bin", "ffmpeg"), "/userdata/bin/ffmpeg"):
+        if not os.path.isfile(cand):
+            continue
+        if not os.access(cand, os.X_OK):
+            # installer may strip exec bits; self-heal (app runs as root)
+            try:
+                os.chmod(cand, 0o755)
+            except OSError:
+                continue
+        if os.access(cand, os.X_OK):
+            return cand
+    return "ffmpeg"
+
+
+FFMPEG_BIN = _resolve_ffmpeg()
+print(f"[crayfish-fight] ffmpeg={FFMPEG_BIN}", flush=True)
+
+
+class BehaviorRecorder:
+    """All failures are swallowed after one warning: recording must never
+    take the detector down (same contract as _capture)."""
+
+    def __init__(self, app, enabled, max_seconds, root, fps, width):
+        self.app = app
+        self.enabled = bool(enabled)
+        self.max_seconds = max(5, min(120, int(max_seconds)))
+        self.root = root or "/userdata/crayfish-recordings"
+        try:
+            os.makedirs(self.root, exist_ok=True)   # statvfs needs it to exist
+            try:
+                os.chmod(self.root, 0o755)  # v12: nginx needs world-readable dirs
+            except OSError:
+                pass
+        except Exception:
+            pass
+        self.fps = max(1, min(10, int(fps)))
+        self.width = max(320, min(960, int(width)))
+        self._segs = {}          # pair tuple -> active segment
+        self._closing = []       # segments waiting for ffmpeg to exit
+        self._minute = None
+        self._minute_n = 0
+        self._day = None
+        self._day_n = 0
+        self._last_feed = 0.0
+        self._last_disk = 0.0
+        self._disk_ok = True
+        self._warned = False
+        self._disk_warned = False
+        self._dropped = 0
+
+    def update_cfg(self, enabled, max_seconds, fps, width):
+        width = max(320, min(960, int(width)))
+        if width != self.width:      # geometry change: finalize open segments
+            for key in list(self._segs):
+                self._stop(key)
+        self.enabled = bool(enabled)
+        self.max_seconds = max(5, min(120, int(max_seconds)))
+        self.fps = max(1, min(10, int(fps)))
+        self.width = width
+        if not self.enabled:
+            for key in list(self._segs):
+                self._stop(key)
+
+    def fail(self, e):
+        self.enabled = False
+        self._warn(f"recording disabled for this run ({e})")
+
+    def _warn(self, msg):
+        if not self._warned:
+            self._warned = True
+            print(f"[crayfish-fight] {msg}", flush=True)
+
+    def _quota_ok(self, now):
+        minute = int(now // 60)
+        if minute != self._minute:
+            self._minute, self._minute_n = minute, 0
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
+        if day != self._day:
+            self._day, self._day_n = day, 0
+        return (self._minute_n < RECORD_PER_MINUTE
+                and self._day_n < RECORD_PER_DAY)
+
+    def _disk_check(self, now):
+        if now - self._last_disk < 30.0:
+            return self._disk_ok
+        self._last_disk = now
+        try:
+            st = os.statvfs(self.root)
+            free_mb = st.f_bavail * st.f_frsize / (1024 * 1024)
+            self._disk_ok = free_mb >= RECORD_MIN_FREE_MB
+            if not self._disk_ok and not self._disk_warned:
+                self._disk_warned = True
+                print(f"[crayfish-fight] recording paused: {self.root} "
+                      f"free {free_mb:.0f}MB < {RECORD_MIN_FREE_MB}MB",
+                      flush=True)
+        except Exception as e:
+            self._disk_ok = False
+            self._warn(f"record disk check failed ({e})")
+        return self._disk_ok
+
+    def _start(self, key, label, now):
+        if (not self.enabled or len(key) != 2 or key in self._segs
+                or len(self._segs) >= RECORD_MAX_ACTIVE
+                or not self._quota_ok(now) or not self._disk_check(now)):
+            return
+        try:
+            out_dir = os.path.join(self.root, label)  # v8.1: per-label folder
+            os.makedirs(out_dir, exist_ok=True)
+            try:
+                os.chmod(out_dir, 0o755)  # v12: nginx needs world-readable dirs
+            except OSError:
+                pass
+            stem = (f"{label}_{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}"
+                    f"_t{key[0]}-{key[1]}")
+            path = os.path.join(out_dir, stem + ".mp4")
+            w = self.width
+            proc = subprocess.Popen(
+                [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-nostdin",
+                 "-f", "rawvideo", "-pix_fmt", "rgb24",
+                 "-s", f"{w}x{w}", "-r", str(self.fps), "-i", "pipe:0",
+                 "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                 "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                 "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                 "-an", "-f", "mp4", path],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+            seg = {"proc": proc, "path": path, "label": label, "key": key,
+                   "t0": now, "q": queue.Queue(RECORD_QUEUE),
+                   "stop": threading.Event(), "done": False,
+                   "frames": 0, "w": w, "stop_at": None}
+            th = threading.Thread(target=self._writer, args=(seg,),
+                                  daemon=True)
+            seg["thread"] = th
+            th.start()
+            self._segs[key] = seg
+            self._minute_n += 1
+            self._day_n += 1
+            print(f"[crayfish-fight] record start {label} "
+                  f"t{key[0]}-{key[1]} -> {path}", flush=True)
+        except Exception as e:
+            self.fail(e)
+
+    def _stop(self, key):
+        seg = self._segs.pop(key, None)
+        if seg is None:
+            return
+        seg["stop_at"] = time.time()
+        seg["stop"].set()
+        self._closing.append(seg)
+
+    @staticmethod
+    def _writer(seg):
+        """Daemon thread: the ONLY place allowed to block on ffmpeg."""
+        proc = seg["proc"]
+        try:
+            while not seg["stop"].is_set():
+                try:
+                    item = seg["q"].get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                proc.stdin.write(item)
+                seg["frames"] += 1
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=RECORD_CLOSE_GRACE)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        seg["done"] = True
+
+    def _reap(self, now):
+        for seg in list(self._closing):
+            if seg["done"]:
+                self._closing.remove(seg)
+                try:
+                    size = os.path.getsize(seg["path"])
+                except Exception:
+                    size = -1
+                print(f"[crayfish-fight] record saved {seg['label']} "
+                      f"t{seg['key'][0]}-{seg['key'][1]} "
+                      f"frames={seg['frames']} bytes={size} dropped={self._dropped} "
+                      f"{seg['path']}", flush=True)
+            elif (seg["stop_at"] is not None
+                  and now - seg["stop_at"] > 20.0):
+                try:
+                    seg["proc"].kill()
+                except Exception:
+                    pass
+
+    def _feed(self, frame, now):
+        try:
+            full, _ = self.app.crop_roi_hw(frame, [0, 0, frame.w, frame.h],
+                                           self.width, 0.0)
+            if full.shape[0] != self.width or full.shape[1] != self.width:
+                return
+            data = full.tobytes()
+        except Exception as e:
+            self._warn(f"record frame crop failed ({e})")
+            return
+        for key, seg in list(self._segs.items()):
+            if seg["proc"].poll() is not None:
+                self._warn("ffmpeg exited early; segment dropped")
+                self._stop(key)
+                continue
+            try:
+                seg["q"].put_nowait(data)
+            except queue.Full:
+                self._dropped += 1   # busy encoder: drop, never block
+
+    def handle(self, events, frame, t):
+        """Called once per frame AFTER emit. Only behavior RAISE/RELEASE
+        transitions drive recording; detection/sex events are ignored."""
+        now = time.time()
+        for ev in events:
+            if ev.get("kind") != "behavior":
+                continue
+            phase = ev.get("phase")
+            key = tuple(ev.get("track_ids") or ())
+            if phase in ("start", "change"):
+                if ev.get("label") in ("fight", "harass"):
+                    if phase == "change":
+                        self._stop(key)   # label switch: new segment, new name
+                    self._start(key, ev["label"], now)
+            elif phase == "end":
+                self._stop(key)
+        for key, seg in list(self._segs.items()):
+            if now - seg["t0"] >= self.max_seconds:
+                self._stop(key)
+        self._reap(now)
+        if self._segs:
+            if not self._disk_check(now):
+                for key in list(self._segs):
+                    self._stop(key)
+            elif now - self._last_feed >= 1.0 / self.fps:
+                self._last_feed = now
+                self._feed(frame, now)
+
+    def close_all(self):
+        for key in list(self._segs):
+            self._stop(key)
+        deadline = time.time() + RECORD_CLOSE_GRACE + 2.0
+        for seg in list(self._closing):
+            th = seg.get("thread")
+            if th is not None:
+                th.join(timeout=max(0.1, deadline - time.time()))
+
 
 
 if __name__ == "__main__":
