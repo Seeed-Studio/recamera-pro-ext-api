@@ -1,5 +1,5 @@
 ---
-name: recamera-pysdk
+name: recamera-pro-py-dev
 description: "Develop and package reCamera Pro (RV1126B) Python SDK apps, including ONNX-to-RKNN conversion, dependency/API checks and controlled runtime tests; optionally upload, install and verify an app on a user-provided device."
 ---
 
@@ -296,4 +296,4 @@ commit, dirty status and file hashes; exported non-Git overrides have unknown
 commit/dirty status. API call and entry checks use AST only: dynamic exports are
 reported as unverified by the static checks; only the separate smoke helper
 executes trusted application code with a bounded lifetime. Run
-`uv run --frozen pytest skill/recamera-pysdk/tests` when maintaining this skill.
+`uv run --frozen pytest skill/recamera-pro-py-dev/tests` when maintaining this skill.
