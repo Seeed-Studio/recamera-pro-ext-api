@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rehabilitation posture overlay</title>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+</style>
+<canvas id="stage" aria-label="Live rehabilitation posture, joint angles and exercise feedback"></canvas>
+<script>
+(function () {
+  "use strict";
+  // App Center injects this port; no network, parent access or window messages.
+  const port = window.__overlayPort;
+  const canvas = document.getElementById("stage");
+  const ctx = canvas.getContext("2d");
+  const CHANNEL = "recamera.overlay.plugin";
+  const motion = matchMedia("(prefers-reduced-motion: reduce)");
+  let viewport = null, stream = null, space = "", dpr = 1;
+  let items = [], hud = {}, lastFrame = 0, staleTimer = 0, raf = 0, stopped = false;
+  let width = innerWidth, height = innerHeight;
+
+  function requestDraw() {
+    if (!raf && !stopped && !document.hidden) raf = requestAnimationFrame(draw);
+  }
+  function resize() {
+    width = Math.max(1, innerWidth);
+    height = Math.max(1, innerHeight);
+    const ratio = Math.max(1, Math.min(3, dpr));
+    const w = Math.round(width * ratio), h = Math.round(height * ratio);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w; canvas.height = h;
+    }
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    requestDraw();
+  }
+  function applyContext(data) {
+    const context = data.geometry && !Array.isArray(data.geometry) ? data.geometry : data;
+    const v = context.viewport;
+    if (v && [v.x, v.y, v.width, v.height].every(Number.isFinite) && v.width > 0 && v.height > 0) viewport = v;
+    if (context.stream) stream = context.stream;
+    space = context.coordinate_space || (stream && stream.coordinate_space) || space;
+    if (Number.isFinite(context.dpr) && context.dpr > 0) dpr = context.dpr;
+  }
+  function videoBox() {
+    return viewport || {x: 0, y: 0, width: width, height: height};
+  }
+  function screen(p, primitiveSpace) {
+    const v = videoBox();
+    let x = p[0], y = p[1];
+    if (String(primitiveSpace || space).startsWith("pixel_")) {
+      if (!stream || !(stream.width > 0 && stream.height > 0)) return null;
+      x /= stream.width; y /= stream.height;
+    }
+    return [v.x + x * v.width, v.y + y * v.height];
+  }
+  function text(value, x, y, color, size, maxWidth) {
+    ctx.fillStyle = color;
+    ctx.font = "600 " + size + "px system-ui, sans-serif";
+    ctx.textBaseline = "middle";
+    let s = String(value);
+    while (s.length && ctx.measureText(s).width > maxWidth) s = s.slice(0, -1);
+    if (s !== String(value) && s.length > 1) s = s.slice(0, -1) + "…";
+    ctx.fillText(s, x, y);
+  }
+  function box(x, y, w, h, fill, radius) {
+    ctx.fillStyle = fill;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(x, y, w, h, radius);
+    else ctx.rect(x, y, w, h);
+    ctx.fill();
+  }
+  function primitive(p, now) {
+    if (!p || !["point", "line", "polyline", "polygon"].includes(p.type)) return;
+    const minimum = p.type === "point" ? 1 : p.type === "polygon" ? 3 : 2;
+    if (!Array.isArray(p.points) || p.points.length < minimum || p.points.length > 128) return;
+    if (!p.points.every(q => Array.isArray(q) && q.length >= 2 && Number.isFinite(q[0]) && Number.isFinite(q[1]))) return;
+    const points = p.points.map(q => screen(q, p.space));
+    if (points.some(q => !q || !q.every(Number.isFinite))) return;
+    const s = p.style || {};
+    const color = /^#[0-9a-f]{6,8}$/i.test(s.color) ? s.color : "#00e5ff";
+    const warning = color.toLowerCase() === "#ff1744";
+    const pulse = warning && !motion.matches ? 1 + .15 * Math.sin(now / 240) : 1;
+    ctx.save();
+    ctx.globalAlpha = Number.isFinite(s.opacity) ? Math.max(0, Math.min(1, s.opacity)) : 1;
+    ctx.strokeStyle = color;
+    ctx.fillStyle = s.fill_color || color;
+    ctx.lineWidth = Math.max(.25, Math.min(16, Number(s.line_width) || 2)) * pulse;
+    ctx.lineJoin = ctx.lineCap = "round";
+    if (String(p.id).startsWith("limb-") || String(p.id).startsWith("kpt-")) {
+      ctx.shadowColor = color; ctx.shadowBlur = warning ? 8 * pulse : 4;
+    }
+    ctx.beginPath();
+    if (p.type === "point") {
+      ctx.arc(points[0][0], points[0][1], Math.max(.5, Math.min(32, Number(s.point_radius) || 3)), 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.moveTo(points[0][0], points[0][1]);
+      points.slice(1).forEach(q => ctx.lineTo(q[0], q[1]));
+      if (p.type === "polygon") {
+        ctx.closePath();
+        if (s.fill) ctx.fill();
+      }
+      ctx.stroke();
+    }
+    ctx.shadowBlur = 0;
+    if (p.label) {
+      const labelWidth = Math.min(190, width - 16);
+      const x = Math.max(8, Math.min(width - labelWidth - 8, points[0][0] + 5));
+      const pairedRom = width <= 420 && /^rom-[lr]-label$/.test(String(p.id));
+      const y = pairedRom
+        ? Math.max(12, Math.min(height - 36, points[0][1])) + (p.id === "rom-r-label" ? 24 : 0)
+        : Math.max(12, Math.min(height - 12, points[0][1]));
+      ctx.font = "600 11px system-ui, sans-serif";
+      const backingWidth = Math.min(labelWidth, ctx.measureText(String(p.label)).width) + 8;
+      box(x - 4, y - 10, backingWidth, 20, "#0b1726ed", 4);
+      text(p.label, x, y, color, 11, labelWidth);
+    }
+    ctx.restore();
+    return warning;
+  }
+  function label(id, fallback) { return hud[id] ? hud[id].label || fallback : fallback; }
+  function color(id, fallback) { return hud[id] && hud[id].style ? hud[id].style.color || fallback : fallback; }
+
+  function drawHud(stale) {
+    const w = Math.min(340, width - 16), x = width - w - 8, y = 8;
+    if (stale) {
+      box(x, y, w, 40, "#0b1726f5", 12);
+      text(lastFrame ? "Tracking paused · waiting for frames" : "Waiting for pose data", x + 12, y + 20, "#cbd5e1", 12, w - 24);
+      return;
+    }
+    const compact = width <= 420;
+    box(x, y, w, compact ? 154 : 232, "#0b1726f5", 12);
+    // Exercise badge, then phase pill and repetition count.
+    box(x + 12, y + 10, w - 24, 27, "#173342", 7);
+    text(label("panel-line-0", "Rehabilitation").replace(/^Exercise: /, ""), x + 20, y + 24, "#e2faff", 14, w - 40);
+    const phase = label("hud-phase", "");
+    const phaseKey = phase.split(" · ").pop() || "READY";
+    const reps = /Reps: (\d+)/.exec(phase);
+    if (compact) {
+      box(x + 12, y + 43, 96, 22, "#223448", 11);
+      text(phaseKey, x + 19, y + 54, color("hud-phase", "#94a3b8"), 10, 82);
+      text("Reps " + (reps ? reps[1] : "—"), x + 117, y + 54, "#ffffff", 12, 58);
+      text(label("hud-score", "Score: —").replace("Score: ", ""), x + 183, y + 54, color("hud-score", "#94a3b8"), 12, w - 195);
+      text(label("hud-rom", "ROM: —"), x + 12, y + 78, "#00e5ff", 11, w - 24);
+      const alertColor = color("hud-alert", "#fbbf24");
+      box(x + 12, y + 90, w - 24, 24, alertColor === "#ff1744" ? "#661326" : "#182c3d", 6);
+      text(label("hud-alert", "Comps: UNKNOWN").replace(/^Comps: /, ""), x + 20, y + 102,
+           alertColor === "#ff1744" ? "#ffffff" : alertColor, 11, w - 40);
+      const telemetry = label("hud-telemetry", "").split(" | ");
+      text(telemetry.slice(0, 2).join("  ·  "), x + 12, y + 128, "#b5c4d7", 10, w - 24);
+      text(telemetry.slice(2).join("  ·  "), x + 12, y + 145, "#b5c4d7", 10, w - 24);
+      return;
+    }
+    box(x + 12, y + 46, 112, 26, "#223448", 13);
+    text(phaseKey, x + 22, y + 59, color("hud-phase", "#94a3b8"), 12, 94);
+    text("Reps " + (reps ? reps[1] : "—"), x + 138, y + 59, "#ffffff", 17, w - 150);
+    text(label("hud-score", "Score: —"), x + 12, y + 91, color("hud-score", "#94a3b8"), 20, w - 24);
+    text(label("hud-rom", "ROM: —"), x + 12, y + 116, "#00e5ff", 12, w - 24);
+    text(label("hud-status", "Status: UNKNOWN"), x + 12, y + 137, color("hud-status", "#94a3b8"), 10, w - 24);
+    const alertColor = color("hud-alert", "#fbbf24");
+    const alert = label("hud-alert", "Comps: UNKNOWN").replace(/^Comps: /, "");
+    box(x + 12, y + 151, w - 24, 31, alertColor === "#ff1744" ? "#661326" : "#182c3d", 6);
+    text(alert, x + 20, y + 167, alertColor === "#ff1744" ? "#ffffff" : alertColor, 12, w - 40);
+    const telemetry = label("hud-telemetry", "").split(" | ");
+    text(telemetry.slice(0, 2).join("  ·  "), x + 12, y + 199, "#b5c4d7", 10, w - 24);
+    text(telemetry.slice(2).join("  ·  "), x + 12, y + 217, "#b5c4d7", 10, w - 24);
+  }
+  function draw(now) {
+    raf = 0;
+    ctx.clearRect(0, 0, width, height);
+    const stale = !lastFrame || performance.now() - lastFrame >= 1500;
+    let warning = false;
+    if (!stale) {
+      const v = videoBox();
+      ctx.save();
+      ctx.beginPath(); ctx.rect(v.x, v.y, v.width, v.height); ctx.clip();
+      items.forEach(p => { warning = primitive(p, now) || warning; });
+      ctx.restore();
+    }
+    drawHud(stale);
+    if (warning && !motion.matches && !stale) requestDraw();
+  }
+  function acceptFrame(data) {
+    items = []; hud = {};
+    let totalPoints = 0;
+    (Array.isArray(data.geometry) ? data.geometry : []).slice(0, 128).forEach(p => {
+      if (!p || typeof p !== "object") return;
+      const id = String(p.id || "");
+      if (id.startsWith("hud-") || id === "panel-line-0") hud[id] = p;
+      else if (id !== "panel-bg" && !id.startsWith("panel-line-")) {
+        totalPoints += Array.isArray(p.points) ? p.points.length : 0;
+        if (totalPoints <= 4096) items.push(p);
+      }
+    });
+    lastFrame = performance.now();
+    clearTimeout(staleTimer);
+    staleTimer = setTimeout(requestDraw, 1510);
+  }
+  if (port) {
+    port.onmessage = function (event) {
+      const data = event.data;
+      if (!data || data.protocol !== 1 || data.channel !== CHANNEL || stopped) return;
+      if (["init", "geometry", "frame"].includes(data.type)) applyContext(data);
+      if (data.type === "frame") acceptFrame(data);
+      resize();
+    };
+    port.start();
+    port.postMessage({protocol: 1, channel: CHANNEL, type: "ready", seq: 1});
+  }
+  addEventListener("resize", resize);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      cancelAnimationFrame(raf); raf = 0;
+    } else requestDraw();
+  });
+  motion.addEventListener("change", requestDraw);
+  addEventListener("pagehide", () => {
+    stopped = true; cancelAnimationFrame(raf); clearTimeout(staleTimer);
+    if (port) port.close();
+  });
+  resize();
+})();
+</script>
+</html>
+

@@ -538,3 +538,234 @@ def test_lying_inverted_and_unknown_status_protection():
     assert analyzer_clamped.trunk_lean_threshold_deg >= 1.0
     assert analyzer_clamped.debounce_frames >= 1
     assert analyzer_clamped.min_conf <= 1.0
+
+
+# =========================================================================== #
+# 6. Production Extension Tests: 33-point Topology, App Switching & HUD
+# =========================================================================== #
+
+def test_renderer_extended_hud_elements():
+    """Verify that renderer HUD dashboard includes Reps, Phase, ROM and warnings on INVALID."""
+    from renderer import RehabGeometryRenderer
+
+    renderer = RehabGeometryRenderer()
+
+    # Normal valid exercise result
+    dummy_analysis = {
+        "valid_points": {0: (100, 100), 5: (100, 200), 6: (200, 200), 11: (100, 300), 12: (200, 300)},
+        "compensations": {"shoulder_shrug": False, "trunk_lean": False},
+        "angles": {},
+        "status": "NORMAL",
+        "exercise_result": {
+            "reps": 3,
+            "phase": "ascent",
+            "current_rom_deg": 125.4,
+            "peak_rom_deg": 88.0,
+            "score": 92.0,
+            "valid": True,
+            "status": "NORMAL",
+            "compensations": {},
+        }
+    }
+    geom = renderer.render(dummy_analysis, frame_size=(1280, 720), exercise_name="squat")
+    items = geom.build()
+    labels = [p["label"] for p in items if "label" in p]
+
+    assert any("Exercise: Squat" in l for l in labels)
+    assert any("Phase: ASCENT | Reps: 3" in l for l in labels)
+    assert any("ROM: 125.4° (Peak: 88.0°)" in l for l in labels)
+    assert any("Score: 92" in l for l in labels)
+    assert any("Status: NORMAL" in l for l in labels)
+
+    # Occluded / Invalid exercise result
+    invalid_analysis = {
+        "valid_points": {},
+        "compensations": {},
+        "angles": {},
+        "status": "INVALID",
+        "exercise_result": {
+            "reps": 0,
+            "phase": "standing",
+            "current_rom_deg": None,
+            "peak_rom_deg": None,
+            "score": None,
+            "valid": False,
+            "status": "INVALID",
+            "compensations": {},
+        }
+    }
+    geom_invalid = renderer.render(invalid_analysis, frame_size=(1280, 720), exercise_name="squat")
+    items_invalid = geom_invalid.build()
+    labels_invalid = [p["label"] for p in items_invalid if "label" in p]
+
+    assert any("[!] OCCLUDED / INVALID" in l for l in labels_invalid)
+    assert any("Score: -- (INVALID)" in l for l in labels_invalid)
+
+
+def test_app_step_with_33_blazepose_and_exercise_switching():
+    """Verify that App step handles standard 33-point BlazePose and supports exercise switching."""
+    app = RehabPostureAnalysisApp()
+    app.setup({"exercise": "shoulder_abduction"})
+
+    assert app.exercise == "shoulder_abduction"
+    assert app.tracker.exercise_name == "shoulder_abduction"
+
+    pose33 = app.generate_simulated_pose(10, total_frames=60, w=1280, h=720)
+    assert len(pose33) == 33, f"Expected 33 keypoints, got {len(pose33)}"
+
+    res = app.step(pose33, frame_size=(1280, 720))
+    assert res["valid"] is True
+    assert res["exercise_result"].exercise_name == "shoulder_abduction"
+    assert "reps" in res
+    assert "phase" in res
+    assert "score" in res
+
+    # Hot reload exercise to squat
+    app.on_params_changed({"exercise": "squat"})
+    assert app.exercise == "squat"
+    assert app.tracker.exercise_name == "squat"
+
+    res_squat = app.step(pose33, frame_size=(1280, 720))
+    assert res_squat["exercise_result"].exercise_name == "squat"
+    assert res_squat["valid"] is True
+
+
+def test_dual_platform_manifest_declarations():
+    """Verify manifest declares needs_model=True and models for RV1126B (.rknn) and SG2002 (.cvimodel)."""
+    manifest_path = os.path.join(HERE, "manifest.json")
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    assert data.get("needs_model") is True
+    models = data.get("models", [])
+    assert len(models) >= 1
+    m0 = models[0]
+    assert m0.get("keypoints") == "blazepose33"
+    assert m0.get("file", "").endswith(".rknn")
+    assert m0.get("file_sg2002", "").endswith(".cvimodel")
+
+
+def test_on_params_changed_synchronizes_tracker():
+    """Requirement 3 & 6: Verify app.on_params_changed() synchronizes debounce_frames, min_conf,
+    and thresholds to app.tracker, and updates internal DebounceFilter window_size."""
+    app = RehabPostureAnalysisApp()
+    app.setup({"exercise": "shoulder_abduction"})
+
+    app.on_params_changed({
+        "debounce_frames": 4,
+        "min_conf": 0.65,
+        "shrug_threshold_deg": 18.0,
+        "trunk_lean_threshold_deg": 22.0,
+    })
+
+    assert app.tracker.debounce_frames == 4
+    assert app.tracker.min_conf == 0.65
+    assert app.tracker.shrug_threshold_deg == 18.0
+    assert app.tracker.trunk_lean_threshold_deg == 22.0
+
+    # Ensure internal filters updated window_size / trigger_frames
+    assert app.tracker.shrug_filter.window_size == 4
+    assert app.tracker.shrug_filter.trigger_frames == 4
+    assert app.tracker.trunk_filter.window_size == 4
+    assert app.tracker.stage_filter.window_size == 4
+
+    # Test hot reloading squat tracker thresholds
+    app.on_params_changed({"exercise": "squat", "valgus_threshold_deg": 14.0})
+    assert app.tracker.exercise_name == "squat"
+    assert app.tracker.debounce_frames == 4
+    assert app.tracker.valgus_threshold_deg == 14.0
+    assert app.tracker.valgus_filter.window_size == 4
+
+
+def test_app_step_invalid_pose_produces_invalid_status():
+    """Requirement 2 & 6: Verify app.step() with invalid keypoints strictly yields top-level
+    status == 'INVALID' (never masked as 'NORMAL' or analyzer fallback)."""
+    app = RehabPostureAnalysisApp()
+    app.setup({"exercise": "shoulder_abduction"})
+
+    # 1. Empty dict
+    res_empty = app.step({})
+    assert res_empty["status"] == "INVALID"
+    assert res_empty["valid"] is False
+    assert res_empty["score"] is None
+    assert res_empty["exercise_result"].status == "INVALID"
+
+    # 2. None input
+    res_none = app.step(None)
+    assert res_none["status"] == "INVALID"
+    assert res_none["valid"] is False
+    assert res_none["score"] is None
+    assert res_none["exercise_result"].status == "INVALID"
+
+    # 3. Non-standard length sequence (e.g. 5 points)
+    res_seq5 = app.step([[0.0, 0.0, 0.0] for _ in range(5)])
+    assert res_seq5["status"] == "INVALID"
+    assert res_seq5["valid"] is False
+    assert res_seq5["score"] is None
+    assert res_seq5["exercise_result"].status == "INVALID"
+
+
+def test_renderer_hud_17_point_squat_missing_heels_displays_unknown_incomplete():
+    """Verify that when 17-point COCO squat is evaluated (missing heel/toe keypoints):
+    1. exercise_result.compensations['heel_lift'] is None.
+    2. renderer HUD dashboard displays 'Comps: UNKNOWN / INCOMPLETE' and NEVER 'NONE (NORMAL)'.
+    3. Both standalone renderer.render() and app.step() prioritize exercise_result.compensations."""
+    from exercises import SquatRehabTracker
+    from renderer import RehabGeometryRenderer
+
+    # 17-point COCO pose without heels or foot index
+    kpts17 = {
+        0: (300.0, 100.0, 1.0),
+        5: (350.0, 180.0, 1.0),   # l_shoulder
+        6: (250.0, 180.0, 1.0),   # r_shoulder
+        11: (340.0, 340.0, 1.0),  # l_hip
+        12: (260.0, 340.0, 1.0),  # r_hip
+        13: (340.0, 470.0, 1.0),  # l_knee
+        14: (260.0, 470.0, 1.0),  # r_knee
+        15: (340.0, 600.0, 1.0),  # l_ankle
+        16: (260.0, 600.0, 1.0),  # r_ankle
+    }
+
+    # Evaluate with tracker
+    tracker = SquatRehabTracker(debounce_frames=1)
+    res = tracker.update(kpts17)
+    assert res.valid is True
+    assert res.compensations["heel_lift"] is None
+    assert res.status == "UNKNOWN"
+    assert res.score is None
+
+    # Test standalone renderer.render() with exercise_result passed
+    renderer = RehabGeometryRenderer()
+    dummy_analysis = {
+        "valid_points": {k: (v[0], v[1]) for k, v in kpts17.items()},
+        "compensations": {"shoulder_shrug": False, "trunk_lean": False},  # old kinematics
+        "angles": {},
+        "status": "NORMAL",
+        "exercise_result": res,
+    }
+    geom = renderer.render(dummy_analysis, frame_size=(1280, 720), exercise_name="squat", exercise_result=res)
+    items = geom.build()
+    labels = [p["label"] for p in items if "label" in p]
+    comp_labels = [l for l in labels if l.startswith("Comps:")]
+
+    assert len(comp_labels) == 1
+    assert "UNKNOWN" in comp_labels[0] or "INCOMPLETE" in comp_labels[0]
+    assert "NONE (NORMAL)" not in comp_labels[0]
+
+    # Test integrated via app.step()
+    app = RehabPostureAnalysisApp()
+    app.setup({"exercise": "squat"})
+    step_out = app.step(kpts17)
+    assert step_out["status"] == "UNKNOWN"
+    assert step_out["score"] is None
+    assert step_out["compensations"]["heel_lift"] is None
+
+    app_geom = step_out["geometry"]
+    app_items = app_geom.build()
+    app_labels = [p["label"] for p in app_items if "label" in p]
+    app_comp_labels = [l for l in app_labels if l.startswith("Comps:")]
+
+    assert len(app_comp_labels) == 1
+    assert "UNKNOWN" in app_comp_labels[0] or "INCOMPLETE" in app_comp_labels[0]
+    assert "NONE (NORMAL)" not in app_comp_labels[0]
+

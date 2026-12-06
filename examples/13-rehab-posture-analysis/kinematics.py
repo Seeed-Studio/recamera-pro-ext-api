@@ -13,6 +13,11 @@ import math
 import numbers
 from typing import Any, Optional, Sequence, Tuple, Union
 
+try:
+    from .topology import PoseJoints
+except (ImportError, ValueError):
+    from topology import PoseJoints
+
 # COCO-17 standard keypoint indices
 COCO_NOSE = 0
 COCO_L_EYE = 1
@@ -281,22 +286,129 @@ def calc_shoulder_tilt(l_shoulder: Optional[Point2D],
     return val if math.isfinite(val) else None
 
 
-class DebounceFilter:
-    """Hysteresis / debounce filter for binary state transitions over sequential frames.
+def calc_shoulder_shrug(l_shoulder: Optional[Point2D],
+                        r_shoulder: Optional[Point2D]) -> Optional[float]:
+    """Calculate shoulder shrug angle in degrees (elevation asymmetry).
 
-    - Triggering: condition must remain True for `trigger_frames` consecutive frames.
-    - Recovery: condition must remain False for `recovery_frames` consecutive frames.
+    Measures absolute shoulder tilt from the horizontal line.
+    Level shoulders: 0.0°.
+    Shrugged / elevated shoulder: > 0.0°.
+    """
+    return calc_shoulder_tilt(l_shoulder, r_shoulder)
+
+
+def calc_knee_valgus(*args: Any, **kwargs: Any) -> Optional[float]:
+    """Calculate knee valgus inward collapse angle in degrees.
+
+    Supports two calling conventions:
+    1) Per-leg 3-point: calc_knee_valgus(hip, knee, ankle, is_left=True)
+       Calculates the medial deviation angle from 180° (straight leg).
+       Returns 0.0 if knees are straight or in varus (outward).
+       Returns degrees > 0.0 if knee collapses inward (valgus).
+    2) Bilateral 4-point: calc_knee_valgus(l_knee, r_knee, l_ankle, r_ankle)
+       Calculates bilateral inward knee convergence angle relative to ankles.
+       Returns > 0.0 if knees are closer than ankles (valgus collapse).
+    """
+    # Check if 4 points passed (bilateral)
+    if len(args) == 4 or all(k in kwargs for k in ("l_knee", "r_knee", "l_ankle", "r_ankle")):
+        l_knee = kwargs.get("l_knee", args[0] if len(args) > 0 else None)
+        r_knee = kwargs.get("r_knee", args[1] if len(args) > 1 else None)
+        l_ankle = kwargs.get("l_ankle", args[2] if len(args) > 2 else None)
+        r_ankle = kwargs.get("r_ankle", args[3] if len(args) > 3 else None)
+        if l_knee is None or r_knee is None or l_ankle is None or r_ankle is None:
+            return None
+        try:
+            lkx, lky = float(l_knee[0]), float(l_knee[1])
+            rkx, rky = float(r_knee[0]), float(r_knee[1])
+            lax, lay = float(l_ankle[0]), float(l_ankle[1])
+            rax, ray = float(r_ankle[0]), float(r_ankle[1])
+        except (TypeError, ValueError, IndexError):
+            return None
+        if not all(math.isfinite(v) for v in (lkx, lky, rkx, rky, lax, lay, rax, ray)):
+            return None
+        knee_dist = abs(rkx - lkx)
+        ankle_dist = abs(rax - lax)
+        if ankle_dist < 1e-5:
+            return None
+        if knee_dist < ankle_dist:
+            dw = (ankle_dist - knee_dist) / 2.0
+            h = ((lay - lky) + (ray - rky)) / 2.0
+            if h > 1e-5:
+                val = math.degrees(math.atan2(dw, h))
+                return val if math.isfinite(val) else 0.0
+            return 0.0
+        return 0.0
+
+    # 3-point per-leg convention
+    hip = kwargs.get("hip", args[0] if len(args) > 0 else None)
+    knee = kwargs.get("knee", args[1] if len(args) > 1 else None)
+    ankle = kwargs.get("ankle", args[2] if len(args) > 2 else None)
+    is_left = kwargs.get("is_left", args[3] if len(args) > 3 else True)
+
+    if hip is None or knee is None or ankle is None:
+        return None
+
+    try:
+        hx, hy = float(hip[0]), float(hip[1])
+        kx, ky = float(knee[0]), float(knee[1])
+        ax, ay = float(ankle[0]), float(ankle[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+
+    if not all(math.isfinite(v) for v in (hx, hy, kx, ky, ax, ay)):
+        return None
+
+    dy = ay - hy
+    if abs(dy) < 1e-5:
+        return None
+
+    ratio = (ky - hy) / dy
+    x_line = hx + (ax - hx) * ratio
+
+    # For anatomical left (viewer's right in frontal view): medial is lower x
+    # For anatomical right (viewer's left in frontal view): medial is higher x
+    inward = (kx < x_line) if is_left else (kx > x_line)
+    if not inward:
+        return 0.0
+
+    angle = calc_angle_3pt((hx, hy), (kx, ky), (ax, ay))
+    if angle is None:
+        return None
+    val = max(0.0, 180.0 - angle)
+    return val if math.isfinite(val) else 0.0
+
+
+class DebounceFilter:
+    """Hysteresis / debounce filter for binary state transitions over sequential frames or time.
+
+    - Triggering: condition must remain True for `trigger_frames` consecutive frames
+      or for at least `min_duration_sec` seconds if timestamp_sec is provided.
+    - Recovery: condition must remain False for `recovery_frames` consecutive frames
+      or for at least `min_duration_sec` seconds if timestamp_sec is provided.
     - Missing / low-confidence data: when condition is None, returns None and resets streaks.
     """
 
-    def __init__(self, trigger_frames: int = 3, recovery_frames: int = 3) -> None:
+    def __init__(self, trigger_frames: int = 3, recovery_frames: int = 3, min_duration_sec: float = 0.25) -> None:
         self.trigger_frames = max(1, int(trigger_frames))
         self.recovery_frames = max(1, int(recovery_frames))
+        self.min_duration_sec = max(0.0, float(min_duration_sec))
         self.state: bool = False
         self.consecutive_true: int = 0
         self.consecutive_false: int = 0
+        self._first_true_ts: Optional[float] = None
+        self._first_false_ts: Optional[float] = None
 
-    def update(self, condition: Optional[bool]) -> Optional[bool]:
+    @property
+    def window_size(self) -> int:
+        return self.trigger_frames
+
+    @window_size.setter
+    def window_size(self, val: int) -> None:
+        size = max(1, int(val))
+        self.trigger_frames = size
+        self.recovery_frames = size
+
+    def update(self, condition: Optional[bool], timestamp_sec: Optional[float] = None) -> Optional[bool]:
         """Process current frame's raw binary condition.
 
         Returns debounced state (True/False) or None if condition is indeterminate.
@@ -304,17 +416,41 @@ class DebounceFilter:
         if condition is None:
             self.consecutive_true = 0
             self.consecutive_false = 0
+            self._first_true_ts = None
+            self._first_false_ts = None
             return None
 
         if condition:
             self.consecutive_false = 0
+            self._first_false_ts = None
             self.consecutive_true += 1
-            if not self.state and self.consecutive_true >= self.trigger_frames:
+            if timestamp_sec is not None and self._first_true_ts is None:
+                self._first_true_ts = timestamp_sec
+
+            time_triggered = (
+                timestamp_sec is not None
+                and self._first_true_ts is not None
+                and (timestamp_sec - self._first_true_ts) >= self.min_duration_sec
+            )
+            frame_triggered = self.consecutive_true >= self.trigger_frames
+
+            if not self.state and (time_triggered if timestamp_sec is not None else frame_triggered):
                 self.state = True
         else:
             self.consecutive_true = 0
+            self._first_true_ts = None
             self.consecutive_false += 1
-            if self.state and self.consecutive_false >= self.recovery_frames:
+            if timestamp_sec is not None and self._first_false_ts is None:
+                self._first_false_ts = timestamp_sec
+
+            time_recovered = (
+                timestamp_sec is not None
+                and self._first_false_ts is not None
+                and (timestamp_sec - self._first_false_ts) >= self.min_duration_sec
+            )
+            frame_recovered = self.consecutive_false >= self.recovery_frames
+
+            if self.state and (time_recovered if timestamp_sec is not None else frame_recovered):
                 self.state = False
 
         return self.state
@@ -324,6 +460,8 @@ class DebounceFilter:
         self.state = False
         self.consecutive_true = 0
         self.consecutive_false = 0
+        self._first_true_ts = None
+        self._first_false_ts = None
 
 
 class RehabKinematicsAnalyzer:
@@ -438,24 +576,21 @@ class RehabKinematicsAnalyzer:
                 - status: "NORMAL" | "COMPENSATION DETECTED" | "UNKNOWN"
                 - valid_points: dict of validated (x, y) coordinates keyed by COCO index
         """
-        valid_points: dict[int, Point2D] = {}
-        for idx in range(17):
-            pt = extract_point(keypoints, idx, min_conf=self.min_conf)
-            if pt is not None:
-                valid_points[idx] = pt
+        joints = PoseJoints.from_pose(keypoints, min_conf=self.min_conf)
+        valid_points: dict[int, Point2D] = joints.to_coco17_dict(min_conf=self.min_conf)
 
-        l_shoulder = valid_points.get(COCO_L_SHOULDER)
-        r_shoulder = valid_points.get(COCO_R_SHOULDER)
-        l_elbow = valid_points.get(COCO_L_ELBOW)
-        r_elbow = valid_points.get(COCO_R_ELBOW)
-        l_wrist = valid_points.get(COCO_L_WRIST)
-        r_wrist = valid_points.get(COCO_R_WRIST)
-        l_hip = valid_points.get(COCO_L_HIP)
-        r_hip = valid_points.get(COCO_R_HIP)
-        l_knee = valid_points.get(COCO_L_KNEE)
-        r_knee = valid_points.get(COCO_R_KNEE)
-        l_ankle = valid_points.get(COCO_L_ANKLE)
-        r_ankle = valid_points.get(COCO_R_ANKLE)
+        l_shoulder = joints.get_2d("left_shoulder", min_conf=self.min_conf)
+        r_shoulder = joints.get_2d("right_shoulder", min_conf=self.min_conf)
+        l_elbow = joints.get_2d("left_elbow", min_conf=self.min_conf)
+        r_elbow = joints.get_2d("right_elbow", min_conf=self.min_conf)
+        l_wrist = joints.get_2d("left_wrist", min_conf=self.min_conf)
+        r_wrist = joints.get_2d("right_wrist", min_conf=self.min_conf)
+        l_hip = joints.get_2d("left_hip", min_conf=self.min_conf)
+        r_hip = joints.get_2d("right_hip", min_conf=self.min_conf)
+        l_knee = joints.get_2d("left_knee", min_conf=self.min_conf)
+        r_knee = joints.get_2d("right_knee", min_conf=self.min_conf)
+        l_ankle = joints.get_2d("left_ankle", min_conf=self.min_conf)
+        r_ankle = joints.get_2d("right_ankle", min_conf=self.min_conf)
 
         # Joint angle computations
         l_elbow_flex = calc_elbow_flexion(l_shoulder, l_elbow, l_wrist)
@@ -539,7 +674,9 @@ __all__ = [
     "calc_angle_3pt",
     "calc_elbow_flexion",
     "calc_knee_flexion",
+    "calc_knee_valgus",
     "calc_shoulder_abduction",
+    "calc_shoulder_shrug",
     "calc_shoulder_tilt",
     "calc_trunk_lean",
     "extract_point",

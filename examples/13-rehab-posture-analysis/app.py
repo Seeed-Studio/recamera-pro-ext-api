@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """rehab-posture-analysis -- Realtime rehabilitation kinematics and compensation tracking.
 
-Monitors joint angles (elbow flexion, knee flexion, shoulder abduction) and detects
-compensatory movements (shoulder shrug, trunk lean) with 3-frame debouncing.
-Visualizes quantified metrics and highlighted skeletal topology via Result Hub v2 geometry[].
+Monitors joint angles (squat knee flexion, shoulder abduction, bicep curl, knee extension)
+and detects compensatory movements with multi-frame debouncing.
+Visualizes quantified metrics, reps, phase, and highlighted skeletal topology via Result Hub v2 geometry[].
 """
 from __future__ import annotations
 
 import argparse
 import math
 import os
+import os
 import sys
+import time
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
 # Ensure project root is available on sys.path for kit imports
@@ -23,49 +25,15 @@ from kit.app import App, run_app
 from kit.geometry import GeometryBuilder
 
 try:
-    from kinematics import (
-        COCO_L_ANKLE,
-        COCO_L_EAR,
-        COCO_L_ELBOW,
-        COCO_L_EYE,
-        COCO_L_HIP,
-        COCO_L_KNEE,
-        COCO_L_SHOULDER,
-        COCO_L_WRIST,
-        COCO_NOSE,
-        COCO_R_ANKLE,
-        COCO_R_EAR,
-        COCO_R_ELBOW,
-        COCO_R_EYE,
-        COCO_R_HIP,
-        COCO_R_KNEE,
-        COCO_R_SHOULDER,
-        COCO_R_WRIST,
-        RehabKinematicsAnalyzer,
-    )
+    from exercises import get_exercise_tracker
+    from kinematics import RehabKinematicsAnalyzer
     from renderer import RehabGeometryRenderer
+    from topology import PoseJoints, BLAZEPOSE_33_INDICES
 except ImportError:
-    from .kinematics import (
-        COCO_L_ANKLE,
-        COCO_L_EAR,
-        COCO_L_ELBOW,
-        COCO_L_EYE,
-        COCO_L_HIP,
-        COCO_L_KNEE,
-        COCO_L_SHOULDER,
-        COCO_L_WRIST,
-        COCO_NOSE,
-        COCO_R_ANKLE,
-        COCO_R_EAR,
-        COCO_R_ELBOW,
-        COCO_R_EYE,
-        COCO_R_HIP,
-        COCO_R_KNEE,
-        COCO_R_SHOULDER,
-        COCO_R_WRIST,
-        RehabKinematicsAnalyzer,
-    )
+    from .exercises import get_exercise_tracker
+    from .kinematics import RehabKinematicsAnalyzer
     from .renderer import RehabGeometryRenderer
+    from .topology import PoseJoints, BLAZEPOSE_33_INDICES
 
 
 class RehabPostureAnalysisApp(App):
@@ -74,7 +42,14 @@ class RehabPostureAnalysisApp(App):
     id = "rehab-posture-analysis"
     name = "Rehab Posture Analysis"
     owns_loop = True
-    needs_model = False  # Pure Python kinematics on geometry overlay; optional pose model
+    needs_model = True  # Standard declaration: kit binds pose RKNN or cvimodel when available
+
+    def _load_model(self, path: str) -> Any:
+        """Gracefully handle environments without NPU hardware."""
+        try:
+            return super()._load_model(path)
+        except Exception:
+            return None
 
     def setup(self, config: Optional[Mapping[str, Any]] = None) -> None:
         super().setup(config or {})
@@ -85,7 +60,8 @@ class RehabPostureAnalysisApp(App):
         self.trunk_lean_threshold_deg = float(cfg.get("trunk_lean_threshold_deg", 12.0))
         self.debounce_frames = int(cfg.get("debounce_frames", 3))
         self.min_conf = float(cfg.get("min_conf", 0.4))
-        self.exercise_name = str(cfg.get("exercise_name", "Shoulder Abduction"))
+        self.exercise = str(cfg.get("exercise", cfg.get("exercise_name", "shoulder_abduction")))
+        self.exercise_name = self.exercise
 
         self.analyzer = RehabKinematicsAnalyzer(
             shrug_threshold_deg=self.shrug_threshold_deg,
@@ -93,8 +69,27 @@ class RehabPostureAnalysisApp(App):
             debounce_frames=self.debounce_frames,
             min_conf=self.min_conf,
         )
+
+        self._init_tracker()
         self.renderer = RehabGeometryRenderer()
         self._frame_no = 0
+        self._telemetry_t = None
+        self._telemetry_cpu = time.process_time()
+
+    def _init_tracker(self) -> None:
+        """Instantiate tracker corresponding to self.exercise."""
+        kwargs: dict[str, Any] = {
+            "debounce_frames": self.debounce_frames,
+            "min_conf": self.min_conf,
+        }
+        ex = str(getattr(self, "exercise", "shoulder_abduction")).lower()
+        if ex in ("shoulder_abduction", "shoulder", "shoulder_elevation"):
+            kwargs["shrug_threshold_deg"] = self.shrug_threshold_deg
+            kwargs["trunk_lean_threshold_deg"] = self.trunk_lean_threshold_deg
+        elif ex in ("squat", "sit_to_stand", "squats"):
+            kwargs["trunk_lean_threshold_deg"] = self.trunk_lean_threshold_deg
+
+        self.tracker = get_exercise_tracker(self.exercise, **kwargs)
 
     @property
     def shrug_threshold(self) -> float:
@@ -113,11 +108,21 @@ class RehabPostureAnalysisApp(App):
         self.trunk_lean_threshold_deg = float(v)
 
     def on_params_changed(self, changed: Any) -> None:
-        """Synchronize live updated configuration parameters to analyzer and local state."""
-        if isinstance(changed, dict):
+        """Synchronize live updated configuration parameters to analyzer, tracker, and local state."""
+        changed_keys = set()
+        if isinstance(changed, (set, list, tuple)):
+            changed_keys = set(changed)
+        elif isinstance(changed, Mapping):
+            changed_keys = set(changed.keys())
             for k, v in changed.items():
                 if hasattr(self, k):
                     setattr(self, k, v)
+
+        if "exercise" in changed_keys or "exercise_name" in changed_keys:
+            if hasattr(self, "exercise"):
+                self.exercise_name = self.exercise
+            self._init_tracker()
+
         if hasattr(self, "analyzer") and self.analyzer is not None:
             self.analyzer.update_params(
                 shrug_threshold_deg=self.shrug_threshold_deg,
@@ -126,41 +131,104 @@ class RehabPostureAnalysisApp(App):
                 min_conf=self.min_conf,
             )
 
+        if hasattr(self, "tracker") and self.tracker is not None:
+            tracker_kwargs: dict[str, Any] = {
+                "debounce_frames": self.debounce_frames,
+                "min_conf": self.min_conf,
+                "shrug_threshold_deg": self.shrug_threshold_deg,
+                "trunk_lean_threshold_deg": self.trunk_lean_threshold_deg,
+            }
+            if isinstance(changed, Mapping):
+                tracker_kwargs.update(changed)
+            self.tracker.update_params(**tracker_kwargs)
+
     def step(self, pose_dict: Any, frame_size: Tuple[int, int] = (1280, 720)) -> dict[str, Any]:
-        """Perform one step of kinematics analysis and overlay geometry generation.
+        """Perform one step of kinematics analysis, exercise tracking, and overlay geometry generation.
 
         Args:
-            pose_dict: Dictionary or sequence containing COCO-17 keypoints.
+            pose_dict: Dictionary, PoseJoints, or sequence containing keypoints (17 or 33 points).
             frame_size: (w, h) in pixels.
 
         Returns:
             dict containing:
                 - 'analysis': Complete kinematics analysis output
+                - 'exercise_result': ExerciseResult from tracker
                 - 'geometry': kit.geometry.GeometryBuilder ready for emit
-                - 'status': "NORMAL" | "COMPENSATION DETECTED" | "UNKNOWN"
+                - 'status': "NORMAL" | "COMPENSATION DETECTED" | "INVALID" | "UNKNOWN"
+                - 'reps': Repetition count
+                - 'phase': Movement phase
+                - 'score': Form quality score (or None if invalid)
+                - 'valid': Boolean keypoints validity flag
                 - 'angles': Joint angles dict
-                - 'compensations': Debounced compensations dict
+                - 'compensations': Compensations dict
         """
+        processing_started = time.monotonic()
+        exercise_res = self.tracker.update(pose_dict)
         analysis = self.analyzer.analyze(pose_dict)
-        geometry = self.renderer.render(analysis, frame_size=frame_size, exercise_name=self.exercise_name)
+        # Publish an explicit canonical BlazePose-33 render map. The analyzer's
+        # valid_points remains COCO-17 for compatibility with existing callers.
+        joints = PoseJoints.from_pose(pose_dict, min_conf=self.min_conf)
+        render_points: dict[int, tuple[float, float]] = {}
+        for name, idx in BLAZEPOSE_33_INDICES.items():
+            point = joints.get_2d(name, min_conf=self.min_conf)
+            if point is not None:
+                render_points[idx] = point
+        analysis["render_points"] = render_points
+        analysis["topology"] = "blazepose33"
+        analysis["source_topology"] = joints.topology
+        now, cpu_now = time.monotonic(), time.process_time()
+        elapsed = now - self._telemetry_t if self._telemetry_t is not None else None
+        memory_mb = None
+        try:
+            # Current resident memory; ru_maxrss would be a peak, not live usage.
+            with open("/proc/self/statm", encoding="ascii") as statm:
+                memory_mb = int(statm.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1048576.0
+        except (OSError, ValueError, IndexError, AttributeError):
+            pass
+        analysis["telemetry"] = {
+            # Analysis latency excludes inference, transport and canvas paint.
+            "latency_ms": (now - processing_started) * 1000.0,
+            "fps": 1.0 / elapsed if elapsed and elapsed > 0 else None,
+            # Process CPU utilization, 100% per fully occupied CPU core.
+            "cpu_percent": max(0.0, (cpu_now - self._telemetry_cpu) / elapsed * 100.0) if elapsed and elapsed > 0 else None,
+            "memory_mb": memory_mb,
+        }
+        self._telemetry_t, self._telemetry_cpu = now, cpu_now
+        analysis["exercise_result"] = exercise_res
+
+        geometry = self.renderer.render(
+            analysis,
+            frame_size=frame_size,
+            exercise_name=self.exercise_name,
+            exercise_result=exercise_res,
+        )
+
+        status = exercise_res.status if exercise_res is not None else analysis["status"]
+
         return {
             "analysis": analysis,
+            "exercise_result": exercise_res,
             "geometry": geometry,
-            "status": analysis["status"],
+            "status": status,
+            "reps": exercise_res.reps,
+            "phase": exercise_res.phase,
+            "score": exercise_res.score,
+            "valid": exercise_res.valid,
             "angles": analysis["angles"],
-            "compensations": analysis["compensations"],
+            "compensations": exercise_res.compensations,
         }
 
     def _generate_simulated_pose(self, frame_idx: int, total_frames: int = 60,
                                 w: int = 1280, h: int = 720) -> list[list[float]]:
-        """Generate a simulated kinematic rehabilitation movement sequence.
+        """Generate a simulated kinematic rehabilitation movement sequence in standard BlazePose 33-point topology.
 
         Demonstrates:
           - Upright human body positioned in camera view
           - Left arm abduction movement: 0° -> ~90° -> 0°
           - Intentional shoulder elevation compensation (shrug > 10°) occurring
-            mid-movement (frames 20..35), triggering 3-frame debounce and subsequent recovery.
+            mid-movement (frames 20..35), triggering debounce and subsequent recovery.
           - Mild trunk lean compensation (> 12°) during late movement (frames 42..52).
+          - Full 33 keypoints including hands, hips, knees, ankles, heels (29/30), and toes (31/32).
         """
         cx = 0.35 * w
         top_y = 0.15 * h
@@ -184,11 +252,15 @@ class RehabPostureAnalysisApp(App):
         abd_rad = math.sin(rel_pos * math.pi) * (math.pi / 2.0)  # 0 to 90 deg
 
         # Base keypoint positions
-        l_sh_x, l_sh_y = cx - 0.15 * torso_h + trunk_lean_offset_x, top_y + 0.20 * torso_h + shrug_offset
-        r_sh_x, r_sh_y = cx + 0.15 * torso_h + trunk_lean_offset_x, top_y + 0.20 * torso_h
+        l_sh_x = cx - 0.15 * torso_h + trunk_lean_offset_x
+        l_sh_y = top_y + 0.20 * torso_h + shrug_offset
+        r_sh_x = cx + 0.15 * torso_h + trunk_lean_offset_x
+        r_sh_y = top_y + 0.20 * torso_h
 
-        l_hip_x, l_hip_y = cx - 0.10 * torso_h, top_y + 0.55 * torso_h
-        r_hip_x, r_hip_y = cx + 0.10 * torso_h, top_y + 0.55 * torso_h
+        l_hip_x = cx - 0.10 * torso_h
+        l_hip_y = top_y + 0.55 * torso_h
+        r_hip_x = cx + 0.10 * torso_h
+        r_hip_y = top_y + 0.55 * torso_h
 
         # Left arm moving sideways (abduction)
         upper_arm_len = 0.20 * torso_h
@@ -202,29 +274,74 @@ class RehabPostureAnalysisApp(App):
         r_elb_x, r_elb_y = r_sh_x, r_sh_y + upper_arm_len
         r_wri_x, r_wri_y = r_sh_x, r_elb_y + forearm_len
 
+        # Hand endpoints (pinky, index, thumb)
+        l_pinky_x, l_pinky_y = l_wri_x - 0.03 * torso_h, l_wri_y + 0.02 * torso_h
+        r_pinky_x, r_pinky_y = r_wri_x + 0.03 * torso_h, r_wri_y + 0.02 * torso_h
+        l_index_x, l_index_y = l_wri_x - 0.02 * torso_h, l_wri_y + 0.04 * torso_h
+        r_index_x, r_index_y = r_wri_x + 0.02 * torso_h, r_wri_y + 0.04 * torso_h
+        l_thumb_x, l_thumb_y = l_wri_x + 0.01 * torso_h, l_wri_y + 0.02 * torso_h
+        r_thumb_x, r_thumb_y = r_wri_x - 0.01 * torso_h, r_wri_y + 0.02 * torso_h
+
         # Legs straight down
         l_knee_x, l_knee_y = l_hip_x, l_hip_y + 0.22 * torso_h
         r_knee_x, r_knee_y = r_hip_x, r_hip_y + 0.22 * torso_h
         l_ank_x, l_ank_y = l_knee_x, l_knee_y + 0.22 * torso_h
         r_ank_x, r_ank_y = r_knee_x, r_knee_y + 0.22 * torso_h
 
-        # Head points
+        # Heels and Toes (BlazePose 29..32)
+        l_heel_x, l_heel_y = l_ank_x - 0.02 * torso_h, l_ank_y + 0.04 * torso_h
+        r_heel_x, r_heel_y = r_ank_x + 0.02 * torso_h, r_ank_y + 0.04 * torso_h
+        l_toe_x, l_toe_y = l_ank_x - 0.06 * torso_h, l_ank_y + 0.05 * torso_h
+        r_toe_x, r_toe_y = r_ank_x + 0.06 * torso_h, r_ank_y + 0.05 * torso_h
+
+        # Head / Facial landmarks (0..10)
         nose_x, nose_y = cx + trunk_lean_offset_x, top_y + 0.08 * torso_h
+        l_eye_in_x, l_eye_in_y = cx - 0.02 * torso_h + trunk_lean_offset_x, top_y + 0.06 * torso_h
         l_eye_x, l_eye_y = cx - 0.03 * torso_h + trunk_lean_offset_x, top_y + 0.06 * torso_h
+        l_eye_out_x, l_eye_out_y = cx - 0.04 * torso_h + trunk_lean_offset_x, top_y + 0.06 * torso_h
+        r_eye_in_x, r_eye_in_y = cx + 0.02 * torso_h + trunk_lean_offset_x, top_y + 0.06 * torso_h
         r_eye_x, r_eye_y = cx + 0.03 * torso_h + trunk_lean_offset_x, top_y + 0.06 * torso_h
+        r_eye_out_x, r_eye_out_y = cx + 0.04 * torso_h + trunk_lean_offset_x, top_y + 0.06 * torso_h
         l_ear_x, l_ear_y = cx - 0.06 * torso_h + trunk_lean_offset_x, top_y + 0.07 * torso_h
         r_ear_x, r_ear_y = cx + 0.06 * torso_h + trunk_lean_offset_x, top_y + 0.07 * torso_h
+        m_l_x, m_l_y = cx - 0.02 * torso_h + trunk_lean_offset_x, top_y + 0.10 * torso_h
+        m_r_x, m_r_y = cx + 0.02 * torso_h + trunk_lean_offset_x, top_y + 0.10 * torso_h
 
+        # Standard MediaPipe / BlazePose 33 Keypoints Topology
         points = [
-            [nose_x, nose_y, 0.95],
-            [l_eye_x, l_eye_y, 0.95], [r_eye_x, r_eye_y, 0.95],
-            [l_ear_x, l_ear_y, 0.95], [r_ear_x, r_ear_y, 0.95],
-            [l_sh_x, l_sh_y, 0.95], [r_sh_x, r_sh_y, 0.95],
-            [l_elb_x, l_elb_y, 0.95], [r_elb_x, r_elb_y, 0.95],
-            [l_wri_x, l_wri_y, 0.95], [r_wri_x, r_wri_y, 0.95],
-            [l_hip_x, l_hip_y, 0.95], [r_hip_x, r_hip_y, 0.95],
-            [l_knee_x, l_knee_y, 0.95], [r_knee_x, r_knee_y, 0.95],
-            [l_ank_x, l_ank_y, 0.95], [r_ank_x, r_ank_y, 0.95],
+            [nose_x, nose_y, 0.95],              # 0: nose
+            [l_eye_in_x, l_eye_in_y, 0.95],      # 1: left_eye_inner
+            [l_eye_x, l_eye_y, 0.95],            # 2: left_eye
+            [l_eye_out_x, l_eye_out_y, 0.95],    # 3: left_eye_outer
+            [r_eye_in_x, r_eye_in_y, 0.95],      # 4: right_eye_inner
+            [r_eye_x, r_eye_y, 0.95],            # 5: right_eye
+            [r_eye_out_x, r_eye_out_y, 0.95],    # 6: right_eye_outer
+            [l_ear_x, l_ear_y, 0.95],            # 7: left_ear
+            [r_ear_x, r_ear_y, 0.95],            # 8: right_ear
+            [m_l_x, m_l_y, 0.95],                # 9: mouth_left
+            [m_r_x, m_r_y, 0.95],                # 10: mouth_right
+            [l_sh_x, l_sh_y, 0.95],              # 11: left_shoulder
+            [r_sh_x, r_sh_y, 0.95],              # 12: right_shoulder
+            [l_elb_x, l_elb_y, 0.95],            # 13: left_elbow
+            [r_elb_x, r_elb_y, 0.95],            # 14: right_elbow
+            [l_wri_x, l_wri_y, 0.95],            # 15: left_wrist
+            [r_wri_x, r_wri_y, 0.95],            # 16: right_wrist
+            [l_pinky_x, l_pinky_y, 0.95],        # 17: left_pinky
+            [r_pinky_x, r_pinky_y, 0.95],        # 18: right_pinky
+            [l_index_x, l_index_y, 0.95],        # 19: left_index
+            [r_index_x, r_index_y, 0.95],        # 20: right_index
+            [l_thumb_x, l_thumb_y, 0.95],        # 21: left_thumb
+            [r_thumb_x, r_thumb_y, 0.95],        # 22: right_thumb
+            [l_hip_x, l_hip_y, 0.95],            # 23: left_hip
+            [r_hip_x, r_hip_y, 0.95],            # 24: right_hip
+            [l_knee_x, l_knee_y, 0.95],          # 25: left_knee
+            [r_knee_x, r_knee_y, 0.95],          # 26: right_knee
+            [l_ank_x, l_ank_y, 0.95],            # 27: left_ankle
+            [r_ank_x, r_ank_y, 0.95],            # 28: right_ankle
+            [l_heel_x, l_heel_y, 0.95],          # 29: left_heel
+            [r_heel_x, r_heel_y, 0.95],          # 30: right_heel
+            [l_toe_x, l_toe_y, 0.95],            # 31: left_foot_index
+            [r_toe_x, r_toe_y, 0.95],            # 32: right_foot_index
         ]
         return points
 
@@ -238,9 +355,10 @@ class RehabPostureAnalysisApp(App):
                 w, h = int(frame.w), int(frame.h)
                 if self.simulate:
                     pose_dict = self._generate_simulated_pose(self._frame_no, total_frames=120, w=w, h=h)
-                elif hasattr(self.models, "pose"):
+                elif hasattr(self.models, "pose") or (len(self.models) > 0 and self.models[0] is not None):
                     x = self.pre(frame)
-                    outs = self.models.pose.infer(x)
+                    model = getattr(self.models, "pose", self.models[0])
+                    outs = model.infer(x.data if hasattr(x, "data") else x)
                     try:
                         from kit.runtime.postprocess import pose as pose_post
                         results = pose_post.postprocess(
@@ -267,37 +385,37 @@ class RehabPostureAnalysisApp(App):
         results = []
         for f in range(1, frames + 1):
             self._frame_no = f
-            pose_dict = self.generate_simulated_pose(f, total_frames=frames, w=w, h=h)
-            res = self.step(pose_dict, frame_size=(w, h))
+            pose = self.generate_simulated_pose(f, total_frames=frames, w=w, h=h)
+            res = self.step(pose, frame_size=(w, h))
             results.append(res)
             if verbose:
-                angles = res["angles"]
-                comps = res["compensations"]
-                l_abd = angles["left_shoulder_abduction_deg"]
-                shrug = comps["shoulder_shrug"]
-                trunk = comps["trunk_lean"]
                 status = res["status"]
-
-                l_abd_str = f"{l_abd:.1f}°" if l_abd is not None else "--"
-                shrug_str = "DETECTED" if shrug is True else ("NORMAL" if shrug is False else "--")
-                trunk_str = "DETECTED" if trunk is True else ("NORMAL" if trunk is False else "--")
-                print(f"[rehab-sim] Frame {f:03d}/{frames:03d} | L_Abd: {l_abd_str:>6} | "
-                      f"Shrug: {shrug_str:<8} | Trunk: {trunk_str:<8} | Status: {status}", flush=True)
+                reps = res.get("reps", 0)
+                phase = res.get("phase", "")
+                score = res.get("score")
+                score_str = f"{score:.1f}" if score is not None else "--"
+                print(f"[Sim Frame {f:03d}/{frames}] Phase: {phase} | Reps: {reps} | Status: {status} | Score: {score_str}")
         return results
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Rehab Posture Analysis App")
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Rehabilitation Posture Analysis App")
     parser.add_argument("--frames", type=int, default=None,
-                        help="Run offline simulation for N frames and exit (non-blocking for CI)")
+                        help="Run offline simulation for N frames and exit")
     parser.add_argument("--w", type=int, default=1280, help="Simulation frame width")
     parser.add_argument("--h", type=int, default=720, help="Simulation frame height")
+    parser.add_argument("--exercise", type=str, default="shoulder_abduction",
+                        help="Rehabilitation exercise to track (squat, shoulder_abduction, bicep_curl, knee_extension)")
     args, unknown = parser.parse_known_args()
 
     app = RehabPostureAnalysisApp()
     if args.frames is not None:
-        app.setup({})
+        app.setup({"exercise": args.exercise})
         app.run_simulation(frames=args.frames, w=args.w, h=args.h, verbose=True)
         sys.exit(0)
     else:
         run_app(app, argv=unknown)
+
+
+if __name__ == "__main__":
+    main()

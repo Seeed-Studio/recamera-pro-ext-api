@@ -51,6 +51,74 @@ BLAZEPOSE_33_FLIP_IDX = [
 ]
 
 
+def get_pose_detector(min_detection_confidence: float = 0.5):
+    import mediapipe as mp
+    # 1. Try modern Tasks API (MediaPipe 1.x+)
+    if hasattr(mp, "tasks"):
+        from mediapipe.tasks import python
+        from mediapipe.tasks.python import vision
+        import urllib.request
+        task_model = Path("/tmp/pose_landmarker_full.task")
+        if not task_model.exists():
+            url = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task"
+            print(f"[distill] Downloading official pose_landmarker_full.task from Google CDN...", flush=True)
+            urllib.request.urlretrieve(url, str(task_model))
+
+        base_options = python.BaseOptions(model_asset_path=str(task_model))
+        options = vision.PoseLandmarkerOptions(
+            base_options=base_options,
+            min_pose_detection_confidence=min_detection_confidence,
+            output_segmentation_masks=False
+        )
+        detector = vision.PoseLandmarker.create_from_options(options)
+
+        class ModernTaskWrapper:
+            def __init__(self, det):
+                self.det = det
+
+            def process(self, rgb_img):
+                mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_img)
+                res = self.det.detect(mp_img)
+                if not res.pose_landmarks or len(res.pose_landmarks) == 0:
+                    return None
+                return res.pose_landmarks[0]
+
+            def close(self):
+                try:
+                    self.det.close()
+                except Exception:
+                    pass
+
+        return ModernTaskWrapper(detector)
+
+    # 2. Try legacy solutions API
+    elif hasattr(mp, "solutions") and hasattr(mp.solutions, "pose"):
+        mp_pose = mp.solutions.pose
+        legacy_detector = mp_pose.Pose(
+            static_image_mode=True,
+            model_complexity=2,
+            enable_segmentation=False,
+            min_detection_confidence=min_detection_confidence
+        )
+
+        class LegacyWrapper:
+            def __init__(self, det):
+                self.det = det
+
+            def process(self, rgb_img):
+                res = self.det.process(rgb_img)
+                if not res or not res.pose_landmarks:
+                    return None
+                return res.pose_landmarks.landmark
+
+            def close(self):
+                self.det.close()
+
+        return LegacyWrapper(legacy_detector)
+    else:
+        raise RuntimeError(f"Unrecognized mediapipe package layout: {dir(mp)}")
+
+
 def distill_images(input_dir: Path, output_dir: Path, min_detection_confidence: float = 0.5):
     try:
         import mediapipe as mp
@@ -58,13 +126,7 @@ def distill_images(input_dir: Path, output_dir: Path, min_detection_confidence: 
         print("[error] mediapipe is required: pip install mediapipe", file=sys.stderr)
         sys.exit(1)
 
-    mp_pose = mp.solutions.pose
-    pose = mp_pose.Pose(
-        static_image_mode=True,
-        model_complexity=2,
-        enable_segmentation=False,
-        min_detection_confidence=min_detection_confidence
-    )
+    pose = get_pose_detector(min_detection_confidence)
 
     image_paths = sorted(
         glob.glob(str(input_dir / "**/*.jpg"), recursive=True) +
@@ -94,12 +156,11 @@ def distill_images(input_dir: Path, output_dir: Path, min_detection_confidence: 
             continue
         h, w = bgr.shape[:2]
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        res = pose.process(rgb)
+        lms = pose.process(rgb)
 
-        if not res.pose_landmarks:
+        if not lms:
             continue
 
-        lms = res.pose_landmarks.landmark
         xs = [lm.x for lm in lms]
         ys = [lm.y for lm in lms]
 
@@ -119,12 +180,12 @@ def distill_images(input_dir: Path, output_dir: Path, min_detection_confidence: 
             continue
 
         # Format 33 keypoints: [x, y, v]
-        # v: 0=not labeled, 1=labeled but occluded, 2=labeled and visible
         kpt_parts = []
         for lm in lms:
             kx = min(1.0, max(0.0, lm.x))
             ky = min(1.0, max(0.0, lm.y))
-            v = 2 if lm.visibility > 0.5 else 1
+            visibility = getattr(lm, "visibility", 1.0)
+            v = 2 if (visibility is None or visibility > 0.5) else 1
             kpt_parts.extend([f"{kx:.6f}", f"{ky:.6f}", str(v)])
 
         lbl_line = f"0 {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f} " + " ".join(kpt_parts) + "\n"

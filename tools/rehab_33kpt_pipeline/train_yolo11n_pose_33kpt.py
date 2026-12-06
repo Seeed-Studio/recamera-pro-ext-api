@@ -3,16 +3,21 @@
 train_yolo11n_pose_33kpt.py -- Fine-tune YOLO11n-pose on 33-keypoint dataset and export rawhead ONNX.
 """
 import argparse
+import shutil
 import sys
 from pathlib import Path
 from ultralytics import YOLO
 
 
-def train_and_export(data_yaml: Path, epochs: int, imgsz: int, batch: int, device: str, out_dir: Path):
+def train_and_export(data_yaml: Path, epochs: int, imgsz: int, batch: int, device: str, out_dir: Path, run_name: str = "rehab_33kpt"):
     out_dir.mkdir(parents=True, exist_ok=True)
+    runs_dir = out_dir / "runs"
 
-    print(f"[train] Initializing YOLO11n-pose from pretrained weights...")
-    model = YOLO("yolo11n-pose.pt")
+    weights_path = Path(__file__).resolve().parent / "yolo11n-pose.pt"
+    if not weights_path.exists():
+        weights_path = "yolo11n-pose.pt"
+    print(f"[train] Initializing YOLO11n-pose from {weights_path}...")
+    model = YOLO(str(weights_path))
 
     print(f"[train] Starting training for {epochs} epochs (imgsz={imgsz}, batch={batch}, device={device})...")
     results = model.train(
@@ -21,8 +26,8 @@ def train_and_export(data_yaml: Path, epochs: int, imgsz: int, batch: int, devic
         imgsz=imgsz,
         batch=batch,
         device=device,
-        project=str(out_dir / "runs"),
-        name="rehab_33kpt",
+        project=str(runs_dir),
+        name=run_name,
         save=True,
         plots=True,
         workers=4,
@@ -37,17 +42,19 @@ def train_and_export(data_yaml: Path, epochs: int, imgsz: int, batch: int, devic
 
     # Copy checkpoint
     target_pt = out_dir / "yolo11n_pose_33kpt_best.pt"
-    import shutil
     shutil.copy2(best_pt, target_pt)
     print(f"[train] Copied checkpoint to {target_pt}")
 
     # Export rawhead ONNX
     rawhead_onnx = out_dir / f"yolo11n_pose_33kpt_rawhead_{imgsz}.onnx"
-    from export_rawhead_33kpt import export_rawhead
-    export_rawhead(target_pt, rawhead_onnx, imgsz=imgsz, kpt_count=33)
+    try:
+        from export_rawhead_33kpt import export_rawhead
+        export_rawhead(target_pt, rawhead_onnx, imgsz=imgsz, kpt_count=33)
+        print(f"[train] Pipeline complete! Output: {rawhead_onnx}")
+    except Exception as e:
+        print(f"[warn] Rawhead export in train script skipped ({e}), will be handled downstream.")
 
-    print(f"[train] Pipeline complete! Output: {rawhead_onnx}")
-    return rawhead_onnx
+    return target_pt
 
 
 def main():
@@ -58,9 +65,13 @@ def main():
     parser.add_argument("--batch", type=int, default=32, help="Batch size")
     parser.add_argument("--device", default="0", help="CUDA device index or 'cpu'")
     parser.add_argument("--out-dir", default=Path("./artifacts"), type=Path, help="Output directory")
+    # Compatibility aliases
+    parser.add_argument("--project", type=Path, help="Alias for output directory/runs")
+    parser.add_argument("--name", default="rehab_33kpt", help="Run name inside runs/")
     args = parser.parse_args()
 
-    train_and_export(args.data, args.epochs, args.imgsz, args.batch, args.device, args.out_dir)
+    out_d = args.project.parent if args.project else args.out_dir
+    train_and_export(args.data, args.epochs, args.imgsz, args.batch, args.device, out_d, run_name=args.name)
 
 
 if __name__ == "__main__":
