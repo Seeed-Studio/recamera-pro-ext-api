@@ -702,11 +702,21 @@ def test_posture_classification_distinguishes_standing_sitting_lying_and_fallen(
     obs_lying = make_obs(person_lying, 0.0, 480, 0.5)
     assert classify(person_lying, obs_lying, _MockFallOut()) == "lying"
 
-    # 4. Fallen: fall_detected or state is fallen
+    # 4. Fallen, recovering (takes precedence over fall_detected=True), and suspected
     assert classify(person_standing, obs_standing,
                     _MockFallOut(state="fallen", fall_detected=True)) == "fallen"
+    assert classify(person_standing, obs_standing,
+                    _MockFallOut(state="recovering", fall_detected=True)) == "recovering"
     assert classify(person_sitting, obs_sitting,
                     _MockFallOut(state="suspected")) == "suspected"
+
+    # 5. Occluded ankle (conf < 0.5) must not trigger straight-knee standing flip
+    kpts_occluded = [list(pt) for pt in kpts_sitting]
+    kpts_occluded[15] = [300.0, 480.0, 0.1]
+    kpts_occluded[16] = [340.0, 480.0, 0.1]
+    person_occluded = {"keypoints": kpts_occluded, "box": [280.0, 80.0, 440.0, 380.0], "score": 0.90}
+    obs_occluded = make_obs(person_occluded, 0.0, 480, 0.5)
+    assert classify(person_occluded, obs_occluded, _MockFallOut()) == "sitting"
 
 
 def test_eldercare_loads_temporal_profile_and_requires_confirmation(monkeypatch):

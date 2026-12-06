@@ -278,10 +278,10 @@ def classify_posture(person: Optional[dict], obs, fall_out,
       - 'standing': upright torso with vertical thighs and extended legs
       - 'normal': fallback when no pose features are available
     """
-    if fall_out.fall_detected or fall_out.state == "fallen":
-        return "fallen"
     if fall_out.state == "recovering":
         return "recovering"
+    if fall_out.fall_detected or fall_out.state == "fallen":
+        return "fallen"
     if fall_out.state == "suspected":
         return "suspected"
 
