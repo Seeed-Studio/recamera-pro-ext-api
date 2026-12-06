@@ -631,3 +631,91 @@ def test_loop_telemetry_and_audio_metrics_share_one_counter_and_one_budget(
         assert len(audio_metrics) <= app_ceiling
     finally:
         harness.close()
+
+
+def test_posture_classification_distinguishes_standing_sitting_lying_and_fallen():
+    module = _load_app_module()
+    classify = module.classify_posture
+    make_obs = module.make_observation
+
+    class _MockFallOut:
+        def __init__(self, state="normal", fall_detected=False):
+            self.state = state
+            self.fall_detected = fall_detected
+
+    # 1. Standing: upright torso, straight legs, vertical thighs
+    kpts_standing = [[0.0, 0.0, 0.0]] * 17
+    # shoulders
+    kpts_standing[5] = [300.0, 150.0, 0.9]
+    kpts_standing[6] = [340.0, 150.0, 0.9]
+    # hips
+    kpts_standing[11] = [305.0, 260.0, 0.9]
+    kpts_standing[12] = [335.0, 260.0, 0.9]
+    # knees
+    kpts_standing[13] = [305.0, 360.0, 0.9]
+    kpts_standing[14] = [335.0, 360.0, 0.9]
+    # ankles
+    kpts_standing[15] = [305.0, 460.0, 0.9]
+    kpts_standing[16] = [335.0, 460.0, 0.9]
+    person_standing = {
+        "box": [280.0, 80.0, 360.0, 480.0],
+        "keypoints": kpts_standing,
+        "score": 0.95,
+    }
+    obs_standing = make_obs(person_standing, 0.0, 480, 0.5)
+    assert classify(person_standing, obs_standing, _MockFallOut()) == "standing"
+
+    # 2. Sitting: upright torso, knees bent at ~90 deg, thighs horizontal
+    kpts_sitting = [[0.0, 0.0, 0.0]] * 17
+    # shoulders
+    kpts_sitting[5] = [300.0, 150.0, 0.9]
+    kpts_sitting[6] = [340.0, 150.0, 0.9]
+    # hips
+    kpts_sitting[11] = [300.0, 260.0, 0.9]
+    kpts_sitting[12] = [340.0, 260.0, 0.9]
+    # knees forward
+    kpts_sitting[13] = [380.0, 270.0, 0.9]
+    kpts_sitting[14] = [420.0, 270.0, 0.9]
+    # ankles down
+    kpts_sitting[15] = [380.0, 360.0, 0.9]
+    kpts_sitting[16] = [420.0, 360.0, 0.9]
+    person_sitting = {
+        "box": [280.0, 120.0, 430.0, 380.0],
+        "keypoints": kpts_sitting,
+        "score": 0.92,
+    }
+    obs_sitting = make_obs(person_sitting, 0.0, 480, 0.5)
+    assert classify(person_sitting, obs_sitting, _MockFallOut()) == "sitting"
+
+    # 3. Lying: horizontal torso (torso angle > 55 deg)
+    kpts_lying = [[0.0, 0.0, 0.0]] * 17
+    # shoulders and hips horizontally aligned
+    kpts_lying[5] = [150.0, 300.0, 0.9]
+    kpts_lying[6] = [150.0, 340.0, 0.9]
+    kpts_lying[11] = [350.0, 305.0, 0.9]
+    kpts_lying[12] = [350.0, 335.0, 0.9]
+    person_lying = {
+        "box": [100.0, 280.0, 500.0, 360.0],
+        "keypoints": kpts_lying,
+        "score": 0.88,
+    }
+    obs_lying = make_obs(person_lying, 0.0, 480, 0.5)
+    assert classify(person_lying, obs_lying, _MockFallOut()) == "lying"
+
+    # 4. Fallen: fall_detected or state is fallen
+    assert classify(person_standing, obs_standing,
+                    _MockFallOut(state="fallen", fall_detected=True)) == "fallen"
+    assert classify(person_sitting, obs_sitting,
+                    _MockFallOut(state="suspected")) == "suspected"
+
+
+def test_eldercare_loads_temporal_profile_and_requires_confirmation(monkeypatch):
+    module = _load_app_module()
+    monkeypatch.setattr(module.EldercareMonitorApp, "_build_asr", lambda self: None)
+    app = module.EldercareMonitorApp()
+    app.setup(_effective_config(MANIFEST))
+    try:
+        assert app._temporal_profile is not None
+        assert app._fall_config.temporal_confirmation_required is True
+    finally:
+        app.finish()

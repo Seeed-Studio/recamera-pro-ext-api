@@ -1,0 +1,273 @@
+{
+  "manifest_version": 2,
+  "release": {
+    "sequence": 1,
+    "channel": "stable"
+  },
+  "compatibility": {
+    "platform_profile": "rv1126b-linux-gnu-cp311-rknn232-v1",
+    "arch": "aarch64",
+    "python": "==3.11.*",
+    "kit_api": ">=0.1,<1",
+    "sdk_abi": ">=1.3,<2"
+  },
+  "python": {
+    "runtime_profile": "recamera-ai-cp311-v1",
+    "isolation": "per-release",
+    "wheels": [],
+    "imports": []
+  },
+  "artifacts": [],
+  "resources": {
+    "claims": [
+      {
+        "name": "camera.frames",
+        "mode": "shared",
+        "required": true
+      },
+      {
+        "name": "npu.rknn",
+        "mode": "scheduled",
+        "required": false
+      },
+      {
+        "name": "result.publish",
+        "mode": "brokered",
+        "required": true
+      }
+    ],
+    "limits": {
+      "memory_mb": 96,
+      "cpu_percent": 100,
+      "storage_mb": 8,
+      "shutdown_grace_sec": 10
+    }
+  },
+  "permissions": {
+    "sdk": [
+      "frame.read",
+      "npu.infer",
+      "result.publish"
+    ],
+    "filesystem": {
+      "read": [
+        "app"
+      ],
+      "write": [
+        "appdata",
+        "tmp"
+      ]
+    },
+    "network": {
+      "listen": [],
+      "outbound": [
+        "configured.outputs"
+      ]
+    }
+  },
+  "health": {
+    "protocol": "kit-health-v1",
+    "startup_timeout_sec": 60,
+    "stabilization_sec": 2,
+    "liveness_interval_sec": 10,
+    "liveness_failures": 3,
+    "restart": {
+      "policy": "on-failure",
+      "max_attempts": 3,
+      "window_sec": 300,
+      "backoff_sec": [
+        1,
+        5,
+        15
+      ]
+    }
+  },
+  "instances": {
+    "max": 1,
+    "config_scope": "app",
+    "data_scope": "app",
+    "endpoint_mode": "allocated"
+  },
+  "id": "rehab-posture-analysis",
+  "name": "Rehab Posture Analysis",
+  "name_zh": "复健姿态分析",
+  "version": "0.1.0",
+  "type": "self-hosted",
+  "description": "Rehabilitation posture analysis measuring joint flexion and abduction angles, detecting shoulder shrug and trunk lean compensations with debouncing, and rendering real-time skeleton overlay with metrics panel via Result Hub v2 geometry[].",
+  "description_zh": "复健姿态分析：量化关节屈曲与肩外展角度，通过防抖算法判定耸肩与躯干侧倾代偿动作，并利用 Result Hub v2 geometry[] 在浏览器叠加层呈现高亮骨骼与量化看板。",
+  "author": "Seeed reCamera Pro",
+  "entry": "app.py",
+  "package": {
+    "exclude": [
+      "test_*.py",
+      "*.md"
+    ]
+  },
+  "capabilities": [
+    "output"
+  ],
+  "ui": {
+    "overlay": {
+      "entry": "web/overlay.html",
+      "sha256": "f33c0f9319c49f536e76d80c4a0302560f2b9241847c9b6ba1dcf1ea5ed0dd17"
+    }
+  },
+  "needs_model": true,
+  "models": [
+    {
+      "id": "yolo11n_pose_33kpt",
+      "file": "models/yolo11n_pose_33kpt_industrial_rv1126b_int8.rknn",
+      "file_sg2002": "models/yolo11n_pose_33kpt_industrial_sg2002_int8.cvimodel",
+      "task": "pose",
+      "input": [
+        1,
+        640,
+        640,
+        3
+      ],
+      "quant": "int8",
+      "keypoints": "blazepose33",
+      "description": "Industrial 33-keypoint pose estimation model fine-tuned for physical rehabilitation and posture analysis"
+    }
+  ],
+  "tags": [
+    "rehab",
+    "posture",
+    "overlay",
+    "kinematics",
+    "pose",
+    "npu",
+    "blazepose33"
+  ],
+  "render": {
+    "schema_version": 1,
+    "geometry": {
+      "types": [
+        "point",
+        "line",
+        "polyline",
+        "polygon"
+      ],
+      "max_items": 128,
+      "max_points": 256,
+      "style": {
+        "color": "#00ff00",
+        "line_width": 2,
+        "opacity": 1
+      }
+    }
+  },
+  "output": {
+    "contract_version": 2,
+    "sink": "ws",
+    "schema": "geometry[]{type,points,id,label,style}",
+    "default_channel": [
+      "ws"
+    ],
+    "default_mode": "raw",
+    "fields": [
+      {
+        "name": "geometry",
+        "from": "geometry[]",
+        "type": "geometry[]",
+        "coord": "pixel_points",
+        "description": "Overlay drawing primitives in original-frame pixels"
+      }
+    ],
+    "default_mapping": [
+      {
+        "source": "geometry | length",
+        "target": "primitive_count",
+        "topic": "recamera/{{ app }}/summary"
+      }
+    ]
+  },
+  "config_schema": {
+    "groups": [
+      {
+        "key": "rehab_thresholds",
+        "title": "Rehab Settings",
+        "title_zh": "复健设置与阈值",
+        "items": [
+          {
+            "key": "exercise",
+            "type": "enum",
+            "apply": "live",
+            "title": "Exercise",
+            "title_zh": "复健项目",
+            "options": [
+              "shoulder_abduction",
+              "squat",
+              "bicep_curl",
+              "knee_extension"
+            ],
+            "option_labels": [
+              "Shoulder Abduction",
+              "Squat / Sit-to-Stand",
+              "Bicep Curl",
+              "Seated Knee Extension"
+            ],
+            "option_labels_zh": [
+              "肩外展抬升",
+              "深蹲与坐立",
+              "屈肘肌力评测",
+              "坐姿伸膝评测"
+            ],
+            "default": "shoulder_abduction"
+          },
+          {
+            "key": "simulate",
+            "type": "boolean",
+            "apply": "live",
+            "title": "Simulation Mode",
+            "title_zh": "仿真模式",
+            "default": true
+          },
+          {
+            "key": "shrug_threshold_deg",
+            "type": "number",
+            "apply": "live",
+            "title": "Shrug Threshold (deg)",
+            "title_zh": "耸肩代偿判定阈值（度）",
+            "default": 10.0,
+            "min": 1.0,
+            "max": 45.0,
+            "step": 0.5
+          },
+          {
+            "key": "trunk_lean_threshold_deg",
+            "type": "number",
+            "apply": "live",
+            "title": "Trunk Lean Threshold (deg)",
+            "title_zh": "躯干侧倾判定阈值（度）",
+            "default": 12.0,
+            "min": 1.0,
+            "max": 45.0,
+            "step": 0.5
+          },
+          {
+            "key": "debounce_frames",
+            "type": "integer",
+            "apply": "live",
+            "title": "Debounce Frames",
+            "title_zh": "判定生效防抖帧数",
+            "default": 3,
+            "min": 1,
+            "max": 15
+          },
+          {
+            "key": "min_conf",
+            "type": "number",
+            "apply": "live",
+            "title": "Min Confidence",
+            "title_zh": "关键点最小置信度",
+            "default": 0.4,
+            "min": 0.1,
+            "max": 0.9,
+            "step": 0.05
+          }
+        ]
+      }
+    ]
+  }
+}
