@@ -52,13 +52,19 @@ Run on device (inference + audio capture require root):
     python3 -m kit.run /userdata/local/apps/eldercare-monitor \\
         --model models/yolo11n_pose_rawhead_int8.rknn --sink ws --port 8124
 """
+import gzip
+import json
+import math
 import os
 import sys
 import threading
 import time
 import traceback
+from collections import deque
 from dataclasses import replace
-from typing import Optional
+from typing import Dict, List, Optional, Sequence
+
+import numpy as np
 
 from kit.adapters.audio_source import (
     DEFAULT_AUDIO_FILTER,
@@ -71,7 +77,21 @@ from kit.app import App, run_app
 from kit.audio_claim import ExclusiveAudioClaim
 from kit.errors import ConfigurationError
 from kit.lifecycle import PublicationGate
-from kit.logic.geometry import make_observation
+from kit.logic.geometry import (
+    LEFT_ANKLE,
+    LEFT_HIP,
+    LEFT_KNEE,
+    LEFT_SHOULDER,
+    N_KPT,
+    RIGHT_ANKLE,
+    RIGHT_HIP,
+    RIGHT_KNEE,
+    RIGHT_SHOULDER,
+    joint_angle,
+    make_observation,
+    point,
+    visible,
+)
 from kit.logic.temporal import FallConfig, FallDetector
 from kit.logic.tracker import Tracker, TrackerConfig
 from kit.logic.voice_sm import VoiceStateMachine
@@ -86,6 +106,244 @@ ALWAYS_ON_BACKEND = "always-on"
 _SHARED_ASR_DIRS = ("/userdata/local/models/asr", "/userdata/tmp/asr")
 _BUNDLED_ASR_SUBDIR = os.path.join("models", "asr")
 _JOIN_TIMEOUT_SEC = 3.0
+
+
+class _TemporalProfile:
+    """Frozen NumPy weights for the production 48-frame pose gate."""
+
+    window = 48
+    frame_dim = 56
+    feature_dim = 504
+    sample_fps = 15.0
+    stride = 3
+
+    def __init__(self, path: str) -> None:
+        with gzip.open(path, "rt", encoding="utf-8") as source:
+            data = json.load(source)
+        self.frame_mask = np.asarray(data["frame_mask"], dtype=np.float32)
+        self.mean = np.asarray(data["mean"], dtype=np.float32)
+        self.scale = np.asarray(data["scale"], dtype=np.float32)
+        self.w1 = np.asarray(data["w1"], dtype=np.float32).reshape(
+            self.feature_dim, -1)
+        self.b1 = np.asarray(data["b1"], dtype=np.float32)
+        self.w2 = np.asarray(data["w2"], dtype=np.float32)
+        self.b2 = float(data["b2"])
+        self.threshold = float(data["threshold"])
+        self.consecutive = int(data["consecutive"])
+        if (self.frame_mask.shape != (self.frame_dim,) or
+                self.mean.shape != (self.feature_dim,) or
+                self.scale.shape != (self.feature_dim,) or
+                self.w1.shape[0] != self.feature_dim or
+                self.w1.shape[1:] != self.b1.shape or
+                self.w2.shape != self.b1.shape):
+            raise ValueError(f"invalid temporal profile shapes in {path}")
+
+
+class _TemporalClassifier:
+    """Per-track learned gate; a few NumPy matrix ops every third frame."""
+
+    def __init__(self, profile: _TemporalProfile) -> None:
+        self.profile = profile
+        self.frames = deque()
+        self.last_timestamp = -1.0
+        self.last_evaluation = -1.0
+        self.positive_run = 0
+        self.last_probability = 0.0
+        self.last_positive = False
+
+    def reset(self) -> None:
+        self.frames.clear()
+        self.last_timestamp = -1.0
+        self.last_evaluation = -1.0
+        self.positive_run = 0
+        self.last_probability = 0.0
+        self.last_positive = False
+
+    def update(self, frame: np.ndarray, timestamp: float):
+        p = self.profile
+        timestamp = float(timestamp)
+        if self.last_timestamp >= 0.0 and timestamp < self.last_timestamp:
+            self.reset()
+        self.last_timestamp = timestamp
+        self.frames.append((timestamp, frame * p.frame_mask))
+        cutoff = timestamp - (p.window - 1) / p.sample_fps - 0.5
+        while len(self.frames) > 1 and self.frames[1][0] < cutoff:
+            self.frames.popleft()
+
+        evaluated = (self.last_evaluation < 0.0 or
+                     timestamp - self.last_evaluation >=
+                     p.stride / p.sample_fps - 1e-6)
+        if evaluated:
+            self.last_evaluation = timestamp
+            self.last_probability = self._evaluate(timestamp)
+            if self.last_probability >= p.threshold:
+                self.positive_run += 1
+            else:
+                self.positive_run = 0
+            self.last_positive = self.positive_run >= p.consecutive
+        return evaluated, self.last_positive, self.last_probability
+
+    def _evaluate(self, timestamp: float) -> float:
+        p = self.profile
+        history = list(self.frames)
+        sequence = np.empty((p.window, p.frame_dim), dtype=np.float32)
+        source = 0
+        for i in range(p.window):
+            sample_time = timestamp - (p.window - 1 - i) / p.sample_fps
+            while (source + 1 < len(history) and
+                   history[source + 1][0] <= sample_time + 1e-6):
+                source += 1
+            sequence[i] = history[source][1]
+
+        bins = sequence.reshape(6, p.window // 6, p.frame_dim).mean(axis=1)
+        feature = np.concatenate((
+            bins.reshape(-1),
+            sequence.std(axis=0),
+            sequence[-1] - sequence[0],
+            sequence.max(axis=0) - sequence.min(axis=0),
+        )).astype(np.float32, copy=False)
+        normalized = (feature - p.mean) / np.maximum(p.scale, 1e-12)
+        hidden = np.maximum(0.0, normalized @ p.w1 + p.b1)
+        logit = float(hidden @ p.w2 + p.b2)
+        if logit >= 0.0:
+            return 1.0 / (1.0 + math.exp(-logit))
+        exp_logit = math.exp(logit)
+        return exp_logit / (1.0 + exp_logit)
+
+
+def _make_temporal_frame(person: Optional[dict], obs, frame_w: int,
+                         frame_h: int) -> np.ndarray:
+    """Exact 56-value pelvis-centred COCO-17 representation used on Jetson."""
+    out = np.zeros(56, dtype=np.float32)
+    if person is None or frame_w <= 0 or frame_h <= 0:
+        return out
+    kpts = person.get("keypoints")
+    if not isinstance(kpts, (list, tuple)) or len(kpts) < N_KPT:
+        return out
+    try:
+        pose = np.asarray(kpts[:N_KPT], dtype=np.float32)
+    except (TypeError, ValueError):
+        return out
+    if pose.shape != (N_KPT, 3) or not np.all(np.isfinite(pose)):
+        return out
+    xy = pose[:, :2] / np.asarray([frame_w, frame_h], dtype=np.float32)
+    confidence = np.clip(pose[:, 2], 0.0, 1.0)
+
+    def midpoint(a: int, b: int):
+        weight = float(confidence[a] + confidence[b])
+        if weight < 0.1:
+            return np.zeros(2, dtype=np.float32), 0.0
+        point = (xy[a] * confidence[a] + xy[b] * confidence[b]) / weight
+        return point, weight * 0.5
+
+    hip, hip_conf = midpoint(11, 12)
+    shoulder, shoulder_conf = midpoint(5, 6)
+    if hip_conf < 0.1:
+        visible_mask = confidence >= 0.1
+        weight = float(confidence[visible_mask].sum())
+        if weight <= 0.0:
+            return out
+        hip = (xy[visible_mask] * confidence[visible_mask, None]).sum(axis=0) / weight
+
+    scale = float(np.linalg.norm(shoulder - hip)) if shoulder_conf >= 0.1 else 0.0
+    if scale < 0.04:
+        visible_mask = confidence >= 0.1
+        if np.any(visible_mask):
+            span = xy[visible_mask].max(axis=0) - xy[visible_mask].min(axis=0)
+            scale = float(span.max()) * 0.35
+    scale = max(scale, 0.04)
+
+    visible_mask = confidence >= 0.1
+    centred = np.clip((xy - hip) / scale, -4.0, 4.0)
+    out[:34].reshape(N_KPT, 2)[visible_mask] = centred[visible_mask]
+    out[34:51] = confidence
+    out[51] = float(obs.hip_y)
+    out[52] = float(obs.torso_angle_deg) / 90.0
+    out[53] = min(float(obs.bbox_aspect_ratio), 4.0) / 4.0
+    out[54] = float(obs.person_score)
+    out[55] = 1.0 if obs.valid else 0.0
+    return out
+
+
+def classify_posture(person: Optional[dict], obs, fall_out,
+                     kpt_thres: float = 0.5) -> str:
+    """Classify the person's current posture: standing / sitting / lying / fallen.
+
+    Returns one of:
+      - 'fallen': confirmed fall
+      - 'suspected': motion-triggered suspected fall
+      - 'recovering': recovering from a fall
+      - 'lying': horizontal posture (torso angle >= 55 deg or aspect ratio >= 1.25)
+      - 'sitting': upright torso with bent knees, horizontal thighs, or compressed height
+      - 'standing': upright torso with vertical thighs and extended legs
+      - 'normal': fallback when no pose features are available
+    """
+    if fall_out.fall_detected or fall_out.state == "fallen":
+        return "fallen"
+    if fall_out.state == "recovering":
+        return "recovering"
+    if fall_out.state == "suspected":
+        return "suspected"
+
+    if person is None or not obs.valid:
+        return "normal"
+
+    kpts = person.get("keypoints")
+    # 1. Lying posture check (horizontal body orientation)
+    if obs.torso_angle_deg >= 55.0 or obs.bbox_aspect_ratio >= 1.25:
+        return "lying"
+
+    # 2. Upright postures: distinguish sitting vs standing
+    if not isinstance(kpts, (list, tuple)) or len(kpts) < N_KPT:
+        return "sitting" if obs.bbox_aspect_ratio >= 0.65 else "standing"
+
+    # Knee interior angles (hip - knee - ankle), only when all three joints pass visibility
+    # 180° is straight leg, ~90° is sitting right angle
+    ang_l = (
+        joint_angle(point(kpts, LEFT_HIP), point(kpts, LEFT_KNEE), point(kpts, LEFT_ANKLE))
+        if (visible(kpts, LEFT_HIP, kpt_thres)
+            and visible(kpts, LEFT_KNEE, kpt_thres)
+            and visible(kpts, LEFT_ANKLE, kpt_thres))
+        else None
+    )
+    ang_r = (
+        joint_angle(point(kpts, RIGHT_HIP), point(kpts, RIGHT_KNEE), point(kpts, RIGHT_ANKLE))
+        if (visible(kpts, RIGHT_HIP, kpt_thres)
+            and visible(kpts, RIGHT_KNEE, kpt_thres)
+            and visible(kpts, RIGHT_ANKLE, kpt_thres))
+        else None
+    )
+    knee_angles = [a for a in (ang_l, ang_r) if a is not None]
+
+    # Thigh orientations: vector from hip to knee (dx, dy)
+    thigh_angles = []
+    for h_idx, k_idx in ((LEFT_HIP, LEFT_KNEE), (RIGHT_HIP, RIGHT_KNEE)):
+        h_pt = point(kpts, h_idx)
+        k_pt = point(kpts, k_idx)
+        if h_pt and k_pt and visible(kpts, h_idx, kpt_thres) and visible(kpts, k_idx, kpt_thres):
+            dx = abs(k_pt[0] - h_pt[0])
+            dy = k_pt[1] - h_pt[1]
+            if dy > 0:
+                ang = math.degrees(math.atan2(dx, dy))
+                thigh_angles.append(ang)
+
+    # Knee flexion check: sitting knee angle typically 65° to 135°
+    knee_bent = any(65.0 <= a <= 135.0 for a in knee_angles)
+    knee_straight = all(a >= 145.0 for a in knee_angles) if knee_angles else False
+
+    # Thigh angle check: sitting thigh is forward/horizontal (angle >= 40° from vertical)
+    thigh_horizontal = any(ang >= 40.0 for ang in thigh_angles)
+    thigh_vertical = all(ang < 30.0 for ang in thigh_angles) if thigh_angles else False
+
+    if knee_bent or thigh_horizontal:
+        return "sitting"
+    if knee_straight and thigh_vertical:
+        return "standing"
+
+    # Fallback to bounding box proportions if knee/ankle joints are occluded
+    if obs.bbox_aspect_ratio >= 0.65:
+        return "sitting"
+    return "standing"
 
 
 def _is_tier_rknn(name: str) -> bool:
@@ -229,6 +487,13 @@ class EldercareMonitorApp(App):
         """
         super().setup(config)
 
+        profile_file = os.path.realpath(os.path.join(
+            self._app_root(), "models", "temporal_yolo11s_pose_v1.json.gz"))
+        self._temporal_profile = (
+            _TemporalProfile(profile_file) if os.path.isfile(profile_file) else None
+        )
+        self.temporal_classifiers = {}
+
         cfg = self._build_fall_config()
         self._fall_config = cfg
         self.metrics_max_hz = min(5.0, max(0.0, float(self.metrics_max_hz)))
@@ -257,22 +522,32 @@ class EldercareMonitorApp(App):
               f"kpt={self.keypoint_confidence} torso>="
               f"{cfg.torso_angle_threshold_deg} confirm={cfg.confirmation_sec}s "
               f"cooldown={cfg.cooldown_sec}s asr={self.asr_backend} "
+              f"temporal={cfg.temporal_confirmation_required} "
               f"metrics<={self.metrics_max_hz}Hz", flush=True)
 
     def _build_fall_config(self) -> FallConfig:
         """One `FallConfig` from the already-bound knobs.
 
-        `temporal_confirmation_required=False` is deliberate and load-bearing:
-        that gate is satisfied by a learned 48-frame classifier, which this app
-        does not carry (`apps/fall-detection` ships the frozen profile for it).
-        Leaving it on would make `FallDetector` unable to ever confirm a fall.
+        When the bundled 48-frame temporal profile is present, require temporal
+        confirmation to eliminate false alarms from ordinary bending / sitting.
+        Fallback to geometry-only confirmation if the profile asset is absent.
         """
+        temporal_required = getattr(self, "_temporal_profile", None) is not None
         return FallConfig(
-            temporal_confirmation_required=False,
+            temporal_confirmation_required=temporal_required,
             torso_angle_threshold_deg=float(self.torso_angle_threshold_deg),
             confirmation_sec=float(self.confirmation_sec),
             cooldown_sec=float(self.cooldown_sec),
         ).clamp()
+
+    def _temporal_for(self, track_id: int):
+        if getattr(self, "_temporal_profile", None) is None:
+            return None
+        classifier = self.temporal_classifiers.get(track_id)
+        if classifier is None:
+            classifier = _TemporalClassifier(self._temporal_profile)
+            self.temporal_classifiers[track_id] = classifier
+        return classifier
 
     def on_params_changed(self, changed):
         """Re-apply only what the auto-bind cannot: the derived fall config.
@@ -292,13 +567,20 @@ class EldercareMonitorApp(App):
         self.metrics_max_hz = min(5.0, max(0.0, float(self.metrics_max_hz)))
         print(f"[{self.id}] hot-reload changed={sorted(changed or ())} "
               f"torso>={cfg.torso_angle_threshold_deg} "
-              f"confirm={cfg.confirmation_sec}s cooldown={cfg.cooldown_sec}s",
+              f"confirm={cfg.confirmation_sec}s cooldown={cfg.cooldown_sec}s "
+              f"temporal={cfg.temporal_confirmation_required}",
               flush=True)
 
     # -- ASR backend (app-owned, built before READY) --------------------------- #
     def _app_root(self) -> str:
+        app_dir = getattr(self, "_app_dir", None) or getattr(self, "app_dir", None)
+        if app_dir and os.path.isdir(app_dir):
+            return os.path.realpath(app_dir)
         from kit import config as kit_config
-        return os.path.realpath(kit_config.app_dir_of(self))
+        resolved = kit_config.app_dir_of(self)
+        if os.path.isfile(os.path.join(resolved, "manifest.json")):
+            return os.path.realpath(resolved)
+        return os.path.dirname(os.path.abspath(__file__))
 
     def _uses_managed_v2_inference(self) -> bool:
         """Whether the RK ASR will cross the appmgr-authorized daemon boundary."""
@@ -547,10 +829,9 @@ class EldercareMonitorApp(App):
     def _advance_tracks(self, results, frame):
         """One frame of multi-person fall reasoning -> events.
 
-        Same call shape as `apps/fall-detection/app.py` against the same kit
-        building blocks (`Tracker` + `make_observation` + `FallDetector`); the
-        48-frame learned gate that app adds on top is not carried over, so the
-        merged app confirms on the geometric state machine alone.
+        Combines Tracker association, 48-frame temporal MLP confirmation,
+        geometry-based FallDetector state machine, and multi-posture
+        classification (standing, sitting, lying, fallen).
         """
         results = list(results or [])
         events = []
@@ -570,11 +851,28 @@ class EldercareMonitorApp(App):
                 self.detectors[track.track_id] = detector
             obs = make_observation(person, frame.pts, frame.h,
                                    self.keypoint_confidence)
-            out = detector.update(obs)
+
+            temporal = self._temporal_for(track.track_id)
+            if temporal is not None:
+                temporal_frame = _make_temporal_frame(
+                    person, obs, int(frame.w), int(frame.h))
+                evaluated, temporal_positive, temporal_probability = temporal.update(
+                    temporal_frame, frame.pts)
+                out = detector.update(
+                    obs,
+                    temporal_available=True,
+                    temporal_positive=temporal_positive,
+                    temporal_probability=temporal_probability,
+                )
+            else:
+                out = detector.update(obs)
+
+            posture = classify_posture(person, obs, out, self.keypoint_confidence)
 
             if person is not None:
                 person["track_id"] = track.track_id
                 person["state"] = out.state
+                person["posture"] = posture
                 person["fall_detected"] = out.fall_detected
                 person["event_id"] = out.event_id
                 person["person_score"] = float(person.get("score", 0.0))
@@ -584,6 +882,7 @@ class EldercareMonitorApp(App):
                 "track_id": track.track_id,
                 "visible": person is not None,
                 "state": out.state,
+                "posture": posture,
                 "fall_detected": out.fall_detected,
                 "event_id": out.event_id,
             })
@@ -593,13 +892,14 @@ class EldercareMonitorApp(App):
                     "kind": "fall",
                     "track_id": track.track_id,
                     "event_id": out.event_id,
-                    "state": out.state,
+                    "state": "fallen",
                 })
                 print(f"[{self.id}] *** FALL event track={track.track_id} "
                       f"#{out.event_id} at pts={frame.pts:.2f} ***", flush=True)
 
         for track_id in self.tracker.removed_ids:
             self.detectors.pop(track_id, None)
+            self.temporal_classifiers.pop(track_id, None)
         return events
 
     # -- teardown ------------------------------------------------------------- #
