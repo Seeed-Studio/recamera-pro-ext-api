@@ -455,7 +455,7 @@
     var kps = keypointsOf(r);
     var box = normalizeBox(r.box || r.bbox);
     var tid = num(r.track_id !== undefined ? r.track_id : r.trackId);
-    var st = typeof r.state === "string" ? r.state : null;
+    var st = typeof r.posture === "string" ? r.posture : (typeof r.state === "string" ? r.state : null);
     var kind = String(r.kind || r.type || "").toLowerCase();
     var personish = !!kps || tid !== null || st !== null ||
                     kind === "person" || kind === "pose" || kind === "pose_state";

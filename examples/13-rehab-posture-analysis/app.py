@@ -23,6 +23,7 @@ if ROOT not in sys.path:
 
 from kit.app import App, run_app
 from kit.geometry import GeometryBuilder
+from kit.logic.tracker import Tracker, TrackerConfig
 
 try:
     from exercises import get_exercise_tracker
@@ -45,11 +46,14 @@ class RehabPostureAnalysisApp(App):
     needs_model = True  # Standard declaration: kit binds pose RKNN or cvimodel when available
 
     def _load_model(self, path: str) -> Any:
-        """Gracefully handle environments without NPU hardware."""
+        """Allow missing NPU backend only when simulation mode is enabled."""
         try:
             return super()._load_model(path)
-        except Exception:
-            return None
+        except Exception as exc:
+            if getattr(self, "simulate", True):
+                print(f"[{self.id}] NPU model load skipped in simulate mode: {exc}", flush=True)
+                return None
+            raise
 
     def setup(self, config: Optional[Mapping[str, Any]] = None) -> None:
         super().setup(config or {})
@@ -71,6 +75,8 @@ class RehabPostureAnalysisApp(App):
         )
 
         self._init_tracker()
+        self.subject_tracker = Tracker(TrackerConfig(iou_threshold=0.3))
+        self._active_subject_id: Optional[int] = None
         self.renderer = RehabGeometryRenderer()
         self._frame_no = 0
         self._telemetry_t = None
@@ -347,6 +353,50 @@ class RehabPostureAnalysisApp(App):
 
     generate_simulated_pose = _generate_simulated_pose
 
+    def _select_tracked_subject(self, results: Sequence[Mapping[str, Any]], t: float, w: int, h: int) -> Any:
+        """Follow a single tracked subject across frames; reset exercise state on subject change."""
+        if not results:
+            return None
+        dets = []
+        valid_results = []
+        for r in results:
+            box = r.get("box") or r.get("bbox")
+            if box is None and r.get("keypoints"):
+                pts = [p for p in r["keypoints"] if len(p) >= 2]
+                if pts:
+                    xs = [float(p[0]) for p in pts]
+                    ys = [float(p[1]) for p in pts]
+                    box = [min(xs), min(ys), max(xs), max(ys)]
+            if box is not None and len(box) >= 4:
+                dets.append({"box": list(box[:4]), "score": float(r.get("score", 1.0))})
+                valid_results.append((box, r))
+        if not dets:
+            return None
+
+        tracks = self.subject_tracker.update(dets, t, max(1, w), max(1, h))
+        if not tracks:
+            return None
+
+        chosen = None
+        if self._active_subject_id is not None:
+            for tr in tracks:
+                if tr.track_id == self._active_subject_id:
+                    chosen = tr
+                    break
+        if chosen is None:
+            chosen = max(tracks, key=lambda tr: tr.score)
+            if self._active_subject_id != chosen.track_id:
+                self._active_subject_id = chosen.track_id
+                self._init_tracker()
+
+        fw, fh = float(max(1, w)), float(max(1, h))
+        best_r = min(
+            valid_results,
+            key=lambda item: (((item[0][0] + item[0][2]) * 0.5 / fw - chosen.cx) ** 2 +
+                              ((item[0][1] + item[0][3]) * 0.5 / fh - chosen.cy) ** 2),
+        )[1]
+        return best_r.get("keypoints")
+
     def run(self) -> None:
         """Standard live camera frame loop with single-frame exception isolation."""
         for frame in self.frames():
@@ -366,7 +416,7 @@ class RehabPostureAnalysisApp(App):
                             getattr(x, "info", None),
                             conf_thres=self.min_conf,
                         )
-                        pose_dict = results[0]["keypoints"] if results else None
+                        pose_dict = self._select_tracked_subject(results, frame.pts, w, h)
                     except Exception as p_err:
                         print(f"[{self.id}] pose postprocess error: {p_err}", flush=True)
                         pose_dict = None

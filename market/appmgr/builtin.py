@@ -349,23 +349,6 @@ def wait_stopped(timeout: Optional[float] = None,
         time.sleep(min(poll_interval, max(0.0, deadline - now)))
 
 
-def is_rkipc_alive() -> bool:
-    try:
-        if not os.path.isdir("/proc"):
-            return True
-        for entry in os.listdir("/proc"):
-            if entry.isdigit():
-                try:
-                    with open(os.path.join("/proc", entry, "comm"), "r") as f:
-                        if f.read().strip() == "rkipc":
-                            return True
-                except (OSError, IOError):
-                    pass
-        return False
-    except Exception:
-        return True
-
-
 def stop(timeout: Optional[float] = None,
          poll_interval: Optional[float] = None) -> dict:
     """Disable built-in inference and wait for its RKNN teardown barrier.
@@ -390,14 +373,6 @@ def stop(timeout: Optional[float] = None,
     try:
         status = wait_stopped(timeout=timeout, poll_interval=poll_interval)
     except BuiltinError as e:
-        if not is_rkipc_alive() and ("status probe failed" in str(e) or "connection" in str(e).lower()):
-            print("[appmgr] rkipc is not running; builtin inference is stopped",
-                  flush=True)
-            return {
-                "stop_confirmed": True,
-                "confirmed_status": {"iEnable": 0, "sStatus": "stopped", "iActualFPS": 0},
-                "warning": "rkipc daemon not running",
-            }
         if post_error is not None:
             raise BuiltinError("builtin disable request failed (%s); %s" %
                                (post_error, e)) from e

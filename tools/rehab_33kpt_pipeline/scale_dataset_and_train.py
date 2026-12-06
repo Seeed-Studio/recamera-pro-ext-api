@@ -68,12 +68,25 @@ def download_coco_val(data_dir: Path) -> Path:
 
     zip_path = data_dir / "val2017.zip"
     if not zip_path.exists():
-        url = "http://images.cocodataset.org/zips/val2017.zip"
+        url = "https://images.cocodataset.org/zips/val2017.zip"
         print(f"[download] Downloading MS COCO val2017 from {url}...", flush=True)
         urllib.request.urlretrieve(url, zip_path)
 
+    expected_sha256 = os.environ.get("COCO_VAL2017_SHA256", "").strip()
+    if expected_sha256:
+        import hashlib
+        h = hashlib.sha256()
+        with open(zip_path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        if h.hexdigest().lower() != expected_sha256.lower():
+            raise RuntimeError(f"val2017.zip SHA256 mismatch: {h.hexdigest()} != {expected_sha256}")
+
     print(f"[unzip] Extracting {zip_path}...", flush=True)
     with zipfile.ZipFile(zip_path, "r") as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise RuntimeError(f"Corrupt entry in {zip_path}: {bad}")
         zf.extractall(data_dir)
     return coco_img_dir
 

@@ -26,6 +26,11 @@
         "required": true
       },
       {
+        "name": "npu.rknn",
+        "mode": "scheduled",
+        "required": false
+      },
+      {
         "name": "result.publish",
         "mode": "brokered",
         "required": true
@@ -41,6 +46,7 @@
   "permissions": {
     "sdk": [
       "frame.read",
+      "npu.infer",
       "result.publish"
     ],
     "filesystem": {

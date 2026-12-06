@@ -859,7 +859,8 @@ class EldercareMonitorApp(App):
 
             if person is not None:
                 person["track_id"] = track.track_id
-                person["state"] = posture
+                person["state"] = out.state
+                person["posture"] = posture
                 person["fall_detected"] = out.fall_detected
                 person["event_id"] = out.event_id
                 person["person_score"] = float(person.get("score", 0.0))
@@ -868,7 +869,8 @@ class EldercareMonitorApp(App):
                 "kind": "pose_state",
                 "track_id": track.track_id,
                 "visible": person is not None,
-                "state": posture,
+                "state": out.state,
+                "posture": posture,
                 "fall_detected": out.fall_detected,
                 "event_id": out.event_id,
             })

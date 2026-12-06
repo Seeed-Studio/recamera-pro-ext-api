@@ -66,10 +66,16 @@ def compute_iou(b1, b2):
 
 
 def main():
-    root = Path("/home/harvest/project/recamera/recamera_pro")
+    import argparse
+    parser = argparse.ArgumentParser(description="Compute real RKNN INT8 vs ONNX FP32 quantization degradation")
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument("--img-dir", type=Path, required=True, help="Directory containing evaluation images")
+    args = parser.parse_args()
+
+    root = args.root
     onnx_path = root / "examples/13-rehab-posture-analysis/models/yolo11n_pose_33kpt_fused_640.onnx"
     int8_json = root / "examples/13-rehab-posture-analysis/models/rknn_int8_real_eval.json"
-    img_dir = Path("/home/harvest/.gemini/antigravity-cli/brain/850e8490-ef25-480c-ac6e-b1127b04c250/audit_samples")
+    img_dir = args.img_dir
 
     with open(int8_json, "r") as f:
         rknn_data = json.load(f)
