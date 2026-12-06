@@ -79,8 +79,24 @@
              '"Source Han Sans SC","Microsoft YaHei",-apple-system,' +
              'BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif';
 
-  var STATE_LABEL = { normal: "站立", fallen: "跌倒", lying: "躺卧" };
-  var STATE_COLOR = { normal: C.accent, fallen: C.danger };
+  var STATE_LABEL = {
+    standing: "站立",
+    sitting: "坐姿",
+    lying: "躺卧",
+    fallen: "跌倒",
+    suspected: "疑似跌倒",
+    recovering: "恢复中",
+    normal: "正常"
+  };
+  var STATE_COLOR = {
+    standing: C.accent,
+    sitting: "#38bdf8",
+    lying: "#a78bfa",
+    fallen: C.danger,
+    suspected: "#fbbf24",
+    recovering: "#34d399",
+    normal: C.accent
+  };
 
   var port = window.__overlayPort || null;
   var canvas = document.getElementById("stage");

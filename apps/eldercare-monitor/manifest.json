@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 6,
+    "sequence": 11,
     "channel": "stable"
   },
   "compatibility": {
@@ -261,7 +261,7 @@
   "id": "eldercare-monitor",
   "name": "Elder Care Monitor",
   "name_zh": "居家养老监控",
-  "version": "0.1.0",
+  "version": "0.1.6",
   "image": "/appcenter/apps/eldercare-monitor.png",
   "icon": {
     "path": "icon.png",
