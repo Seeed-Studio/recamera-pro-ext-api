@@ -379,3 +379,42 @@ def test_postprocess_33_keypoints_full_output():
     assert res_default[0]["kpt_count"] == 33
     assert len(res_default[0]["keypoints"]) == 33
 
+
+def test_postprocess_fused_head_33kpt_contract():
+    """Verify single fused tensor [1, 104, 8400] output decoding and un-letterboxing."""
+    fused = np.zeros((1, 104, 8400), dtype=np.float32)
+    # Put an active person detection at anchor 0
+    # Box: cx=320, cy=240, w=100, h=200
+    fused[0, 0, 0] = 320.0
+    fused[0, 1, 0] = 240.0
+    fused[0, 2, 0] = 100.0
+    fused[0, 3, 0] = 200.0
+    fused[0, 4, 0] = 0.95  # Score
+
+    # 33 keypoints
+    for j in range(33):
+        fused[0, 5 + j * 3, 0] = 310.0 + j * 2.0  # x
+        fused[0, 6 + j * 3, 0] = 230.0 + j * 1.5  # y
+        fused[0, 7 + j * 3, 0] = 0.88             # conf
+
+    # Test mode with 1 tensor
+    res = postprocess([fused], None, conf_thres=0.5, n_kpt=33)
+    assert len(res) == 1
+    det = res[0]
+    assert det["kpt_count"] == 33
+    assert len(det["keypoints"]) == 33
+    assert det["score"] == pytest.approx(0.95, abs=1e-3)
+    # Box xyxy: [320-50, 240-100, 320+50, 240+100] = [270, 140, 370, 340]
+    np.testing.assert_allclose(det["box"], [270.0, 140.0, 370.0, 340.0], atol=1e-2)
+
+    # Test transposed input [1, 8400, 104]
+    fused_trans = np.transpose(fused, (0, 2, 1))
+    res_trans = postprocess([fused_trans], None, conf_thres=0.5, n_kpt=33)
+    assert len(res_trans) == 1
+    assert res_trans[0]["kpt_count"] == 33
+
+    # Test invalid channels raises ContractError
+    invalid_fused = np.zeros((1, 85, 8400), dtype=np.float32)
+    with pytest.raises(ContractError):
+        postprocess([invalid_fused], None, conf_thres=0.5)
+

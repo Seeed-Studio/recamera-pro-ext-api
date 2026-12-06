@@ -72,9 +72,9 @@ def _decode_pose(
       scores: (M,) person confidence scores.
       keypoints: (M, n_kpt, 3) in letterbox space (x, y, conf).
     """
-    if outputs is None or not hasattr(outputs, "__len__") or len(outputs) != 9:
+    if outputs is None or not hasattr(outputs, "__len__") or len(outputs) not in (1, 9):
         raise ContractError(
-            f"Expected exactly 9 output tensors (3 scales x 3 branches), got "
+            f"Expected 9 output tensors (rawhead 3 scales x 3 branches) or 1 output tensor (fused head), got "
             f"{len(outputs) if hasattr(outputs, '__len__') else type(outputs)}"
         )
 
@@ -90,6 +90,66 @@ def _decode_pose(
     else:
         expected_kpt_ch = None
 
+    # ---- Branch 1: Single Fused Head Tensor [1, C, num_anchors] or [1, num_anchors, C] ----
+    if len(outputs) == 1:
+        arr = np.asarray(outputs[0])
+        if arr.ndim != 3:
+            raise ContractError(f"Fused output must be 3D tensor, got shape {arr.shape} (ndim={arr.ndim})")
+        if arr.shape[0] != 1:
+            raise ContractError(f"Fused output batch dimension must be 1, got shape {arr.shape}")
+
+        if arr.shape[1] in (56, 104):
+            # [1, C, N]
+            pass
+        elif arr.shape[2] in (56, 104):
+            # [1, N, C] -> transpose to [1, C, N]
+            arr = np.transpose(arr, (0, 2, 1))
+        else:
+            raise ContractError(
+                f"Fused tensor channel count must be 56 (17 kpt) or 104 (33 kpt), got shape {arr.shape}"
+            )
+
+        c = arr.shape[1]
+        resolved_n_kpt = (c - 5) // 3
+        if n_kpt is not None and resolved_n_kpt != n_kpt:
+            raise ContractError(
+                f"Fused tensor channels indicate {resolved_n_kpt} keypoints (C={c}), but requested n_kpt={n_kpt}"
+            )
+
+        cx = arr[0, 0, :]
+        cy = arr[0, 1, :]
+        w = arr[0, 2, :]
+        h = arr[0, 3, :]
+        scores = arr[0, 4, :]
+        kpts_raw = arr[0, 5:, :]  # [3 * resolved_n_kpt, N]
+
+        # Sigmoid safeguard for scores and confidences if unactivated
+        if float(scores.min()) < 0.0 or float(scores.max()) > 1.0:
+            scores = _sigmoid(scores)
+
+        keep = np.nonzero(scores >= conf_thres)[0]
+        if keep.size == 0:
+            return (
+                np.zeros((0, 4), dtype=np.float32),
+                np.zeros((0,), dtype=np.float32),
+                np.zeros((0, resolved_n_kpt, 3), dtype=np.float32),
+            )
+
+        x1 = cx[keep] - w[keep] / 2.0
+        y1 = cy[keep] - h[keep] / 2.0
+        x2 = cx[keep] + w[keep] / 2.0
+        y2 = cy[keep] + h[keep] / 2.0
+        xyxy = np.stack([x1, y1, x2, y2], axis=1).astype(np.float32)
+
+        # Reshape keypoints to (k, resolved_n_kpt, 3)
+        kpts_sel = kpts_raw[:, keep].T.reshape(-1, resolved_n_kpt, 3).astype(np.float32)
+        # Ensure keypoint visibility is [0, 1]
+        if float(kpts_sel[:, :, 2].min()) < 0.0 or float(kpts_sel[:, :, 2].max()) > 1.0:
+            kpts_sel[:, :, 2] = _sigmoid(kpts_sel[:, :, 2])
+
+        return (xyxy, scores[keep].astype(np.float32), kpts_sel)
+
+    # ---- Branch 2: 9 Leaf Conv Outputs (Raw Head) ----
     tensors: list[np.ndarray] = []
     by_scale: dict[tuple[int, int], list[np.ndarray]] = {}
 
