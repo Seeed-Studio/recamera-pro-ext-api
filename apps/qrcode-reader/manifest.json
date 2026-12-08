@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 12,
+    "sequence": 19,
     "channel": "stable"
   },
   "compatibility": {
@@ -14,8 +14,23 @@
   "python": {
     "runtime_profile": "recamera-ai-cp311-v1",
     "isolation": "per-release",
-    "wheels": [],
-    "imports": []
+    "wheels": [
+      {
+        "name": "zxing-cpp",
+        "version": "3.2.1",
+        "filename": "zxing_cpp-3.2.1-cp311-cp311-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl",
+        "file": "wheels/zxing_cpp-3.2.1-cp311-cp311-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl",
+        "sha256": "9d01f5444a0a8174ec578f7304426cc3db0468909de68e2e6f16f333b8dc1b25",
+        "size": 1046421,
+        "tags": [
+          "cp311-cp311-manylinux_2_26_aarch64.manylinux_2_28_aarch64"
+        ],
+        "source": "bundled"
+      }
+    ],
+    "imports": [
+      "zxingcpp"
+    ]
   },
   "artifacts": [
     {
@@ -141,7 +156,7 @@
   },
   "id": "qrcode-reader",
   "name": "QR Code Reader",
-  "version": "0.1.6",
+  "version": "0.1.11",
   "image": "/appcenter/apps/qrcode-reader.png",
   "icon": {
     "path": "icon.png",
@@ -261,36 +276,6 @@
   "config_schema": {
     "groups": [
       {
-        "key": "video",
-        "title": "Capture resolution",
-        "title_zh": "采集分辨率",
-        "items": [
-          {
-            "key": "resolution",
-            "type": "select",
-            "apply": "restart",
-            "title": "Resolution (4K/1080p via RTSP main stream; 720p via frame broker)",
-            "title_zh": "分辨率（4K/1080p 走 RTSP 主码流；720p 走帧 broker）",
-            "default": "4k",
-            "options": [
-              "4k",
-              "1080p",
-              "720p"
-            ],
-            "option_labels": [
-              "4K (3840x2160, ~4.5 fps)",
-              "1080p (1920x1080, ~7 fps)",
-              "720p (1280x720, ~27 fps)"
-            ],
-            "option_labels_zh": [
-              "4K（3840x2160，约 4.5 帧/秒）",
-              "1080p（1920x1080，约 7 帧/秒）",
-              "720p（1280x720，约 27 帧/秒）"
-            ]
-          }
-        ]
-      },
-      {
         "key": "recording",
         "title": "Event recording (application decides)",
         "title_zh": "事件录像（由应用判断）",
@@ -313,6 +298,25 @@
             "max": 3600,
             "step": 1,
             "default": 10
+          }
+        ]
+      },
+      {
+        "key": "indicator",
+        "title": "SenseCAP Indicator forwarding",
+        "title_zh": "转发到 SenseCAP Indicator",
+        "description": "Forward decoded QR texts to a SenseCAP Indicator over HTTP POST.",
+        "description_zh": "将识别到的二维码文本通过 HTTP POST 转发到 SenseCAP Indicator。",
+        "items": [
+          {
+            "key": "indicator_url",
+            "type": "string",
+            "apply": "live",
+            "title": "Indicator URL (empty = off)",
+            "title_zh": "Indicator 地址（留空不转发）",
+            "help": "e.g. http://192.168.4.123/qr -- leave empty to disable forwarding. Same text is sent at most once per 60 s.",
+            "help_zh": "如 http://192.168.4.123/qr，留空不转发。相同文本 60 秒内只转发一次。",
+            "default": ""
           }
         ]
       }

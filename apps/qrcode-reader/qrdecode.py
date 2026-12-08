@@ -1,29 +1,41 @@
 """
-qrdecode.py -- app-bundled robust CPU QR decoder (qrcode-reader 0.2.2).
+qrdecode.py -- app-bundled robust CPU QR decoder (qrcode-reader 0.1.9).
 
-Based on kit/logic/qrcode.py (same wire protocol, same fork isolation), with
-three reliability fixes that the firmware kit does not have. It is bundled
-INSIDE the app package because kit itself is firmware-owned and is NOT shipped
-per app (market/packaging/build.py excludes kit/).
+0.1.9: primary backend = zxing-cpp (bundled official aarch64 wheel, declared
+in manifest python.wheels and expanded offline by appmgr into the per-release
+site-packages). Measured on the customer board (RV1126B, 4K broker frames):
 
-Fixes over kit.logic.qrcode (0.2.0 defects):
+    WeChat tiled full scan (0.1.8)   ~3.07 s   misses small codes per-pass
+    WeChat single full-4K pass       ~2.38 s
+    zxing-cpp full-4K pass           ~0.22-0.38 s   finds ALL codes (160px+)
+    zxing-cpp @1280 downscale        ~0.02-0.07 s   finds ALL codes (160px+)
+
+Strategy hooks used by app.py 0.1.9:
+    decode_fast(frame)  -> global scan at FAST_LONG (1280) long side, quads
+                           mapped back to full-frame px (~15-30 fps on board)
+    decode_full(frame)  -> full-resolution global scan (small-code discovery,
+                           periodic verification; ~0.3 s on board)
+    decode(frame)       -> raw decode at the given resolution (ROI crops)
+
+WeChatQRCode remains as a FALLBACK backend (models/wechat) when zxingcpp is
+not importable, with the exact 0.1.8 behaviour (isolated worker + tiled scan).
+
+Reliability fixes kept from 0.2.2/0.1.8 (both backends):
   1. All crash / respawn / recovery diagnostics go to STDOUT (appmgr captures
-     stdout into logs/app.log; stderr is dropped, which made 0.2.0 failures
-     invisible).
+     stdout into logs/app.log; stderr is dropped).
   2. Crash respawn has exponential backoff when the child dies repeatedly.
-  3. Wedged-worker health probe: the native WeChat detector can enter a bad
-     state where it stays alive but silently returns [] for EVERY frame
-     (verified on device 2026-11-26: same frame decodes fine in a fresh
-     process). After EMPTY_PROBE_N consecutive empty results the wrapper
-     decodes a bundled synthetic QR test image through the SAME worker.
-     Probe decodes -> worker healthy (scene really is empty). Probe returns
-     [] -> worker wedged -> kill + respawn + re-probe, all logged.
+  3. Wedged-worker health probe: after EMPTY_PROBE_N consecutive empty results
+     a bundled synthetic QR is decoded through the SAME worker; probe fails ->
+     kill + respawn + re-probe, all logged.
+  4. fork() children restore default SIGTERM/SIGINT/SIGHUP disposition (kit's
+     _GracefulStop handlers must not surface as fake decode crashes).
 
 Output shape (one dict per successfully decoded, non-empty code):
     {"text": <decoded string>, "quad": [[x,y], [x,y], [x,y], [x,y]]}
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import multiprocessing
 import os
@@ -50,13 +62,65 @@ PROBE_TIMEOUT = float(os.environ.get("QR_PROBE_TIMEOUT", "4"))
 BACKOFF_WINDOW = 60.0     # count crashes inside this window for backoff
 BACKOFF_MAX = 20.0        # cap respawn delay (s)
 
+# -- 0.1.9 fast tier --------------------------------------------------------- #
+FAST_LONG = int(os.environ.get("QR_FAST_LONG", "1280"))
+
+
+def _zxing_available() -> bool:
+    try:
+        return importlib.util.find_spec("zxingcpp") is not None
+    except (ImportError, ValueError):
+        return False
+
 
 def _log(msg: str) -> None:
     # stdout, NOT stderr: appmgr only captures stdout into logs/app.log.
     print("[qrdecode] %s" % msg, file=sys.stdout, flush=True)
 
 
-def _wechat_worker(conn, paths: List[str], det=None) -> None:
+def _zxing_decode(img: np.ndarray, try_invert: bool = True) -> List[Dict[str, Any]]:
+    """zxing-cpp multi-QR read + center-proximity dedup (downscale passes can
+    report the same physical code twice). Quads in the INPUT image's pixels.
+
+    0.1.11: try_invert is a per-call flag. The inverted pass doubles full-res
+    cost (board: 455 ms -> ~280 ms with invert off, 7/7 codes kept) and is
+    only worth its cost on the cheap fast/ROI tiers. The full-res global
+    scan passes try_invert=False (dark-on-light codes; inverted white-on-black
+    codes are still covered by the fast tier + WeChat fallback).
+    """
+    import zxingcpp
+    rs = zxingcpp.read_barcodes(
+        img, formats=zxingcpp.BarcodeFormat.QRCode,
+        try_rotate=True, try_downscale=True, try_invert=try_invert)
+    out: List[Dict[str, Any]] = []
+    centers: List[tuple] = []
+    for r in rs:
+        if not (r.valid and r.text):
+            continue
+        p = r.position
+        quad = [[float(p.top_left.x), float(p.top_left.y)],
+                [float(p.top_right.x), float(p.top_right.y)],
+                [float(p.bottom_right.x), float(p.bottom_right.y)],
+                [float(p.bottom_left.x), float(p.bottom_left.y)]]
+        xs = [q[0] for q in quad]
+        ys = [q[1] for q in quad]
+        cx = (min(xs) + max(xs)) / 2.0
+        cy = (min(ys) + max(ys)) / 2.0
+        size = max(max(xs) - min(xs), max(ys) - min(ys), 1.0)
+        dup = False
+        for mcx, mcy, ms in centers:
+            if ((cx - mcx) ** 2 + (cy - mcy) ** 2) ** 0.5 < 0.6 * max(size, ms):
+                dup = True
+                break
+        if not dup:
+            centers.append((cx, cy, size))
+            out.append({"text": r.text,
+                        "quad": [[int(round(x)), int(round(y))]
+                                 for x, y in quad]})
+    return out
+
+
+def _worker(conn, backend: str, paths: List[str]) -> None:
     """Child process: decode frames off `conn` until the parent goes away."""
     try:
         import resource
@@ -65,11 +129,9 @@ def _wechat_worker(conn, paths: List[str], det=None) -> None:
         pass
 
     # fork() inherits kit's SIGTERM/SIGINT handlers, which RAISE _GracefulStop
-    # (a BaseException) inside whatever syscall the child happens to be in --
-    # observed on device as tracebacks through conn.recv_bytes() and
-    # det.detectAndDecode() on every app restart. The child has no graceful
-    # shutdown to perform; restore default disposition so SIGTERM just kills
-    # it silently and SIGINT never surfaces as a fake decode crash.
+    # (a BaseException) inside whatever syscall the child happens to be in.
+    # The child has no graceful shutdown to perform; restore default
+    # disposition so SIGTERM just kills it silently.
     for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         try:
             signal.signal(_sig, signal.SIG_DFL)
@@ -88,7 +150,15 @@ def _wechat_worker(conn, paths: List[str], det=None) -> None:
     except OSError:
         pass
 
-    if det is None:
+    det = None
+    if backend == "zxing":
+        try:
+            import zxingcpp  # noqa: F401  (presence check; decode re-imports)
+        except Exception:
+            _log("worker: zxingcpp import FAILED: %s" % traceback.format_exc()
+                 .strip().splitlines()[-1])
+            os._exit(3)
+    else:
         try:
             det = cv2.wechat_qrcode.WeChatQRCode(*paths)
         except Exception:
@@ -104,19 +174,23 @@ def _wechat_worker(conn, paths: List[str], det=None) -> None:
             break
         except BaseException:
             # Stray kit stop signals (_GracefulStop) inherited via fork():
-            # die silently instead of printing a bogus traceback (0.2.2
-            # field defect: worker "crashed" at conn.recv_bytes on restart).
+            # die silently instead of printing a bogus traceback.
             os._exit(0)
-        if len(blob) < 12:
+        if len(blob) < 16:
             break
-        h, w, c = struct.unpack("<III", blob[:12])
-        frame = np.frombuffer(blob, dtype=np.uint8, offset=12).reshape(h, w, c)
+        # 0.1.11: header gained a flags word (bit0 = try_invert).
+        h, w, c, flags = struct.unpack("<IIII", blob[:16])
+        frame = np.frombuffer(blob, dtype=np.uint8, offset=16).reshape(h, w, c)
         out: List[Dict[str, Any]] = []
         try:
-            texts, points = det.detectAndDecode(frame)
-            for text, quad in zip(texts, points):
-                if text:
-                    out.append({"text": text, "quad": QrDecoder._quad(quad)})
+            if backend == "zxing":
+                out = _zxing_decode(frame, try_invert=bool(flags & 1))
+            else:
+                texts, points = det.detectAndDecode(frame)
+                for text, quad in zip(texts, points):
+                    if text:
+                        out.append({"text": text,
+                                    "quad": QrDecoder._quad(quad)})
         except cv2.error:
             out = []
         except BaseException as exc:
@@ -135,16 +209,18 @@ def _wechat_worker(conn, paths: List[str], det=None) -> None:
     os._exit(0)
 
 
-class _IsolatedWeChat:
-    """Fork-per-life wrapper around `cv2.wechat_qrcode.WeChatQRCode`.
+class _IsolatedWorker:
+    """Fork-per-life wrapper around a native QR backend (zxing-cpp or WeChat).
 
     `decode()` never raises and never lets a native SIGSEGV reach the caller.
     Adds: stdout diagnostics, crash backoff, and a synthetic-QR health probe
     that detects and rebuilds a wedged (alive-but-always-empty) worker.
     """
 
-    def __init__(self, paths: List[str], timeout: float = _WORKER_TIMEOUT,
+    def __init__(self, backend: str, paths: List[str],
+                 timeout: float = _WORKER_TIMEOUT,
                  health_img: Optional[np.ndarray] = None):
+        self._backend = backend
         self._paths = list(paths)
         self._timeout = timeout
         self._ctx = multiprocessing.get_context("fork")
@@ -156,7 +232,7 @@ class _IsolatedWeChat:
         self._empty_streak = 0
         self._last_probe = 0.0
         self._health_img = health_img
-        # NOTE: never construct the detector in the parent and let fork()
+        # NOTE: never construct a native detector in the parent and let fork()
         # inherit it -- OpenCV dnn state does not survive fork (kit comment).
 
     # -- process lifecycle -------------------------------------------------- #
@@ -182,8 +258,9 @@ class _IsolatedWeChat:
 
     def _spawn(self) -> None:
         parent, child = self._ctx.Pipe(duplex=True)
-        proc = self._ctx.Process(target=_wechat_worker,
-                                 args=(child, self._paths), daemon=True)
+        proc = self._ctx.Process(target=_worker,
+                                 args=(child, self._backend, self._paths),
+                                 daemon=True)
         proc.start()
         child.close()
         self._proc, self._conn = proc, parent
@@ -200,11 +277,11 @@ class _IsolatedWeChat:
                  % (n, BACKOFF_WINDOW, delay))
             time.sleep(delay)
 
-    def _send_recv(self, frame: np.ndarray, timeout: float):
+    def _send_recv(self, frame: np.ndarray, timeout: float, flags: int = 1):
         frame = np.ascontiguousarray(frame)
         h, w = frame.shape[:2]
         c = frame.shape[2] if frame.ndim == 3 else 1
-        self._conn.send_bytes(struct.pack("<III", h, w, c) + frame.tobytes())
+        self._conn.send_bytes(struct.pack("<IIII", h, w, c, flags) + frame.tobytes())
         if not self._conn.poll(timeout):
             raise TimeoutError("qr worker wedged (poll timeout)")
         return json.loads(self._conn.recv_bytes().decode())
@@ -244,13 +321,13 @@ class _IsolatedWeChat:
         self._empty_streak = 0
 
     # -- public --------------------------------------------------------------- #
-    def decode(self, frame: np.ndarray) -> List[Dict[str, Any]]:
+    def decode(self, frame: np.ndarray, flags: int = 1) -> List[Dict[str, Any]]:
         if self._proc is None or not self._proc.is_alive():
             self._reap()
             self._backoff_sleep()
             self._spawn()
         try:
-            out = self._send_recv(frame, self._timeout)
+            out = self._send_recv(frame, self._timeout, flags)
         except Exception:
             # Child segfaulted mid-decode (or hung): drop this frame, respawn
             # on the next one. This is the whole point of the isolation.
@@ -273,10 +350,16 @@ class _IsolatedWeChat:
         self._reap()
 
 
-class QrDecoder:
-    """Stateless multi-QR decoder over RGB/BGR uint8 frames.
+# Backwards-compatible alias (0.1.8 name).
+_IsolatedWeChat = _IsolatedWorker
 
-    `model_dir` is only consulted for the WeChatQRCode backend.
+
+class QrDecoder:
+    """Multi-QR decoder over RGB/BGR uint8 frames.
+
+    Backend priority (0.1.9): zxing-cpp (bundled wheel) > cv2.QRCodeDetector
+    (if the build has it) > WeChatQRCode (models/wechat, 0.1.8 behaviour).
+    `model_dir` is only consulted for the WeChatQRCode fallback backend.
     `health_path` (optional) points at a small synthetic QR image used to
     probe a wedged isolated worker (see module docstring).
     """
@@ -290,23 +373,35 @@ class QrDecoder:
                 health_img = cv2.imread(health_path)
             except Exception:
                 health_img = None
-        if hasattr(cv2, "QRCodeDetector"):
+        if isolate is None:
+            isolate = _ISOLATE_DEFAULT
+        if _zxing_available():
+            if isolate:
+                self.backend = "zxing-isolated"
+                self._det = _IsolatedWorker("zxing", [],
+                                            health_img=health_img)
+            else:
+                self.backend = "zxing"
+                self._det = None
+            _log("backend=zxing-cpp (fast tier long side %d)" % FAST_LONG)
+        elif hasattr(cv2, "QRCodeDetector"):
             self.backend = "builtin"
             self._det = cv2.QRCodeDetector()
         elif hasattr(cv2, "wechat_qrcode") and hasattr(cv2.wechat_qrcode,
                                                        "WeChatQRCode"):
             paths = self._wechat_paths(model_dir)
-            if isolate is None:
-                isolate = _ISOLATE_DEFAULT
             if isolate:
                 self.backend = "wechat-isolated"
-                self._det = _IsolatedWeChat(paths, health_img=health_img)
+                self._det = _IsolatedWorker("wechat", paths,
+                                            health_img=health_img)
             else:
                 self.backend = "wechat"
                 self._det = cv2.wechat_qrcode.WeChatQRCode(*paths)
+            _log("backend=wechat (zxingcpp unavailable -- fallback)")
         else:
             raise RuntimeError(
-                "cv2 has no QR backend (need QRCodeDetector or wechat_qrcode)")
+                "cv2 has no QR backend (need zxingcpp, QRCodeDetector "
+                "or wechat_qrcode)")
         if health_img is None and health_path:
             _log("health probe asset missing (%s) -- probe disabled"
                  % health_path)
@@ -323,21 +418,62 @@ class QrDecoder:
             raise RuntimeError(f"missing WeChat QR model files: {missing}")
         return paths
 
-    # -- tiled full-frame scan (0.2.2 multi-code fix) ---------------------- #
-    # Measured on device 2026-11-26 (A4 chart, 6 codes, same text): a single
-    # WeChat detectAndDecode over the WHOLE frame finds only 2 of 6 codes at
-    # EVERY tier (720p/1080p/4K) -- the CNN detector internally downscales and
-    # small codes vanish. A 2x2 overlapping tile scan (each tile normalized to
-    # ~1920px long side) finds ALL 6 at every tier (~1.0 s total on RV1126B).
+    # -- 0.1.9 two-tier global scans ---------------------------------------- #
+    def decode_fast(self, frame: np.ndarray) -> List[Dict[str, Any]]:
+        """Global scan at FAST_LONG downscale; quads in FULL-FRAME px.
+
+        zxing-cpp: ~0.02-0.07 s on the board at 4K->1280, still finds 160px
+        codes, motion blur and rotation. WeChat fallback: legacy tiled scan.
+        """
+        if frame is None or getattr(frame, "size", 0) == 0:
+            return []
+        if self.backend in ("wechat", "wechat-isolated", "builtin"):
+            return self.decode_tiled(frame)
+        h, w = frame.shape[:2]
+        long_side = max(w, h)
+        if long_side > FAST_LONG:
+            sc = FAST_LONG / float(long_side)
+            # 0.1.11: INTER_LINEAR, not INTER_AREA -- board-measured 58 vs
+            # 89 ms for 4K->1280 with identical detections (6/7 real codes).
+            small = cv2.resize(frame, (max(1, int(round(w * sc))),
+                                       max(1, int(round(h * sc)))),
+                               interpolation=cv2.INTER_LINEAR)
+        else:
+            sc = 1.0
+            small = frame
+        out = self.decode(small)
+        if sc != 1.0:
+            inv = 1.0 / sc
+            for r in out:
+                r["quad"] = [[round(x * inv, 1), round(y * inv, 1)]
+                             for x, y in r["quad"]]
+        return out
+
+    def decode_full(self, frame: np.ndarray) -> List[Dict[str, Any]]:
+        """Full-resolution global scan (small-code discovery / verification).
+
+        zxing-cpp: ONE pass (~0.3 s on board) finds every code the 0.1.8
+        4-tile WeChat scan (~3 s) found, and more. WeChat fallback: tiles.
+        """
+        if frame is None or getattr(frame, "size", 0) == 0:
+            return []
+        if self.backend in ("wechat", "wechat-isolated", "builtin"):
+            return self.decode_tiled(frame)
+        # 0.1.11: skip the inverted pass at full resolution (board: 455 ->
+        # ~280 ms, 7/7 codes kept). try_downscale stays ON -- it is what
+        # finds the small codes (no_downscale variant missed 2/7).
+        return self.decode(frame, full=True)
+
+    # -- tiled full-frame scan (WeChat fallback, 0.2.2 multi-code fix) ------- #
     TILE_LONG = 1920
 
     def decode_tiled(self, frame: np.ndarray) -> List[Dict[str, Any]]:
         """Full-frame multi-code scan: 2x2 overlapping tiles, merged quads.
 
-        Quad coordinates are mapped back to FULL-FRAME pixels. Duplicates
-        (same physical code seen by two overlapping tiles) are merged by
-        center proximity, independent of text -- the chart carries several
-        codes with identical text.
+        Only used by the WeChat/builtin fallback backends (the CNN detector
+        internally downscales and small codes vanish in a single whole-frame
+        pass). zxing-cpp does not need tiling. Quad coordinates are mapped
+        back to FULL-FRAME pixels; duplicates merged by center proximity.
         """
         if frame is None or getattr(frame, "size", 0) == 0:
             return []
@@ -381,11 +517,20 @@ class QrDecoder:
         return merged
 
     # -- decode ----------------------------------------------------------- #
-    def decode(self, frame: np.ndarray) -> List[Dict[str, Any]]:
+    def decode(self, frame: np.ndarray, full: bool = False) -> List[Dict[str, Any]]:
+        """Decode at the given resolution. `full=True` marks a full-resolution
+        global scan (0.1.11: zxing skips the costly inverted pass there)."""
         if frame is None or getattr(frame, "size", 0) == 0:
             return []
         if self.backend == "builtin":
             return self._decode_builtin(frame)
+        if self.backend == "zxing-isolated":
+            return self._det.decode(frame, flags=0 if full else 1)
+        if self.backend == "zxing":
+            try:
+                return _zxing_decode(frame, try_invert=not full)
+            except Exception:
+                return []
         if self.backend == "wechat-isolated":
             return self._det.decode(frame)
         return self._decode_wechat(frame)
