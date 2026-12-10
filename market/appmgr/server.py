@@ -481,19 +481,18 @@ def do_set_browser_overlay(app_id: str, incoming: dict, *,
         return document
 
 
-def _reset_browser_overlay(app_id: str, *, reason: str) -> None:
-    # Lifecycle callers already hold busy_gate. Fresh installs MUST persist
-    # before publishing a new package; completed uninstalls use best effort.
-    document = appbrowseroverlay.reset_for_lifecycle(app_id)
+def _reset_browser_overlay(app_id: str, *, reason: str, enabled: bool = False) -> None:
+    # Lifecycle callers already hold busy_gate. Every change fences older clients.
+    document = appbrowseroverlay.reset_for_lifecycle(app_id, enabled=enabled)
     _audit("v1_browser_overlay", id=app_id, op="reset", reason=reason,
-           revision=document["revision"], enabled=False)
+           revision=document["revision"], enabled=enabled)
     _publish_browser_overlay(app_id, document, action=reason)
 
 
 def _restore_browser_overlay_after_failed_install(app_id: str, enabled: bool) -> None:
     """Restore prior intent only when no failed new package remains installed."""
     if os.path.isdir(paths.app_dir(app_id)):
-        return
+        enabled = False
     try:
         current = appbrowseroverlay.load()["preferences"].get(app_id, {})
         if current.get("enabled", False) == enabled:
@@ -1983,8 +1982,11 @@ def do_install(pkg_path: str, signature: str = None, *,
                     "installed": True, "restarted": restarted,
                     "auto_started": restarted,
                     "requires_manual_start": unsigned_install, "signature": sig}
+                if not pre_installed and appbrowseroverlay.supports_browser_drawing(manifest):
+                    _reset_browser_overlay(app_id, reason="installed", enabled=True)
                 installer.mark_install_transaction(candidate, "ready", result=install_result)
                 installer.mark_install_transaction(candidate, "committed")
+                prior_browser_overlay = None  # Post-commit reporting cannot roll back the default.
             except Exception as exc:
                 transaction = installer.load_install_transaction()
                 if transaction is not None and transaction["phase"] in ("ready", "committed"):
@@ -4953,6 +4955,8 @@ def _reconcile_install_transaction() -> Optional[dict]:
         installer.finalize_transaction_rollback_files(transaction)
         appconfig.restore_upgrade_config(transaction.get("config_snapshot"))
         state.restore_app_snapshot(transaction.get("lifecycle_snapshot"))
+        if transaction.get("pre_installed") is False:
+            _restore_browser_overlay_after_failed_install(app_id, False)
         _reconcile_install_result(transaction, committed=False)
         installer.clear_install_transaction(
             transaction_id=transaction["transaction_id"])
