@@ -86,7 +86,7 @@ def test_motion_edges_hold_and_heartbeat_match_the_legacy_protocol():
     published, mqtt = [], []
     app._mqtt = SimpleNamespace(emit=lambda events, pts: mqtt.append((events, pts)))
     app.emit_status = lambda summary, **kw: published.append((summary, kw))
-    active = {"active": True, "score": 0.6, "changed_ratio": 0.1, "changed_pixels": 1440}
+    active = {"active": True, "score": 0.1896, "changed_ratio": 0.1, "changed_pixels": 1440}
     idle = {**active, "active": False, "score": 0.0}
     app._step(active, 10)
     app._step(idle, 11)  # Still inside motion_hold_ms.
@@ -95,6 +95,14 @@ def test_motion_edges_hold_and_heartbeat_match_the_legacy_protocol():
     app._step(idle, 44)
     assert [row[0][-1]["motion"] for row in mqtt] == [True, False, False]
     assert [row[0][0]["kind"] for row in mqtt] == ["motion", "motion_state", "motion_state"]
+    assert mqtt[0][0][0]["score"] == 0.1896
+    assert published[0][1]["events"][0] == {
+        "kind": "motion", "edge": True, "strength": 0.1896,
+        "changed_ratio": 0.1, "changed_pixels": 1440,
+    }
+    assert [
+        [event["kind"] for event in kwargs["events"]] for _, kwargs in published
+    ] == [["motion", "motion_state"], ["motion_state"], ["motion_state"]]
     assert [row[0]["motion"] for row in published] == [True, False, False]
 
 
@@ -195,8 +203,16 @@ def test_managed_loop_uses_raw_frames_and_closes_all_resources(monkeypatch):
     assert hub.refresh_app_manifest(identity, MANIFEST, stream_contract={
         "id": "main", "kind": "frame.sock", "path": "/live/0",
     })
+    motion_events = [
+        (record["extensions"]["event_kind"], record["extensions"]["delivery"])
+        for seq, payload in enumerate(packets, 1)
+        for record in hub.publish_app({**payload, "seq": seq}, identity)
+        if record["type"] == "event"
+    ]
+    assert motion_events.count(("motion", "edge")) == 2
+    assert {delivery for kind, delivery in motion_events if kind == "motion_state"} == {"state"}
     states = {pts: hub.publish_app({**payload, "pts": pts, "seq": seq}, identity)[0]
-              for seq, (payload, pts) in enumerate(overlays, 1)}
+              for seq, (payload, pts) in enumerate(overlays, len(packets) + 1)}
     motion = states[2.2]
     assert motion["type"] == "frame"
     assert (motion["stream"]["id"], motion["stream"]["width"],
