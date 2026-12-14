@@ -2580,6 +2580,281 @@ def do_stop(app_id: str = None, *, _busy_timeout: float = 0.0) -> dict:
         return {"stopped": target, "detail": res}
 
 
+_DYNAMIC_OPTIONS_SOURCES = frozenset(("running_apps", "installed_apps"))
+
+_COCO80_LABELS = (
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train",
+    "truck", "boat", "traffic light", "fire hydrant", "stop sign",
+    "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow",
+    "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag",
+    "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball", "kite",
+    "baseball bat", "baseball glove", "skateboard", "surfboard",
+    "tennis racket", "bottle", "wine glass", "cup", "fork", "knife", "spoon",
+    "bowl", "banana", "apple", "sandwich", "orange", "broccoli", "carrot",
+    "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant",
+    "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote",
+    "keyboard", "cell phone", "microwave", "oven", "toaster", "sink",
+    "refrigerator", "book", "clock", "vase", "scissors", "teddy bear",
+    "hair drier", "toothbrush",
+)
+
+
+def _split_label_tokens(raw) -> list:
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        parts = [str(x).strip() for x in raw]
+    elif isinstance(raw, str):
+        parts = [p.strip() for p in re.split(r"[,，\n]+", raw)]
+    else:
+        return []
+    out = []
+    seen = set()
+    for part in parts:
+        if not part:
+            continue
+        low = part.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(part)
+    return out
+
+
+def _app_supported_labels(aid: str) -> list:
+    """Resolve the upstream model's supported class/prompt labels for one source app."""
+    labels = []
+    seen = set()
+
+    def _add(items):
+        for item in _split_label_tokens(items):
+            low = item.lower()
+            if low not in seen:
+                seen.add(low)
+                labels.append(item)
+
+    if aid == builtin.BUILTIN_ID:
+        try:
+            model_name = builtin.current_model()
+            info = builtin.get_model_info(model_name)
+            if isinstance(info, dict):
+                _add(info.get("classes"))
+        except Exception:
+            pass
+        return labels
+
+    if not paths.valid_app_id(aid):
+        return labels
+    app_root = paths.app_dir(aid)
+    if not os.path.isdir(app_root):
+        return labels
+    man = _read_manifest(aid) or {}
+
+    # 1. Dynamic prompt/vocabulary config (e.g. open-vocabulary)
+    try:
+        eff_vals = appconfig.effective_values(man, aid) or {}
+    except Exception:
+        eff_vals = {}
+    for cfg_key in ("vocabulary", "target_classes"):
+        if cfg_key in eff_vals:
+            _add(eff_vals.get(cfg_key))
+
+    # 2. Manifest models[].classes (inline list, "coco80", or relative label file)
+    for model in (man.get("models") or []):
+        if not isinstance(model, dict):
+            continue
+        cls_spec = model.get("classes")
+        if isinstance(cls_spec, list):
+            _add(cls_spec)
+        elif isinstance(cls_spec, str):
+            spec_str = cls_spec.strip()
+            if spec_str.lower() == "coco80":
+                _add(_COCO80_LABELS)
+            elif spec_str and not os.path.isabs(spec_str) and ".." not in spec_str.split("/"):
+                cand = os.path.realpath(os.path.join(app_root, spec_str))
+                root_real = os.path.realpath(app_root)
+                if cand.startswith(root_real + os.sep) and os.path.isfile(cand):
+                    try:
+                        with open(cand, "r", encoding="utf-8", errors="ignore") as f:
+                            _add(f.read(65536).splitlines())
+                    except OSError:
+                        pass
+
+    # 3. Manifest record_trigger.signals[].classes
+    rt = man.get("record_trigger")
+    if isinstance(rt, dict):
+        for sig in (rt.get("signals") or []):
+            if isinstance(sig, dict):
+                _add(sig.get("classes"))
+
+    return labels
+
+
+def _app_result_labels(app: dict, labels: list) -> Optional[list]:
+    """Return result options for non-object sources, or None for object sources."""
+    aid = app.get("id")
+    manifest = app.get("manifest")
+    if aid in (builtin.BUILTIN_ID, acousticslab.AL_ID) or not isinstance(manifest, dict):
+        return None
+
+    tasks = {str(model.get("task") or "").lower()
+             for model in (manifest.get("models") or []) if isinstance(model, dict)}
+    tasks.discard("")
+    if tasks & {"detect", "detection"}:
+        return None
+
+    signals = [signal for signal in
+               ((manifest.get("record_trigger") or {}).get("signals") or [])
+               if isinstance(signal, dict)]
+    if not tasks and any(signal.get("type") == "detection" for signal in signals):
+        return None
+    if not signals and not manifest.get("output"):
+        return None
+
+    results = []
+    for signal in signals:
+        if signal.get("type") == "event":
+            results.extend(_split_label_tokens(signal.get("event_kind")))
+        elif signal.get("type") == "classification":
+            results.extend(_split_label_tokens(signal.get("classes")))
+    if tasks & {"classify", "classification"}:
+        results.extend(labels)
+    if manifest.get("postproc") == "motion":
+        results.append("motion")
+    render_events = (manifest.get("render") or {}).get("events")
+    if isinstance(render_events, dict):
+        results.extend(render_events)
+    return _split_label_tokens(results)
+
+
+def _app_attribute_fields(app: dict, labels: list) -> list:
+    """Expose selectable scalar keys from individual Hub results and events."""
+    manifest = app.get("manifest") or {}
+    fields = (manifest.get("output") or {}).get("fields") or []
+    types = {
+        "string": "string", "bool": "boolean", "boolean": "boolean",
+        "int": "number", "integer": "number", "float": "number", "number": "number",
+    }
+    options = {}
+    for field in fields:
+        if not isinstance(field, dict):
+            continue
+        field_type = types.get(str(field.get("type") or "").lower())
+        match = re.fullmatch(
+            r"(?:results\[\]|events\[kind=[^\]]+\])\.([A-Za-z_][A-Za-z0-9_]*)",
+            str(field.get("from") or ""),
+        )
+        if field_type and match and not field.get("derived"):
+            key = match.group(1)
+            option = {"key": key, "type": field_type}
+            enum = field.get("enum")
+            if field_type == "string" and isinstance(enum, list):
+                values = [value for value in enum if isinstance(value, str) and value]
+                if values:
+                    option["values"] = list(dict.fromkeys(values))
+            elif key in ("label", "cls_name", "class_name") and labels:
+                option["values"] = labels
+            options.setdefault(key, option)
+    return list(options.values())
+
+
+def _decorate_dynamic_options(app_id: str, payload: dict) -> dict:
+    """Inject live app options (and upstream model labels) for `x-options_source` fields."""
+    schema = payload.get("config_schema")
+    if not isinstance(schema, dict):
+        return payload
+    groups = schema.get("groups")
+    if not isinstance(groups, list):
+        return payload
+    needs_apps = any(
+        isinstance(field, dict)
+        and field.get("x-options_source") in _DYNAMIC_OPTIONS_SOURCES
+        for group in groups if isinstance(group, dict)
+        for field in (group.get("items") or [])
+    )
+    if not needs_apps:
+        return payload
+
+    payload = json.loads(json.dumps(payload))
+    listed_apps = (do_v1_apps().get("apps") or [])
+    values = payload.get("values") or {}
+    needs_attributes = any(
+        isinstance(field, dict) and field.get("key") == "attribute_rules"
+        for group in groups if isinstance(group, dict)
+        for field in (group.get("items") or [])
+    )
+    labels_cache = {}
+
+    def _option(aid: str, entry: dict, en: str, zh: str, include_attributes: bool) -> dict:
+        if aid not in labels_cache:
+            if aid == acousticslab.AL_ID:
+                head = (entry.get("acousticslab") or {}).get("head") or {}
+                labels_cache[aid] = [
+                    label for label in _split_label_tokens(head.get("labels"))
+                    if label.strip("_").lower() != "background_noise"
+                ]
+            else:
+                labels_cache[aid] = _app_supported_labels(aid)
+        labels = list(labels_cache[aid])
+        option = {"value": aid, "label": en, "label_zh": zh, "labels": labels}
+        result_labels = _app_result_labels(entry, labels)
+        if result_labels is not None:
+            option["result_labels"] = result_labels
+        if include_attributes:
+            attribute_fields = _app_attribute_fields(entry, labels)
+            if attribute_fields:
+                option["attribute_fields"] = attribute_fields
+        return option
+
+    for group in payload["config_schema"].get("groups", []):
+        if not isinstance(group, dict):
+            continue
+        for field in group.get("items") or []:
+            if not isinstance(field, dict):
+                continue
+            source_kind = field.get("x-options_source")
+            if source_kind not in _DYNAMIC_OPTIONS_SOURCES:
+                continue
+            include_attributes = needs_attributes and field.get("key") == "source_filter"
+            options = []
+            by_id = {}
+            for app_entry in listed_apps:
+                aid = str(app_entry.get("id") or "").strip()
+                if not aid or aid == app_id:
+                    continue
+                is_running = (
+                    str(app_entry.get("status") or "").lower() == "running"
+                    or bool(app_entry.get("running"))
+                )
+                label_en = str(app_entry.get("name") or aid).strip() or aid
+                label_zh = str(app_entry.get("name_zh") or label_en).strip() or label_en
+                by_id[aid] = (app_entry, label_en, label_zh)
+                if source_kind == "running_apps" and not is_running:
+                    continue
+                options.append(_option(aid, app_entry, label_en, label_zh, include_attributes))
+
+            saved = values.get(field.get("key"))
+            if isinstance(saved, list):
+                seen_values = {opt["value"] for opt in options}
+                for raw_val in saved:
+                    if not isinstance(raw_val, str) or not raw_val or raw_val in seen_values:
+                        continue
+                    if raw_val in by_id:
+                        entry, en, zh = by_id[raw_val]
+                        options.append(_option(raw_val, entry, f"{en} (stopped)", f"{zh}（已停止）",
+                                               include_attributes))
+                    else:
+                        options.append({
+                            "value": raw_val,
+                            "label": f"{raw_val} (stopped)",
+                            "label_zh": f"{raw_val}（已停止）",
+                            "labels": [],
+                        })
+                    seen_values.add(raw_val)
+
+            field["options"] = options
+    return payload
+
+
 def do_get_config(app_id: str) -> dict:
     if app_id == builtin.BUILTIN_ID:
         return builtin.get_config()          # driver-backed, app-isomorphic shape
@@ -2590,7 +2865,8 @@ def do_get_config(app_id: str) -> dict:
     if not os.path.isdir(paths.app_dir(app_id)):
         raise ValueError(f"app not installed: {app_id}")
     man = _read_manifest(app_id) or {}
-    return workflow_ui.decorate_config(man, app_id, appconfig.get_config(man, app_id))
+    payload = workflow_ui.decorate_config(man, app_id, appconfig.get_config(man, app_id))
+    return _decorate_dynamic_options(app_id, payload)
 
 
 def _apply_mode(manifest: dict, keys) -> str:
