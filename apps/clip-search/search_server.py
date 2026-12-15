@@ -12,8 +12,13 @@ from concurrent.futures import Future, TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
+import cv2
+import numpy as np
+
 MAX_K = 20
 SEARCH_TIMEOUT = 20.0
+MAX_IMAGE_BYTES = 8 * 1024 * 1024      # uploaded query image cap (413 above)
+MAX_IMAGE_PIXELS = 40_000_000          # decode-bomb guard (~40 MP)
 
 
 class SearchServer:
@@ -75,6 +80,22 @@ class SearchServer:
                         except Exception as e:
                             return self._json(500, {"ok": False, "err": str(e)[:200]})
                         self._json(200, res)
+                    elif u.path == "/api/similar":
+                        vid = q.get("id", [None])[0]
+                        thumb = q.get("thumb", [None])[0]
+                        default_k = str(getattr(ops, "top_k", 5))
+                        k = min(MAX_K, max(1, int(q.get("k", [default_k])[0])))
+                        if vid is not None:
+                            try:
+                                vid = int(vid)
+                            except ValueError:
+                                return self._json(400, {"ok": False, "err": "id must be an integer"})
+                        if vid is None and not thumb:
+                            return self._json(400, {"ok": False, "err": "id or thumb required"})
+                        res = ops.find_similar(vid=vid, thumb=thumb, k=k)
+                        if res is None:
+                            return self._json(404, {"ok": False, "err": "record not found"})
+                        self._json(200, res)
                     elif u.path == "/api/stats":
                         self._json(200, ops.stats())
                     elif u.path == "/api/latest.jpg":
@@ -97,10 +118,46 @@ class SearchServer:
                     except Exception:
                         pass
 
+            def _search_image(self, u, q, n):
+                """POST /api/search_image -- body = raw JPEG/PNG bytes."""
+                if n <= 0:
+                    return self._json(400, {"ok": False, "err": "empty body; upload raw JPEG/PNG bytes"})
+                if n > MAX_IMAGE_BYTES:
+                    # do not drain an oversized body; close the connection
+                    self.close_connection = True
+                    return self._send(413, json.dumps(
+                        {"ok": False, "err": "image too large (max 8MB)"}),
+                        extra={"Connection": "close"})
+                body = self.rfile.read(n)
+                default_k = str(getattr(ops, "top_k", 5))
+                try:
+                    k = min(MAX_K, max(1, int(q.get("k", [default_k])[0])))
+                except ValueError:
+                    k = int(default_k)
+                bgr = cv2.imdecode(np.frombuffer(body, np.uint8), cv2.IMREAD_COLOR)
+                if bgr is None:
+                    return self._json(400, {"ok": False, "err": "cannot decode image; upload raw JPEG/PNG bytes"})
+                if bgr.shape[0] * bgr.shape[1] > MAX_IMAGE_PIXELS:
+                    return self._json(400, {"ok": False, "err": "image resolution too large (max 40MP)"})
+                # imdecode yields BGR; CLIP preprocess expects RGB
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                fut = Future()
+                ops.submit_search_image(rgb, k, fut)
+                try:
+                    res = fut.result(timeout=SEARCH_TIMEOUT)
+                except FutureTimeout:
+                    return self._json(504, {"ok": False, "err": "image search timeout (frame loop busy?)"})
+                except Exception as e:
+                    return self._json(500, {"ok": False, "err": str(e)[:200]})
+                self._json(200, res)
+
             def do_POST(self):
                 u = urlparse(self.path)
+                q = parse_qs(u.query)
                 try:
                     n = int(self.headers.get("Content-Length", 0))
+                    if u.path == "/api/search_image":
+                        return self._search_image(u, q, n)
                     if n > 65536:
                         return self._json(413, {"ok": False, "err": "body too large"})
                     if n:

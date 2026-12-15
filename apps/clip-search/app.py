@@ -93,6 +93,7 @@ class ClipSearchApp(App):
         self._t0 = time.time()
         self._captures = 0
         self._searches = 0
+        self._image_searches = 0
         self._last_search_ms = 0.0
         self._last_capture_ms = 0.0
         self._last_err = ""
@@ -120,7 +121,32 @@ class ClipSearchApp(App):
 
     # ---------------- HTTP ops (called from server threads) ----------------
     def submit_search(self, text, k, fut):
-        self._search_q.put((text, k, fut, time.monotonic()))
+        self._search_q.put(("text", text, k, fut, time.monotonic()))
+
+    def submit_search_image(self, rgb, k, fut):
+        """rgb: decoded query image in RGB (HTTP thread already did BGR2RGB).
+        Encoding runs on the frame loop like text search (NPU discipline)."""
+        self._search_q.put(("image", rgb, k, fut, time.monotonic()))
+
+    def find_similar(self, vid=None, thumb=None, k=5):
+        """Zero-encode similarity: reuse the stored vector, no NPU needed.
+        Returns None when the record does not exist (HTTP 404)."""
+        store = self._store
+        with store.lock:
+            if vid is None and thumb:
+                vid = store.id_by_thumb(thumb)
+            if vid is None or vid not in store.meta:
+                return None
+            vec = store.get_vector(vid)
+            if vec is None:
+                return None
+            hits = store.search(vec, k)
+            rec = dict(store.meta[vid])
+            count = store.count()
+        self._image_searches += 1
+        return {"ok": True, "query": f"similar:#{vid}", "similar_to": rec,
+                "count": count, "encode_ms": 0.0, "wait_ms": 0.0,
+                "results": hits}
 
     def request_capture(self):
         self._capture_req = True
@@ -141,6 +167,7 @@ class ClipSearchApp(App):
             "capture_interval": self.capture_interval,
             "capture_enabled": self.capture_enabled,
             "top_k": self.top_k, "searches": self._searches,
+            "image_searches": self._image_searches,
             "last_search_ms": self._last_search_ms,
             "last_capture_ms": self._last_capture_ms,
             "uptime_sec": round(time.time() - self._t0, 1),
@@ -164,21 +191,30 @@ class ClipSearchApp(App):
         done = 0
         while done < budget:
             try:
-                text, k, fut, t_sub = self._search_q.get_nowait()
+                kind, payload, k, fut, t_sub = self._search_q.get_nowait()
             except queue.Empty:
                 break
             if fut.cancelled():
                 continue
             t0 = time.monotonic()
             try:
-                ids, truncated = self._tokenizer.encode_search(text)
-                out = self.models.text_encoder.infer(ids)[0]
+                if kind == "image":
+                    # payload is RGB (converted in the HTTP handler)
+                    crop = clip_preprocess(payload)
+                    out = self.models.image_encoder.infer(crop[None])[0]
+                    query, truncated = "[uploaded image]", False
+                else:
+                    ids, truncated = self._tokenizer.encode_search(payload)
+                    out = self.models.text_encoder.infer(ids)[0]
+                    query = payload
                 qv = l2(out)
                 hits = self._store.search(qv, k)
                 self._searches += 1
+                if kind == "image":
+                    self._image_searches += 1
                 self._last_search_ms = round((time.monotonic() - t0) * 1000, 1)
                 fut.set_result({
-                    "ok": True, "query": text, "truncated": truncated,
+                    "ok": True, "query": query, "truncated": truncated,
                     "count": self._store.count(),
                     "encode_ms": self._last_search_ms,
                     "wait_ms": round((t0 - t_sub) * 1000, 1),
@@ -273,6 +309,7 @@ class ClipSearchApp(App):
                     "captures": self._store.count(),
                     "capture_interval": self.capture_interval,
                     "searches": self._searches,
+                    "image_searches": self._image_searches,
                     "last_capture_ms": self._last_capture_ms,
                     "last_search_ms": self._last_search_ms,
                     "ui_port": self.ui_port,

@@ -135,6 +135,27 @@ class VecStore:
                 out.append({**rec, "score": round(float(1.0 - dist), 4)})
             return out
 
+    def get_vector(self, vid):
+        """Stored L2-normalized embedding for a record id, or None."""
+        with self.lock:
+            if vid not in self.meta:
+                return None
+            try:
+                v = self.index.get(int(vid))
+            except Exception:
+                return None
+            if v is None:
+                return None
+            return np.asarray(v, dtype=np.float32).reshape(DIM)
+
+    def id_by_thumb(self, name):
+        """Newest record id whose thumbnail basename matches, or None."""
+        with self.lock:
+            for i in reversed(self.order):
+                if self.meta[i].get("thumb") == name:
+                    return i
+        return None
+
     def count(self):
         with self.lock:
             return len(self.order)
