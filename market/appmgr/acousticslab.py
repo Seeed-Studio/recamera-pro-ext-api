@@ -236,19 +236,18 @@ _desired_lock = threading.Lock()
 
 
 def desired_state() -> str:
-    """Persisted intent: "running" (default; the daemon autostarts at boot) or
-    "stopped". Unknown/corrupt content fails to the boot default."""
+    """Persisted intent: "stopped" (factory default; the daemon stays off
+    until started from the App Center) or "running". Unknown/corrupt content
+    fails to the default."""
     with _desired_lock:
         try:
             with open(_DESIRED_PATH, "rb") as stream:
                 data = json.loads(stream.read(64 * 1024).decode("utf-8"))
-        except FileNotFoundError:
-            return "running"
         except (OSError, ValueError):
-            return "running"
+            return "stopped"
     if isinstance(data, dict) and data.get("desired") in ("running", "stopped"):
         return data["desired"]
-    return "running"
+    return "stopped"
 
 
 def _write_desired(desired: str) -> None:
@@ -341,9 +340,10 @@ def restart() -> dict:
 def reconcile() -> None:
     """Boot-time desired-state restore, invoked once from appmgr startup.
 
-    The OEM init script starts the daemon before appmgr; only an explicit
-    "stopped" intent needs enforcement.  A "running" intent with a dead daemon
-    is restored as well (e.g. the daemon died before appmgr restarted).
+    The OEM init script only starts the daemon on an explicit "running"
+    intent; a "stopped" intent (the factory default) is enforced if a daemon
+    is somehow still up.  A "running" intent with a dead daemon is restored
+    as well (e.g. the daemon died before appmgr restarted).
     Never raises: reconcile failure must not block appmgr service startup.
     """
     if not os.path.exists(_INIT_SCRIPT):
