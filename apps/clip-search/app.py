@@ -197,6 +197,8 @@ class ClipSearchApp(App):
         ts = time.time()
         name = f"{int(ts * 1000)}.jpg"
         thumb = cv2.resize(rgb, (320, 240), interpolation=cv2.INTER_AREA)
+        # frame.data is RGB; cv2.imencode expects BGR (fix blue-tint bug 12-15)
+        thumb = cv2.cvtColor(thumb, cv2.COLOR_RGB2BGR)
         ok, buf = cv2.imencode(".jpg", thumb, [cv2.IMWRITE_JPEG_QUALITY, 80])
         if ok:
             with open(os.path.join(self._thumbs, name), "wb") as f:
@@ -242,6 +244,8 @@ class ClipSearchApp(App):
                 try:
                     small = cv2.resize(frame.data, (480, 360),
                                        interpolation=cv2.INTER_AREA)
+                    # frame.data is RGB; cv2.imencode expects BGR (fix blue-tint bug 12-15)
+                    small = cv2.cvtColor(small, cv2.COLOR_RGB2BGR)
                     ok, buf = cv2.imencode(".jpg", small,
                                            [cv2.IMWRITE_JPEG_QUALITY, 70])
                     if ok:
