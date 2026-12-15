@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CLIP Semantic Search · reCamera Pro</title>
+<style>
+:root{--bg:#0f1419;--panel:#1a2129;--line:#2a3542;--tx:#e6edf3;--dim:#8b98a5;--ac:#4ade80;--ac2:#22d3ee}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--tx);font:15px/1.5 -apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;min-height:100vh}
+header{padding:18px 24px;border-bottom:1px solid var(--line);display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+header h1{font-size:20px;font-weight:650}
+header .sub{color:var(--dim);font-size:13px}
+main{display:grid;grid-template-columns:340px 1fr;gap:20px;padding:20px 24px;max-width:1400px;margin:0 auto}
+@media(max-width:900px){main{grid-template-columns:1fr}}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+.panel h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--dim);margin-bottom:10px}
+#preview{width:100%;border-radius:8px;background:#000;aspect-ratio:4/3;object-fit:cover;display:block}
+.stats{margin-top:12px;font-size:13px;color:var(--dim);display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.stats b{color:var(--tx);font-weight:600}
+.searchbar{display:flex;gap:10px}
+#q{flex:1;background:#0d1117;border:1px solid var(--line);color:var(--tx);border-radius:10px;padding:12px 14px;font-size:16px;outline:none}
+#q:focus{border-color:var(--ac2)}
+button{background:var(--ac);color:#04150a;border:0;border-radius:10px;padding:12px 22px;font-size:15px;font-weight:650;cursor:pointer}
+button:hover{filter:brightness(1.1)}
+button:disabled{opacity:.5;cursor:wait}
+.chips{margin-top:10px;display:flex;flex-wrap:wrap;gap:8px}
+.chip{background:#0d1117;border:1px solid var(--line);color:var(--dim);border-radius:999px;padding:5px 12px;font-size:12.5px;cursor:pointer}
+.chip:hover{color:var(--tx);border-color:var(--ac2)}
+.meta{margin:14px 0 10px;color:var(--dim);font-size:13px;min-height:20px}
+.meta .err{color:#f87171}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.card img{width:100%;aspect-ratio:4/3;object-fit:cover;display:block;background:#000}
+.card .info{padding:10px 12px}
+.card .time{font-size:12.5px;color:var(--dim)}
+.card .score{display:flex;align-items:center;gap:8px;margin-top:6px}
+.bar{flex:1;height:6px;background:#0d1117;border-radius:3px;overflow:hidden}
+.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--ac2),var(--ac))}
+.card .pct{font-size:12.5px;color:var(--ac);font-weight:650;min-width:44px;text-align:right}
+.rank{position:absolute;top:8px;left:8px;background:rgba(0,0,0,.65);color:var(--ac);font-size:12px;font-weight:700;border-radius:6px;padding:2px 8px}
+.card .wrap{position:relative}
+.empty{color:var(--dim);padding:40px;text-align:center;border:1px dashed var(--line);border-radius:12px}
+footer{padding:12px 24px;color:var(--dim);font-size:12px;text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <h1>🔍 CLIP Semantic Search</h1>
+  <span class="sub">reCamera Pro · on-device ViT-B/32 · English queries · no cloud</span>
+</header>
+<main>
+  <section class="panel">
+    <h2>Live camera</h2>
+    <img id="preview" alt="live preview" src="/api/latest.jpg">
+    <div class="stats">
+      <span>Captures: <b id="st-count">–</b></span>
+      <span>Capacity: <b id="st-cap">–</b></span>
+      <span>Interval: <b id="st-int">–</b>s</span>
+      <span>Searches: <b id="st-searches">–</b></span>
+      <span>Capture: <b id="st-capms">–</b>ms</span>
+      <span>Query: <b id="st-qms">–</b>ms</span>
+    </div>
+    <div style="margin-top:14px;display:flex;gap:8px">
+      <button id="snap" style="background:var(--ac2);flex:1">📸 Capture now</button>
+      <button id="clear" style="background:#374151;color:#e5e7eb;flex:1">🗑 Clear DB</button>
+    </div>
+  </section>
+  <section>
+    <div class="searchbar">
+      <input id="q" type="text" placeholder='Describe the scene in English, e.g. "a person holding a cup"' autofocus>
+      <button id="go">Search</button>
+    </div>
+    <div class="chips" id="chips"></div>
+    <div class="meta" id="meta"></div>
+    <div class="grid" id="results"></div>
+    <div class="empty" id="empty" style="display:none">No captures yet — the app indexes a frame every few seconds. Wait a moment or press “Capture now”.</div>
+  </section>
+</main>
+<footer>CLIP ViT-B/32 (RKNN NPU) · usearch vector index · thumbnails stay on this device</footer>
+<script>
+const $=id=>document.getElementById(id);
+const EXAMPLES=["a person","a cup on a table","a computer monitor","a green plant","a cardboard box","a human hand","an empty room","a dog"];
+EXAMPLES.forEach(t=>{const c=document.createElement("span");c.className="chip";c.textContent=t;c.onclick=()=>{$("q").value=t;search();};$("chips").appendChild(c);});
+function fmtTime(ts){const d=new Date(ts*1000);return d.toLocaleString();}
+async function refreshStats(){try{const r=await fetch("/api/stats");const s=await r.json();
+ $("st-count").textContent=s.captures;$("st-cap").textContent=s.capacity;
+ $("st-int").textContent=s.capture_interval;$("st-searches").textContent=s.searches;
+ $("st-capms").textContent=s.last_capture_ms;$("st-qms").textContent=s.last_search_ms;
+ $("empty").style.display=s.captures===0?"block":"none";
+}catch(e){}}
+async function search(){const q=$("q").value.trim();if(!q)return;
+ $("go").disabled=true;$("meta").innerHTML="Searching…";
+ try{const r=await fetch("/api/search?q="+encodeURIComponent(q)+"&k=8");const s=await r.json();
+  if(!s.ok){$("meta").innerHTML='<span class="err">Error: '+(s.err||"unknown")+'</span>';}
+  else{$("meta").textContent=`${s.results.length} / ${s.count} captures · encode+search ${s.encode_ms} ms`+(s.truncated?" · query truncated to 18 tokens":"");
+   $("results").innerHTML=s.results.map((h,i)=>`<div class="card"><div class="wrap"><span class="rank">#${i+1}</span><img loading="lazy" src="/thumbs/${h.thumb}" alt=""></div><div class="info"><div class="time">${fmtTime(h.ts)}</div><div class="score"><div class="bar"><i style="width:${Math.max(2,Math.min(100,h.score*100))}%"></i></div><span class="pct">${(h.score*100).toFixed(1)}%</span></div></div></div>`).join("");}
+ }catch(e){$("meta").innerHTML='<span class="err">Network error: '+e+'</span>';}
+ $("go").disabled=false;refreshStats();}
+$("go").onclick=search;
+$("q").addEventListener("keydown",e=>{if(e.key==="Enter")search();});
+$("snap").onclick=async()=>{await fetch("/api/capture",{method:"POST"});setTimeout(refreshStats,1500);};
+$("clear").onclick=async()=>{if(confirm("Delete ALL captures and thumbnails?")){await fetch("/api/clear",{method:"POST"});$("results").innerHTML="";refreshStats();}};
+setInterval(()=>{const p=$("preview");p.src="/api/latest.jpg?t="+Date.now();},1200);
+setInterval(refreshStats,3000);refreshStats();
+</script>
+</body>
+</html>

@@ -1,0 +1,339 @@
+{
+  "manifest_version": 2,
+  "release": {
+    "sequence": 5,
+    "channel": "dev"
+  },
+  "compatibility": {
+    "platform_profile": "rv1126b-linux-gnu-cp311-rknn232-v1",
+    "arch": "aarch64",
+    "python": "==3.11.*",
+    "kit_api": ">=0.2,<1",
+    "sdk_abi": ">=1.3,<2",
+    "rknn_runtime": "==2.3.2"
+  },
+  "python": {
+    "runtime_profile": "recamera-ai-cp311-v1",
+    "isolation": "per-release",
+    "wheels": [
+      {
+        "name": "usearch",
+        "version": "2.26.6",
+        "filename": "usearch-2.26.6-cp311-cp311-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl",
+        "source": "bundled",
+        "file": "wheels/usearch-2.26.6-cp311-cp311-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl",
+        "sha256": "e4c6d0eee99d2268f5e57a200fb1e70c5363b73937226797c4191e0d711924c3",
+        "size": 2240688,
+        "tags": [
+          "cp311-cp311-manylinux_2_26_aarch64.manylinux_2_28_aarch64"
+        ]
+      },
+      {
+        "name": "numkong",
+        "version": "7.8.7",
+        "filename": "numkong-7.8.7-cp311-cp311-manylinux_2_28_aarch64.whl",
+        "source": "bundled",
+        "file": "wheels/numkong-7.8.7-cp311-cp311-manylinux_2_28_aarch64.whl",
+        "sha256": "1b588e97b717b90cb618f74fcb4b3b0bf0181ab1550edaca137d4611c9db0851",
+        "size": 5405015,
+        "tags": [
+          "cp311-cp311-manylinux_2_28_aarch64"
+        ]
+      },
+      {
+        "name": "tqdm",
+        "version": "4.70.1",
+        "filename": "tqdm-4.70.1-py3-none-any.whl",
+        "source": "bundled",
+        "file": "wheels/tqdm-4.70.1-py3-none-any.whl",
+        "sha256": "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73",
+        "size": 80199,
+        "tags": [
+          "py3-none-any"
+        ]
+      },
+      {
+        "name": "ftfy",
+        "version": "6.3.1",
+        "filename": "ftfy-6.3.1-py3-none-any.whl",
+        "source": "bundled",
+        "file": "wheels/ftfy-6.3.1-py3-none-any.whl",
+        "sha256": "7c70eb532015cd2f9adb53f101fb6c7945988d023a085d127d1573dc49dd0083",
+        "size": 44821,
+        "tags": [
+          "py3-none-any"
+        ]
+      },
+      {
+        "name": "wcwidth",
+        "version": "0.9.4",
+        "filename": "wcwidth-0.9.4-py3-none-any.whl",
+        "source": "bundled",
+        "file": "wheels/wcwidth-0.9.4-py3-none-any.whl",
+        "sha256": "901eace6d2dd25ebb917d0ce5db18e5c537e1504c905cf32f0d006c12098b05d",
+        "size": 301806,
+        "tags": [
+          "py3-none-any"
+        ]
+      }
+    ],
+    "imports": []
+  },
+  "artifacts": [
+    {
+      "id": "clip-image",
+      "kind": "rknn",
+      "source": "bundled",
+      "file": "models/clip_images_fp16.rknn",
+      "sha256": "d63df03b4aef18b9457ee5e804360535c49aab80e4bce22bb2bede95ae1e2c0b",
+      "size": 187166590,
+      "mount": "models/clip_images_fp16.rknn",
+      "required": true,
+      "share_scope": "content"
+    },
+    {
+      "id": "clip-text",
+      "kind": "rknn",
+      "source": "bundled",
+      "file": "models/clip_v21.rknn",
+      "sha256": "29362861b0f871bd3796960459132c3ec2ba82a4e94eb28b16c9d3fda2570287",
+      "size": 129545073,
+      "mount": "models/clip_v21.rknn",
+      "required": true,
+      "share_scope": "content"
+    },
+    {
+      "id": "clip-vocab",
+      "kind": "data",
+      "source": "bundled",
+      "file": "tokenizer/vocab.json",
+      "sha256": "5047b556ce86ccaf6aa22b3ffccfc52d391ea4accdab9c2f2407da5b742d4363",
+      "size": 862328,
+      "mount": "tokenizer/vocab.json",
+      "required": true,
+      "share_scope": "content"
+    },
+    {
+      "id": "clip-merges",
+      "kind": "data",
+      "source": "bundled",
+      "file": "tokenizer/merges.txt",
+      "sha256": "f526393189112391ce6f9795d4695f704121ce452c3aad1f5335cc41337eba85",
+      "size": 524657,
+      "mount": "tokenizer/merges.txt",
+      "required": true,
+      "share_scope": "content"
+    }
+  ],
+  "resources": {
+    "claims": [
+      {
+        "name": "camera.frames",
+        "mode": "shared",
+        "required": true
+      },
+      {
+        "name": "npu.rknn",
+        "mode": "scheduled",
+        "required": true
+      },
+      {
+        "name": "result.publish",
+        "mode": "brokered",
+        "required": true
+      }
+    ],
+    "limits": {
+      "memory_mb": 768,
+      "cpu_percent": 200,
+      "storage_mb": 640,
+      "shutdown_grace_sec": 10
+    }
+  },
+  "permissions": {
+    "sdk": [
+      "frame.read",
+      "npu.infer",
+      "result.publish"
+    ],
+    "filesystem": {
+      "read": [
+        "app",
+        "artifacts",
+        "appdata"
+      ],
+      "write": [
+        "appdata",
+        "tmp"
+      ]
+    },
+    "network": {
+      "listen": [
+        "clipsearch.http"
+      ],
+      "outbound": []
+    }
+  },
+  "health": {
+    "protocol": "kit-health-v1",
+    "startup_timeout_sec": 180,
+    "stabilization_sec": 3,
+    "liveness_interval_sec": 10,
+    "liveness_failures": 3,
+    "restart": {
+      "policy": "on-failure",
+      "max_attempts": 3,
+      "window_sec": 300,
+      "backoff_sec": [
+        1,
+        5,
+        15
+      ]
+    }
+  },
+  "instances": {
+    "max": 1,
+    "config_scope": "app",
+    "data_scope": "app",
+    "endpoint_mode": "allocated"
+  },
+  "id": "clip-search",
+  "name": "CLIP Semantic Search",
+  "name_zh": "CLIP 语义搜图",
+  "version": "0.1.0",
+  "type": "self-hosted",
+  "entry": "app.py",
+  "author": "reCamera Pro Demo",
+  "image": "/appcenter/apps/clip-search.png",
+  "icon": {
+    "path": "icon.png",
+    "media_type": "image/png"
+  },
+  "description": "On-device English semantic search over camera captures. A CLIP ViT-B/32 image tower (RKNN NPU) embeds a frame every few seconds into a local usearch vector index with thumbnails; type an English sentence in the LAN web UI and the CLIP text tower retrieves the most similar captures. Fully offline: no cloud, no external server.",
+  "description_zh": "板端英文语义搜抓拍：CLIP ViT-B/32 图像塔（RKNN NPU）每隔数秒将画面编码为 512 维特征存入本地 usearch 向量库（含缩略图）；在局域网 Web UI 输入英文句子，文本塔检索最相似抓拍。完全离线，不依赖云端或外部服务器。",
+  "capabilities": [
+    "output"
+  ],
+  "scene": "Automation",
+  "scene_zh": "自动化",
+  "models": [
+    {
+      "id": "image_encoder",
+      "file": "models/clip_images_fp16.rknn",
+      "task": "embedding",
+      "quant": "fp16"
+    },
+    {
+      "id": "text_encoder",
+      "file": "models/clip_v21.rknn",
+      "task": "embedding",
+      "quant": "fp16"
+    }
+  ],
+  "x-default_model": "image_encoder",
+  "output": {
+    "contract_version": 2,
+    "sink": "ws",
+    "default_channel": [
+      "ws"
+    ],
+    "default_mode": "raw",
+    "schema": "results[] empty; extra{captures,capture_interval,searches,last_capture_ms,last_search_ms,ui_port,last_err}",
+    "fields": [],
+    "default_mapping": []
+  },
+  "config_schema": {
+    "groups": [
+      {
+        "key": "capture",
+        "title": "Capture",
+        "title_zh": "抓拍",
+        "items": [
+          {
+            "key": "capture_enabled",
+            "type": "boolean",
+            "apply": "live",
+            "title": "Auto capture",
+            "title_zh": "自动抓拍",
+            "default": true
+          },
+          {
+            "key": "capture_interval",
+            "type": "number",
+            "apply": "live",
+            "title": "Capture interval (s)",
+            "title_zh": "抓拍间隔（秒）",
+            "default": 3.0,
+            "min": 1.0,
+            "max": 60.0,
+            "step": 0.5
+          },
+          {
+            "key": "db_capacity",
+            "type": "integer",
+            "apply": "live",
+            "title": "Index capacity (rolling)",
+            "title_zh": "库容量（滚动淘汰）",
+            "default": 5000,
+            "min": 100,
+            "max": 20000,
+            "step": 100
+          }
+        ]
+      },
+      {
+        "key": "search",
+        "title": "Search",
+        "title_zh": "搜索",
+        "items": [
+          {
+            "key": "top_k",
+            "type": "integer",
+            "apply": "live",
+            "title": "Default top-k",
+            "title_zh": "默认返回条数",
+            "default": 5,
+            "min": 1,
+            "max": 20,
+            "step": 1
+          }
+        ]
+      },
+      {
+        "key": "ui",
+        "title": "Web UI",
+        "title_zh": "网页界面",
+        "items": [
+          {
+            "key": "ui_port",
+            "type": "integer",
+            "apply": "restart",
+            "title": "UI port (LAN)",
+            "title_zh": "UI 端口（局域网）",
+            "default": 8230,
+            "min": 1024,
+            "max": 65535,
+            "step": 1
+          },
+          {
+            "key": "preview_fps",
+            "type": "number",
+            "apply": "live",
+            "title": "Preview refresh (fps)",
+            "title_zh": "预览刷新率",
+            "default": 1.0,
+            "min": 0.2,
+            "max": 5.0,
+            "step": 0.2
+          }
+        ]
+      }
+    ]
+  },
+  "package": {
+    "exclude": [
+      "tests",
+      "README.md"
+    ]
+  }
+}
