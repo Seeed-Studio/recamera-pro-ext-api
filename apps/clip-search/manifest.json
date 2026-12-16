@@ -335,5 +335,10 @@
       "tests",
       "README.md"
     ]
+  },
+  "webui": {
+    "port": 8230,
+    "scheme": "http",
+    "path": "/"
   }
 }
