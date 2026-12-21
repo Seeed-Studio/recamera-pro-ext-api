@@ -19,6 +19,11 @@ explicit recording request. `request_recording()` returning `True` means the
 request was accepted into the local sink queue. It does **not** mean the device
 matched a recording rule, started a clip, or wrote a file. Recording enablement,
 rules, storage and backend status remain separate device preconditions.
+Trigger recording requires a suitable **non-internal** storage slot; Vigil
+rejects the built-in `/dev/mmcblk0p8` slot for this purpose. This restriction
+does not apply to standalone capture APIs. For AcousticsLab-based triggers,
+start the `acousticslab` system app and verify its source/classes first: it is
+stopped by default and produces no classifications while stopped.
 
 ## Minimal event declaration
 
