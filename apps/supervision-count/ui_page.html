@@ -1,0 +1,217 @@
+<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>reCamera Pro - Supervision Blocks</title><style>
+:root{--bg:#0f1210;--panel:#181d1a;--line:#2c352f;--tx:#e8f0e9;--dim:#93a396;--gr:#4caf50;--gr2:#2e7d32;--cy:#4fc3f7}
+*{box-sizing:border-box}
+body{font-family:system-ui,sans-serif;background:var(--bg);color:var(--tx);margin:0;padding:14px}
+header{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+h2{margin:4px 0;font-size:20px}h3{margin:8px 0;font-size:15px}
+small{color:var(--dim)}
+#langbtn{margin-left:auto;background:var(--gr2);border:1px solid var(--gr);color:#fff;border-radius:16px;padding:5px 16px;cursor:pointer;font-weight:700}
+button{background:#22302a;color:var(--tx);border:1px solid #3a4a40;border-radius:6px;padding:6px 12px;cursor:pointer;margin:2px}
+button:hover{background:#2e4034}
+button.primary{background:var(--gr2);border-color:var(--gr)}
+select,input,textarea{background:#141a16;color:var(--tx);border:1px solid var(--line);border-radius:6px;padding:5px}
+textarea{width:97%;font-family:monospace;font-size:12px}
+#err{background:#b71c1c;color:#fff;padding:8px;border-radius:6px;display:none;margin:8px 0;white-space:pre-wrap}
+/* flow bar */
+#flow{display:flex;align-items:stretch;gap:0;margin:12px 0;flex-wrap:wrap}
+.fstage{flex:1;min-width:110px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 10px;text-align:center;cursor:pointer;position:relative}
+.fstage:hover{border-color:var(--gr)}
+.fstage .ic{font-size:20px}
+.fstage .nm{font-weight:700;font-size:13px;margin-top:2px}
+.fstage .ct{font-size:11px;color:var(--cy)}
+.farrow{display:flex;align-items:center;color:var(--gr);font-size:18px;padding:0 4px}
+/* preset cards */
+#presets{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0}
+.pcard{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;width:200px;display:flex;flex-direction:column;gap:6px}
+.pcard.active{border-color:var(--gr);box-shadow:0 0 0 1px var(--gr)}
+.pcard .pn{font-weight:700}
+.pcard .pd{font-size:12px;color:var(--dim);flex:1}
+.pcard .badge{font-size:11px;color:var(--gr)}
+/* stats */
+#stats,#compstats{display:flex;gap:10px;margin:10px 0;flex-wrap:wrap}
+.card{background:var(--panel);border:1px solid var(--line);padding:8px 14px;border-radius:8px;min-width:80px}
+.card b{display:block;font-size:22px;color:var(--cy)}
+.row{display:flex;gap:14px;flex-wrap:wrap}.col{flex:1;min-width:320px}
+img#view{max-width:100%;border:1px solid var(--line);border-radius:8px}
+label{font-size:13px;color:#b9c6bb}
+#editor{display:none;margin-top:14px;border-top:1px solid var(--line);padding-top:10px}
+.stage{margin:12px 0;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px}
+.comp{background:#141a16;border:1px solid var(--line);border-radius:8px;padding:8px;margin:6px 0}
+.comp h4{margin:0 0 6px;display:inline;font-size:14px}
+.tag{font-size:11px;background:#2c3a33;border-radius:4px;padding:1px 6px;margin-left:6px;color:var(--cy)}
+.q{display:inline-block;width:18px;height:18px;line-height:18px;text-align:center;border-radius:50%;background:#2c3a33;color:var(--cy);font-size:12px;cursor:pointer;margin-left:6px;border:1px solid #3a4a40}
+.q:hover{background:var(--gr2);color:#fff}
+/* help modal */
+#helpmask{display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:50}
+#helpbox{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:var(--panel);border:1px solid var(--gr);border-radius:12px;max-width:560px;width:92%;max-height:80vh;overflow:auto;padding:18px;z-index:51;display:none}
+#helpbox h4{margin:6px 0;color:var(--gr)}
+#helpbox p{font-size:13px;line-height:1.6;margin:4px 0}
+#helpbox hr{border:none;border-top:1px solid var(--line);margin:10px 0}
+#helpclose{float:right}
+</style></head><body>
+<header>
+<h2>🧩 <span data-i18n="title"></span></h2>
+<small data-i18n="subtitle"></small>
+<button id="langbtn" onclick="toggleLang()">EN</button>
+</header>
+
+<div id="flow"></div>
+
+<h3 data-i18n="preset_title"></h3>
+<div id="presets"></div>
+<div>
+<button onclick="toggleEditor()" id="edbtn"></button>
+<button onclick="loadPipeline()" data-i18n="reload"></button>
+</div>
+<div id="err"></div>
+<div id="stats"></div>
+<div class="row"><div class="col">
+<h3 data-i18n="live"></h3>
+<img id="view" src="/stream.mjpg" alt="live stream">
+<p><small data-i18n="hint"></small></p>
+</div><div class="col"><h3 data-i18n="comp_stats"></h3><div id="compstats"></div></div></div>
+
+<div id="editor">
+<div class="stage" id="sec-detector"><h3><span data-i18n="detector"></span></h3>
+<label><span data-i18n="classes"></span><span class="q" onclick="openHelp('classes')">?</span> <input id="classes" size="14"></label>
+<label><span data-i18n="conf"></span><span class="q" onclick="openHelp('conf')">?</span> <input id="conf" type="number" step="0.05" min="0.05" max="0.95" size="5"></label>
+<label><span data-i18n="iou"></span><span class="q" onclick="openHelp('iou')">?</span> <input id="iou" type="number" step="0.05" min="0.05" max="0.95" size="5"></label>
+<label style="display:block;margin-top:6px"><span data-i18n="tracker"></span><span class="q" onclick="openHelp('tracker')">?</span><textarea id="tracker" rows="2"></textarea></label>
+</div>
+<div class="stage" id="sec-analyzers"><h3><span data-i18n="analyzers"></span> <span class="tag">line_counter / zone_dwell / heatmap / speed</span></h3>
+<div id="analyzers"></div><select id="add-analyzers"></select>
+<button onclick="addComp('analyzers')" data-i18n="add"></button></div>
+<div class="stage" id="sec-annotators"><h3><span data-i18n="annotators"></span> <span class="tag">geometry / boxes / labels / traces / heat_overlay / hud</span></h3>
+<div id="annotators"></div><select id="add-annotators"></select>
+<button onclick="addComp('annotators')" data-i18n="add"></button></div>
+<div class="stage" id="sec-sinks"><h3><span data-i18n="sinks"></span> <span class="tag">console / stats / csv / alert</span></h3>
+<div id="sinks"></div><select id="add-sinks"></select>
+<button onclick="addComp('sinks')" data-i18n="add"></button></div>
+<button class="primary" onclick="applyPipeline()" data-i18n="apply_pipe"></button>
+<small data-i18n="apply_note"></small>
+</div>
+
+<div id="helpmask" onclick="closeHelp()"></div>
+<div id="helpbox"><button id="helpclose" onclick="closeHelp()">✕</button><div id="helpbody"></div></div>
+
+<script>
+const I18N={
+zh:{title:"积木式视觉编排",subtitle:"检测 → 跟踪 → 分析 → 标注 → 输出，自由组合",lang_btn:"EN",
+preset_title:"预设模板（点击应用）",apply:"应用",active:"● 使用中",edit:"编辑流水线 ✎",hide:"收起编辑",reload:"刷新",
+flow:["检测","跟踪","分析","标注","输出"],
+st_in:"进入",st_out:"离开",st_people:"当前人数",st_zone:"区域内",st_fps:"帧率",st_stream:"分辨率",st_uptime:"运行",st_rss:"内存MB",st_preset:"预设",
+detector:"① 检测器 / ② 跟踪器",classes:"类别 (COCO id)",conf:"置信度",iou:"IoU 阈值",tracker:"跟踪器参数 JSON",
+analyzers:"③ 分析组件",annotators:"④ 标注组件",sinks:"⑤ 输出组件",add:"+ 添加",enabled:"启用",remove:"删除",none:"（无）",
+apply_pipe:"应用流水线 ✓",apply_note:"非法配置会被拒绝并提示，不会生效。",
+hint:"几何坐标为归一化 [0,1]（x 向右，y 向下）。修改组件参数只重置该组件的计数。画面上的红色 OSD 文字是相机固件烧录的，不属于本应用。",
+live:"实时画面",comp_stats:"组件统计",help_title:"配置说明",min:"分钟"},
+en:{title:"Supervision Blocks",subtitle:"Detect → Track → Analyze → Annotate → Output, freely composed",lang_btn:"中",
+preset_title:"Preset templates (click to apply)",apply:"Apply",active:"● Active",edit:"Edit pipeline ✎",hide:"Hide editor",reload:"Reload",
+flow:["Detect","Track","Analyze","Annotate","Output"],
+st_in:"IN",st_out:"OUT",st_people:"People",st_zone:"In zone",st_fps:"FPS",st_stream:"Stream",st_uptime:"Uptime",st_rss:"RSS MB",st_preset:"Preset",
+detector:"① Detector / ② Tracker",classes:"Classes (COCO ids)",conf:"Confidence",iou:"IoU threshold",tracker:"Tracker params JSON",
+analyzers:"③ Analyzers",annotators:"④ Annotators",sinks:"⑤ Sinks",add:"+ Add",enabled:"enabled",remove:"remove",none:"(none)",
+apply_pipe:"Apply pipeline ✓",apply_note:"Invalid configs are rejected with a message; nothing is applied.",
+hint:"Geometry is normalised [0,1] (x right, y down). Editing a component's params resets only that component's counters. Red OSD text is burned in by camera firmware, not this app.",
+live:"Live view",comp_stats:"Component stats",help_title:"Configuration help",min:"min"}};
+const HELP={
+classes:{zh:"要检测的目标类别，COCO 数据集 id 列表，逗号分隔。0=人，2=汽车，3=摩托车，5=公交车，7=卡车。只填需要的类别可减少误检。",en:"Target classes to detect, comma-separated COCO ids. 0=person, 2=car, 3=motorcycle, 5=bus, 7=truck. Keep only what you need to reduce false positives."},
+conf:{zh:"检测置信度阈值（0.05–0.95）。低于该分数的检测框被丢弃。调高→更准但可能漏检；调低→更灵敏但误检增多。人流场景建议 0.25。",en:"Detection confidence threshold (0.05–0.95). Boxes scoring below it are dropped. Higher = more precise but may miss targets; lower = more sensitive but more false positives. 0.25 recommended for people flow."},
+iou:{zh:"NMS 的 IoU 阈值：两个框重叠面积占比超过该值时只保留分数高的一个，用于去掉同一目标的重复框。一般保持 0.45。",en:"IoU threshold for NMS: when two boxes overlap more than this ratio, only the higher-scoring one is kept, removing duplicate boxes on the same target. Usually keep 0.45."},
+tracker:{zh:"官方 kit 跟踪器参数（JSON）。为空 {} 使用默认值。跟踪器给每个目标分配稳定 track_id，越线计数/停留时长/轨迹都依赖它。",en:"Official kit tracker params (JSON). Empty {} uses defaults. The tracker assigns a stable track_id to each target; line counting, dwell time and traces all depend on it."},
+line_counter:{zh:"越线计数：线段 a→b（归一化坐标），目标轨迹穿过该线时计数。in 指定哪个方向算“进入”（left/right/up/down，相对线段方向）。a/b 为 [x,y]，取值 0–1。",en:"Line crossing counter: segment a→b (normalised coords). A target is counted when its track crosses the line. 'in' selects which crossing direction counts as IN (left/right/up/down relative to the segment). a/b are [x,y] in 0–1."},
+zone_dwell:{zh:"区域停留：polygon 为归一化多边形顶点列表。统计区域内当前人数、进出次数与每个目标的停留秒数。",en:"Zone dwell: polygon is a list of normalised vertices. Reports people currently inside, entry/exit counts and per-target dwell seconds."},
+heatmap:{zh:"热力图：把画面切成 cell×cell 像素的网格，累计每个格子被目标占据的时长。polygon 可选，限定只统计某区域；留空 [] 统计全画面。",en:"Heatmap: splits the frame into a grid of cell×cell pixels and accumulates how long each cell is occupied. Optional polygon limits counting to a region; empty [] covers the whole frame."},
+speed:{zh:"透视标定测速：points 是画面中一个已知实际尺寸矩形的四个角（归一化），width_m/height_m 是该矩形的真实宽/高（米）。据此把像素位移换算成米/秒。history_s 为速度平滑窗口。标定矩形必须与实际地面矩形对应，否则读数无意义。",en:"Perspective-calibrated speed: points are the 4 corners (normalised) of a rectangle with known real size; width_m/height_m are its real width/height in metres. Pixel motion is converted to m/s. history_s is the smoothing window. The rectangle must match a real ground rectangle or readings are meaningless."},
+geometry:{zh:"几何标注：在画面上画线（lines）和多边形（polygons），纯装饰，用于标出计数线/区域边界。color 为 [R,G,B] 0–255，thickness 为线宽像素。",en:"Geometry annotator: draws lines and polygons on the frame (decorative), e.g. to visualise the counting line / zone boundary. color is [R,G,B] 0–255, thickness in pixels."},
+boxes:{zh:"检测框标注：给每个目标画矩形框。color=[R,G,B]，thickness 线宽。zone_dwell 启用时区域内目标可用 color_inside 换色。",en:"Boxes annotator: draws a rectangle per target. color=[R,G,B], thickness in pixels. With zone_dwell active, targets inside the zone can use color_inside."},
+labels:{zh:"文字标签：在框上方显示类别与 track_id。include_dwell=true 时附加停留秒数（需 zone_dwell 组件）。",en:"Labels annotator: shows class and track_id above each box. include_dwell=true appends dwell seconds (requires a zone_dwell component)."},
+traces:{zh:"轨迹尾迹：画出每个目标最近 length 个位置点连成的折线，直观展示运动路径。",en:"Traces annotator: draws a polyline of each target's last 'length' positions, visualising motion paths."},
+heat_overlay:{zh:"热力叠加：把 heatmap 组件的累计热度以彩色半透明层叠加到画面上。opacity 0–1 控制透明度。需同时启用 heatmap 分析组件。",en:"Heat overlay: blends the heatmap accumulator onto the frame as a coloured translucent layer. opacity 0–1. Requires a heatmap analyzer."},
+hud:{zh:"HUD 平视显示：在画面左上角烧录一行统计摘要（进入/离开/当前人数等）。prefix 为前缀文字，便于区分场景。",en:"HUD: burns a one-line stats summary (IN/OUT/people now…) into the top-left of the frame. prefix is a label to distinguish scenes."},
+console:{zh:"MJPEG 控制台输出：把标注后的画面推给本网页的实时视图。无参数。关闭后网页画面停止更新。",en:"Console sink: pushes annotated frames to this page's live MJPEG view. No params. Disabling it freezes the web view."},
+stats:{zh:"统计输出：每 interval 秒把全局与各组件统计发布到应用结果通道（WS），供应用中心/其它程序消费。",en:"Stats sink: publishes global and per-component stats to the app result channel (WS) every 'interval' seconds, for App Center / other consumers."},
+csv:{zh:"CSV 事件日志：把越线/进出区域等事件追加写入 appdata 下的 CSV 文件。filename 文件名，max_bytes 超过后轮转。",en:"CSV sink: appends crossing / zone events to a CSV under appdata. filename sets the name; rotates after max_bytes."},
+alert:{zh:"阈值告警 webhook：当 metric（如 people_now）满足 op（>=/<=/>/<）threshold 时，向 url POST 一条 JSON。cooldown_s 为两次告警最小间隔，防刷屏。",en:"Alert webhook: when metric (e.g. people_now) satisfies op (>=/<=/>/<) threshold, POSTs JSON to url. cooldown_s is the minimum gap between alerts."}};
+const PMETA={
+"people-flow":{zh:"人流统计",en:"People Flow",dz:"越线进出计数 + 区域停留 + 热力图，适合门口/通道",de:"Line IN/OUT + zone dwell + heatmap for entrances"},
+"vehicle-count":{zh:"车辆计数",en:"Vehicle Count",dz:"汽车/摩托/公交/卡车越线计数 + 热力图",de:"Car/moto/bus/truck line counting + heatmap"},
+"zone-dwell":{zh:"区域停留",en:"Zone Dwell",dz:"统计指定区域内人数与停留时长",de:"People count & dwell time inside a zone"},
+"heatmap":{zh:"热力图",en:"Heatmap",dz:"人群聚集热度可视化，彩色叠加显示",de:"Crowd accumulation heat visualisation"},
+"speed-estimate":{zh:"透视测速",en:"Speed Estimate",dz:"已知尺寸标定区，估算车辆速度 m/s",de:"Perspective calibration to estimate vehicle speed"}};
+let LANG=localStorage.getItem('sup_lang')||'zh';
+let CFG=null,PALETTE=null,PRESETS=null,TEMPLATES={};
+const $=id=>document.getElementById(id);
+const t=k=>I18N[LANG][k]||k;
+const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+function applyLang(){document.querySelectorAll('[data-i18n]').forEach(e=>e.textContent=t(e.dataset.i18n));
+ $('langbtn').textContent=t('lang_btn');document.documentElement.lang=LANG==='zh'?'zh-CN':'en';
+ $('edbtn').textContent=$('editor').style.display==='block'?t('hide'):t('edit');
+ if(CFG){render();}}
+function toggleLang(){LANG=LANG==='zh'?'en':'zh';localStorage.setItem('sup_lang',LANG);applyLang();tick();}
+function showErr(m){const e=$('err');e.textContent=m;e.style.display=m?'block':'none';}
+async function api(path,opt){const r=await fetch(path,opt);
+ if(!r.ok){let x=await r.text();try{x=JSON.parse(x).error||x}catch(e){}throw new Error(x);}return r.json();}
+async function loadPipeline(){try{const d=await api('/api/pipeline');
+ CFG=d.config;PALETTE=d.palette;PRESETS=d.presets;TEMPLATES=d.templates||{};render();showErr('');}catch(e){showErr(''+e);}}
+function renderFlow(){const en=CFG.analyzers.filter(c=>c.enabled).length,an=CFG.annotators.filter(c=>c.enabled).length,sk=CFG.sinks.filter(c=>c.enabled).length;
+ const st=[['🎯',t('flow')[0],'1','sec-detector'],['🔗',t('flow')[1],'1','sec-detector'],['📊',t('flow')[2],en,'sec-analyzers'],['🏷️',t('flow')[3],an,'sec-annotators'],['📤',t('flow')[4],sk,'sec-sinks']];
+ $('flow').innerHTML=st.map((s,i)=>`<div class="fstage" onclick="gotoStage('${s[3]}')"><div class="ic">${s[0]}</div><div class="nm">${s[1]}</div><div class="ct">${s[2]} ${LANG==='zh'?'个组件':'comp.'}</div></div>${i<4?'<div class="farrow">➜</div>':''}`).join('');}
+function gotoStage(id){$('editor').style.display='block';$('edbtn').textContent=t('hide');
+ const el=$(id);if(el)el.scrollIntoView({behavior:'smooth'});}
+function renderPresets(){const names=Object.keys(PRESETS||{});
+ $('presets').innerHTML=names.map(n=>{const m=PMETA[n]||{zh:n,en:n,dz:'',de:''};
+ const act=n===CFG.preset_name;
+ return `<div class="pcard${act?' active':''}"><div class="pn">${LANG==='zh'?m.zh:m.en}</div><div class="pd">${LANG==='zh'?m.dz:m.de}</div>${act?`<div class="badge">${t('active')}</div>`:`<button onclick="applyPresetName('${n}')">${t('apply')}</button>`}</div>`;}).join('');}
+function render(){renderFlow();renderPresets();
+ $('classes').value=(CFG.detector.classes||[]).join(',');
+ $('conf').value=CFG.detector.conf;$('iou').value=CFG.detector.iou;
+ $('tracker').value=JSON.stringify(CFG.tracker||{});
+ for(const stage of ['analyzers','annotators','sinks']){
+  const kinds=Object.entries(PALETTE).filter(([ty,k])=>k===stage.slice(0,-1)).map(([ty])=>ty);
+  $('add-'+stage).innerHTML=kinds.map(ty=>`<option>${ty}</option>`).join('');
+  $(stage).innerHTML=(CFG[stage]||[]).map((c,i)=>`<div class="comp">
+   <h4>${c.id}</h4><span class="tag">${c.type}</span><span class="q" onclick="openHelp('${c.type}')">?</span>
+   <label style="float:right"><input type="checkbox" ${c.enabled?'checked':''}
+    onchange="CFG['${stage}'][${i}].enabled=this.checked;renderFlow()"> ${t('enabled')}</label>
+   <button style="float:right" onclick="CFG['${stage}'].splice(${i},1);render()">${t('remove')}</button>
+   <textarea rows="4" onchange="try{CFG['${stage}'][${i}].params=JSON.parse(this.value);showErr('')}catch(e){showErr('${c.id}: '+e)}">${esc(JSON.stringify(c.params,null,1))}</textarea>
+  </div>`).join('')||`<small>${t('none')}</small>`;}}
+function addComp(stage){const ty=$('add-'+stage).value;
+ const ids=new Set(Object.values(CFG).flat().filter(x=>x&&x.id).map(x=>x.id));
+ let n=1;while(ids.has(ty.slice(0,4)+n))n++;
+ CFG[stage].push({id:ty.slice(0,4)+n,type:ty,enabled:true,params:JSON.parse(JSON.stringify(TEMPLATES[ty]||{}))});render();}
+function collect(){const cfg=JSON.parse(JSON.stringify(CFG));
+ cfg.detector.classes=$('classes').value.split(',').map(s=>parseInt(s.trim())).filter(n=>!isNaN(n));
+ cfg.detector.conf=parseFloat($('conf').value);cfg.detector.iou=parseFloat($('iou').value);
+ try{cfg.tracker=JSON.parse($('tracker').value||'{}')}catch(e){throw new Error('tracker JSON: '+e)}
+ return cfg;}
+async function applyPipeline(){try{CFG=await api('/api/pipeline',{method:'POST',
+ headers:{'Content-Type':'application/json'},body:JSON.stringify(collect())});
+ render();showErr('');}catch(e){showErr(''+e);}}
+async function applyPresetName(n){try{CFG=await api('/api/preset',{method:'POST',
+ headers:{'Content-Type':'application/json'},body:JSON.stringify({name:n})});
+ render();showErr('');}catch(e){showErr(''+e);}}
+function toggleEditor(){const e=$('editor');
+ e.style.display=e.style.display==='block'?'none':'block';
+ $('edbtn').textContent=e.style.display==='block'?t('hide'):t('edit');}
+function openHelp(k){const h=HELP[k];if(!h)return;
+ $('helpbody').innerHTML=`<h4>🇨🇳 ${k}</h4><p>${h.zh}</p><hr><h4>🇬🇧 ${k}</h4><p>${h.en}</p>`;
+ $('helpmask').style.display='block';$('helpbox').style.display='block';}
+function closeHelp(){$('helpmask').style.display='none';$('helpbox').style.display='none';}
+async function tick(){try{const s=await api('/api/stats');
+ $('stats').innerHTML=[[t('st_in'),s.in_count],[t('st_out'),s.out_count],[t('st_people'),s.people_now],
+ [t('st_zone'),s.zone_now],[t('st_fps'),s.fps],[t('st_stream'),s.stream_w+'x'+s.stream_h],
+ [t('st_uptime'),Math.floor(s.uptime_s/60)+t('min')],[t('st_rss'),s.rss_mb],[t('st_preset'),s.preset_name||'-']]
+ .map(x=>`<div class="card"><b>${x[1]}</b><small>${x[0]}</small></div>`).join('');
+ $('compstats').innerHTML=(s.components||[]).filter(c=>c.enabled&&Object.keys(c.stats||{}).length)
+ .map(c=>`<div class="card"><b style="font-size:14px">${c.id}</b>
+ <small>${c.type}</small><div style="font-size:12px;color:#ccc;margin-top:4px">${
+ Object.entries(c.stats).map(([k,v])=>k+': '+(typeof v==='object'?JSON.stringify(v):v)).join('<br>')}</div></div>`).join('');
+ }catch(e){}}
+applyLang();loadPipeline().then(()=>{applyLang();tick();});setInterval(tick,1000);
+const v=$('view');let fb=false;
+v.onerror=()=>{if(fb)return;fb=true;setInterval(()=>{v.src='/snapshot.jpg?t='+Date.now();},500);};
+</script></body></html>

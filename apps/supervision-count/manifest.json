@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 4,
+    "sequence": 5,
     "channel": "dev"
   },
   "compatibility": {
@@ -34,9 +34,21 @@
   ],
   "resources": {
     "claims": [
-      {"name": "camera.frames", "mode": "shared", "required": true},
-      {"name": "npu.rknn", "mode": "scheduled", "required": true},
-      {"name": "result.publish", "mode": "brokered", "required": true}
+      {
+        "name": "camera.frames",
+        "mode": "shared",
+        "required": true
+      },
+      {
+        "name": "npu.rknn",
+        "mode": "scheduled",
+        "required": true
+      },
+      {
+        "name": "result.publish",
+        "mode": "brokered",
+        "required": true
+      }
     ],
     "limits": {
       "memory_mb": 384,
@@ -46,13 +58,26 @@
     }
   },
   "permissions": {
-    "sdk": ["frame.read", "npu.infer", "result.publish"],
+    "sdk": [
+      "frame.read",
+      "npu.infer",
+      "result.publish"
+    ],
     "filesystem": {
-      "read": ["app", "artifacts", "appdata"],
-      "write": ["appdata", "tmp"]
+      "read": [
+        "app",
+        "artifacts",
+        "appdata"
+      ],
+      "write": [
+        "appdata",
+        "tmp"
+      ]
     },
     "network": {
-      "listen": ["supervisioncount.http"],
+      "listen": [
+        "supervisioncount.http"
+      ],
       "outbound": []
     }
   },
@@ -66,7 +91,11 @@
       "policy": "on-failure",
       "max_attempts": 3,
       "window_sec": 300,
-      "backoff_sec": [1, 5, 15]
+      "backoff_sec": [
+        1,
+        5,
+        15
+      ]
     }
   },
   "instances": {
@@ -78,15 +107,20 @@
   "id": "supervision-count",
   "name": "Supervision Blocks",
   "name_zh": "积木式视觉编排",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "self-hosted",
   "entry": "app.py",
   "author": "reCamera Pro Demo",
   "image": "/appcenter/apps/supervision-count.png",
-  "icon": {"path": "icon.png", "media_type": "image/png"},
+  "icon": {
+    "path": "icon.png",
+    "media_type": "image/png"
+  },
   "description": "Block-style visual pipeline builder on the live camera: detector -> tracker -> analyzers (line counting / zone dwell / heatmap / perspective-calibrated speed) -> annotators (geometry / boxes / labels / traces / heat overlay / HUD) -> sinks (MJPEG console / stats / CSV event log / threshold webhook). Every component is a freely configurable block with JSON params, an enable switch and its own stat card; five preset templates (people-flow / vehicle-count / zone-dwell / heatmap / speed-estimate) cover common scenes and users compose their own. YOLOv8n on the NPU + official kit tracker; config and component state persist across hot reloads and reboots. Fully offline, App Center launch button.",
   "description_zh": "积木式视觉流水线编排：检测 → 跟踪 → 分析组件（越线计数/区域停留/热力图/透视标定测速）→ 标注组件（几何/框/标签/轨迹/热力叠加/HUD）→ 输出组件（MJPEG 控制台/统计/CSV 事件日志/阈值 webhook）。每个组件都是可自由配置的积木：JSON 参数 + 启用开关 + 独立统计卡片；内置人流/车辆/区域停留/热力/测速 5 个预设模板，也可自由组合新场景。YOLOv8n NPU 推理 + 官方 kit 跟踪器；配置与组件状态跨热重载/重启持久化。完全离线，应用中心一键直达。",
-  "capabilities": ["output"],
+  "capabilities": [
+    "output"
+  ],
   "scene": "Automation",
   "scene_zh": "自动化",
   "models": [
@@ -94,7 +128,12 @@
       "id": "det",
       "file": "models/yolo8n_rawhead_int8.rknn",
       "task": "detect",
-      "input": [1, 640, 640, 3],
+      "input": [
+        1,
+        640,
+        640,
+        3
+      ],
       "quant": "int8",
       "classes": "coco80"
     }
@@ -103,7 +142,9 @@
   "output": {
     "contract_version": 2,
     "sink": "ws",
-    "default_channel": ["ws"],
+    "default_channel": [
+      "ws"
+    ],
     "default_mode": "raw",
     "schema": "results[] empty; extra{in_count,out_count,people_now,zone_now,fps,uptime_s,rss_mb,board_avail_mb,frames,stream_w,stream_h,dwell_active,heat_max_s,last_err,preset_name,components[]}",
     "fields": [],
@@ -160,7 +201,9 @@
     ]
   },
   "package": {
-    "exclude": ["README.md"]
+    "exclude": [
+      "README.md"
+    ]
   },
   "webui": {
     "port": 8241,
