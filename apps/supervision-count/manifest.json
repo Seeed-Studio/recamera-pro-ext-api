@@ -1,0 +1,193 @@
+{
+  "manifest_version": 2,
+  "release": {
+    "sequence": 3,
+    "channel": "dev"
+  },
+  "compatibility": {
+    "platform_profile": "rv1126b-linux-gnu-cp311-rknn232-v1",
+    "arch": "aarch64",
+    "python": "==3.11.*",
+    "kit_api": ">=0.2,<1",
+    "sdk_abi": ">=1.3,<2",
+    "rknn_runtime": "==2.3.2"
+  },
+  "python": {
+    "runtime_profile": "recamera-ai-cp311-v1",
+    "isolation": "per-release",
+    "wheels": [],
+    "imports": []
+  },
+  "artifacts": [
+    {
+      "id": "detector",
+      "kind": "rknn",
+      "source": "bundled",
+      "file": "models/yolo8n_rawhead_int8.rknn",
+      "sha256": "5379721bb9b16fa3b9caceb8958175b2e8b0665d4ebcfe4e2524ad1db80d30da",
+      "size": 4339284,
+      "mount": "models/yolo8n_rawhead_int8.rknn",
+      "required": true,
+      "share_scope": "content",
+      "x-url": "https://sensecraft-statics.seeed.cc/solution-app/recamera_pro/models/yolo-detector/models/yolo8n_rawhead_int8.rknn"
+    }
+  ],
+  "resources": {
+    "claims": [
+      {"name": "camera.frames", "mode": "shared", "required": true},
+      {"name": "npu.rknn", "mode": "scheduled", "required": true},
+      {"name": "result.publish", "mode": "brokered", "required": true}
+    ],
+    "limits": {
+      "memory_mb": 384,
+      "cpu_percent": 300,
+      "storage_mb": 32,
+      "shutdown_grace_sec": 10
+    }
+  },
+  "permissions": {
+    "sdk": ["frame.read", "npu.infer", "result.publish"],
+    "filesystem": {
+      "read": ["app", "artifacts", "appdata"],
+      "write": ["appdata", "tmp"]
+    },
+    "network": {
+      "listen": ["supervisioncount.http"],
+      "outbound": []
+    }
+  },
+  "health": {
+    "protocol": "kit-health-v1",
+    "startup_timeout_sec": 120,
+    "stabilization_sec": 3,
+    "liveness_interval_sec": 10,
+    "liveness_failures": 3,
+    "restart": {
+      "policy": "on-failure",
+      "max_attempts": 3,
+      "window_sec": 300,
+      "backoff_sec": [1, 5, 15]
+    }
+  },
+  "instances": {
+    "max": 1,
+    "config_scope": "app",
+    "data_scope": "app",
+    "endpoint_mode": "allocated"
+  },
+  "id": "supervision-count",
+  "name": "Supervision People Flow",
+  "name_zh": "人流越线计数与停留热力",
+  "version": "0.1.0",
+  "type": "self-hosted",
+  "entry": "app.py",
+  "author": "reCamera Pro Demo",
+  "image": "/appcenter/apps/supervision-count.png",
+  "icon": {"path": "icon.png", "media_type": "image/png"},
+  "description": "On-device people-flow supervision: directed line-crossing IN/OUT counting plus a zone dwell heatmap. YOLOv8n person detection on the NPU, the official kit tracker, per-track dwell seconds and an accumulated dwell heatmap, all drawn on a live LAN web console (MJPEG + 1s stat cards). Counts and heatmap persist across restarts. Line, zone and confidence are editable live in the App Center panel. Fully offline: no cloud, no external server.",
+  "description_zh": "板端人流监测：越线 IN/OUT 双向计数 + 区域停留热力图。YOLOv8n 人体检测（NPU 调度推理）+ 官方 kit 跟踪器，逐目标停留秒数与热力累积，局域网 Web 控制台实时叠加显示（MJPEG + 1 秒刷新统计卡片）。计数与热力图跨重启持久化；计数线/区域/置信度可在应用中心面板实时调整。完全离线，不依赖云端或外部服务器。",
+  "capabilities": ["output"],
+  "scene": "Automation",
+  "scene_zh": "自动化",
+  "models": [
+    {
+      "id": "det",
+      "file": "models/yolo8n_rawhead_int8.rknn",
+      "task": "detect",
+      "input": [1, 640, 640, 3],
+      "quant": "int8",
+      "classes": "coco80"
+    }
+  ],
+  "x-default_model": "det",
+  "output": {
+    "contract_version": 2,
+    "sink": "ws",
+    "default_channel": ["ws"],
+    "default_mode": "raw",
+    "schema": "results[] empty; extra{in_count,out_count,people_now,zone_now,fps,uptime_s,rss_mb,board_avail_mb,frames,stream_w,stream_h,dwell_active,heat_max_s,last_err}",
+    "fields": [],
+    "default_mapping": []
+  },
+  "config_schema": {
+    "groups": [
+      {
+        "key": "detection",
+        "title": "Detection",
+        "title_zh": "检测",
+        "items": [
+          {
+            "key": "confidence",
+            "type": "number",
+            "apply": "live",
+            "title": "Person confidence threshold",
+            "title_zh": "人体置信度阈值",
+            "default": 0.25,
+            "min": 0.1,
+            "max": 0.9,
+            "step": 0.05
+          },
+          {
+            "key": "stream_fps",
+            "type": "number",
+            "apply": "live",
+            "title": "Processing / console FPS cap",
+            "title_zh": "处理与控制台帧率上限",
+            "default": 12,
+            "min": 1,
+            "max": 30,
+            "step": 1
+          }
+        ]
+      },
+      {
+        "key": "geometry",
+        "title": "Counting geometry",
+        "title_zh": "计数几何",
+        "items": [
+          {
+            "key": "entry_line",
+            "type": "line",
+            "apply": "live",
+            "title": "Entry line (IN side configurable)",
+            "title_zh": "进出计数线（可设 IN 方向）",
+            "directional": true
+          },
+          {
+            "key": "count_zone",
+            "type": "zone",
+            "apply": "live",
+            "title": "Dwell zone",
+            "title_zh": "停留统计区域",
+            "maxPoints": 8
+          }
+        ]
+      },
+      {
+        "key": "console",
+        "title": "Console",
+        "title_zh": "控制台",
+        "items": [
+          {
+            "key": "ui_port",
+            "type": "integer",
+            "apply": "restart",
+            "title": "Web console port",
+            "title_zh": "Web 控制台端口",
+            "default": 8241,
+            "min": 1024,
+            "max": 65535
+          }
+        ]
+      }
+    ]
+  },
+  "package": {
+    "exclude": ["README.md"]
+  },
+  "webui": {
+    "port": 8241,
+    "scheme": "http",
+    "path": "/"
+  }
+}
