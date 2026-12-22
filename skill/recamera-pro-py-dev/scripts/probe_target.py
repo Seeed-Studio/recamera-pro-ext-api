@@ -24,7 +24,7 @@ def build_report(result):
     permission_identity = (identity["uid"] == 0 or
         audio_gid is not None and audio_gid in identity.get("groups", [])) if "uid" in identity else None
     gmgr = inventory.get("sockets", {}).get("/dev/shm/gmgr.sock", {})
-    return redact(dict(result, probe="recamera-pysdk", schema=2, read_only=True,
+    return redact(dict(result, probe="recamera-pro-py-dev", schema=2, read_only=True,
         facts={
             "appmgr_process_present": service("appmgr"),
             "inferenced_process_present": service("inferenced"),

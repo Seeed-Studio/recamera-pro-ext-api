@@ -645,7 +645,7 @@ class PairFrameBuffer:
 
     Fed ONE crop per pair per TRIGGERED frame -- the very crop stage C already
     cut for the single-frame classifier, so buffering costs no extra RGA work.
-    Once a pair has 8, it is `ready()` and the temporal model can be run on it.
+    Once a pair has `min_ready` (v7: 4) crops it is `ready()`; sequence() pads to 8.
 
     ★Why a cap on pairs★ the buffer is the only place in this app that holds
     pixels across frames: 8 x 224 x 224 x 3 = 1.15 MB per pair. `max_pairs`
@@ -659,9 +659,19 @@ class PairFrameBuffer:
     this module stays importable without numpy.
     """
 
-    def __init__(self, max_pairs: int = 6, frames: int = TEMPORAL_FRAMES) -> None:
+    def __init__(self, max_pairs: int = 6, frames: int = TEMPORAL_FRAMES,
+                 min_ready: int = 2) -> None:
         self.max_pairs = max(1, int(max_pairs))
         self.frames = max(1, int(frames))
+        # FIX v7 (2026-11-30): early-ready threshold. At the measured ~2.9 fps
+        # an 8-crop warm-up alone costs ~2.8 s, blowing the <=3 s event budget.
+        # seq4 measured 3.31 s with min_ready=4 at 2.3 fps -> min_ready=2.
+        # A pair may run the temporal model once it has >= min_ready (v7: 2) crops;
+        # sequence() repeats the newest crop into the remaining collage slots.
+        # Static scenes (the common crayfish case) produce byte-identical
+        # collages either way; moving scenes see a frozen tail, which biases
+        # the sequence model toward `none` (conservative, no false raise).
+        self.min_ready = max(1, min(int(min_ready), self.frames))
         self._seqs: Dict[PairKey, PairSequence] = {}
 
     def push(self, key: PairKey, crop, t: float) -> None:
@@ -690,16 +700,24 @@ class PairFrameBuffer:
 
     def ready(self, key: PairKey) -> bool:
         seq = self._seqs.get(key)
-        return seq is not None and len(seq.crops) >= self.frames
+        return seq is not None and len(seq.crops) >= self.min_ready
 
     def ready_keys(self) -> List[PairKey]:
         return sorted(k for k in self._seqs if self.ready(k))
 
     def sequence(self, key: PairKey) -> Optional[List]:
-        """The 8 crops oldest-first, or None if the pair is not ready yet."""
+        """8 crops oldest-first, or None if the pair is not ready yet.
+
+        FIX v7: with fewer than `frames` real crops (early-ready path), the
+        newest crop is repeated into the remaining slots so the collage keeps
+        its trained 2x4 geometry.
+        """
         if not self.ready(key):
             return None
-        return list(self._seqs[key].crops)
+        crops = list(self._seqs[key].crops)
+        while len(crops) < self.frames:
+            crops.append(crops[-1])
+        return crops
 
     def duration(self, key: PairKey) -> float:
         seq = self._seqs.get(key)

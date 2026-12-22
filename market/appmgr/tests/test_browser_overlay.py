@@ -95,12 +95,12 @@ def save(app_id=APP, enabled=True, revision=0):
     return server.do_set_browser_overlay(app_id, {"enabled": enabled, "revision": revision})
 
 
-def package(root, version):
+def package(root, version, **manifest_fields):
     source = root / ("source-" + version)
     source.mkdir()
     (source / "manifest.json").write_text(json.dumps({
         "id": APP, "name": "Overlay", "version": version,
-        "entry": "app.py", "config_schema": {}}))
+        "entry": "app.py", "config_schema": {}, **manifest_fields}))
     (source / "app.py").write_text("# test package\n")
     target = root / (version + ".tar.gz")
     with tarfile.open(target, "w:gz") as archive:
@@ -380,6 +380,63 @@ def test_upgrade_preserves_choice_and_revision(layout):
     old = save(revision=document()["preferences"][APP]["revision"])
     server.do_install(package(layout, "2.0.0"))
     assert document() == old
+
+
+@pytest.mark.parametrize("fields,expected", [
+    ({"render": {shape: {}}}, True)
+    for shape in ("boxes", "quads", "keypoints", "geometry")
+] + [
+    ({"x-workflow-ui": {"version": 1}}, True),
+    ({"output": {"contract_version": 2, "fields": [
+        {"from": "results[].quad", "coord": "normalized_quad"}]}}, True),
+    ({"output": {"contract_version": 2, "fields": [
+        {"from": "results[].box", "coord": "normalized_xyxy"},
+        {"from": "results[].box", "coord": "pixel_xyxy"}]}}, False),
+    ({"render": {"schema_version": 1, "stream_osd": {"supported": ["boxes"], "default": False}},
+      "output": {"contract_version": 2, "fields": [
+          {"from": "results[].box", "coord": "pixel_xyxy"}]}}, False),
+    ({"render": {"schema_version": 1, "events": {}}}, False),
+    ({}, False),
+])
+def test_fresh_install_sets_browser_default_from_drawing_capability(layout, fields, expected):
+    server.do_install(package(layout, "1.0.0", **fields))
+    assert document()["preferences"][APP]["enabled"] is expected
+
+
+def test_fresh_install_default_can_be_changed_and_survives_upgrade(httpd, layout):
+    fields = {"render": {"boxes": {}, "stream_osd": {"supported": ["boxes"], "default": False}}}
+    original = package(layout, "1.0.0", **fields)
+    server.do_install(original)
+    installed = request(httpd, "GET", "/browser-overlays")[1]["preferences"][APP]
+    assert installed["enabled"] is True
+    status, saved, _ = put(httpd, enabled=False, revision=installed["revision"])
+    assert status == 200
+    server.do_install(original)
+    server.do_install(package(layout, "2.0.0", **fields))
+    assert document() == saved
+    assert put(httpd, enabled=True, revision=saved["revision"])[0] == 200
+    server.do_uninstall(APP)
+    server.do_install(original)
+    fresh = document()["preferences"][APP]
+    assert fresh["enabled"] is True
+    assert fresh["revision"] > saved["revision"]
+    assert put(httpd, enabled=False, revision=saved["revision"])[0] == 409
+
+
+def test_install_failure_after_setting_default_restores_disabled_preference(layout, monkeypatch):
+    mark = installer.mark_install_transaction
+
+    def fail_ready(candidate, phase, **kwargs):
+        if phase == "ready":
+            assert document()["preferences"][APP]["enabled"] is True
+            raise installer.InstallError("injected ready failure")
+        return mark(candidate, phase, **kwargs)
+
+    monkeypatch.setattr(installer, "mark_install_transaction", fail_ready)
+    with pytest.raises(installer.InstallError, match="injected ready failure"):
+        server.do_install(package(layout, "1.0.0", render={"boxes": {}}))
+    assert not Path(paths.app_dir(APP)).exists()
+    assert document()["preferences"][APP]["enabled"] is False
 
 
 def test_upgrade_publish_failure_preserves_choice_and_revision(layout, monkeypatch):

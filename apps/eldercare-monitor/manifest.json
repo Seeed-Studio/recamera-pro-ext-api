@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 6,
+    "sequence": 11,
     "channel": "stable"
   },
   "compatibility": {
@@ -261,7 +261,7 @@
   "id": "eldercare-monitor",
   "name": "Elder Care Monitor",
   "name_zh": "居家养老监控",
-  "version": "0.1.0",
+  "version": "0.1.6",
   "image": "/appcenter/apps/eldercare-monitor.png",
   "icon": {
     "path": "icon.png",
@@ -306,7 +306,7 @@
   "ui": {
     "overlay": {
       "entry": "web/overlay.html",
-      "sha256": "cea642f39092b63ac9831a4ffe4282629cbf827cac4cacbfd257d63881f0b62f"
+      "sha256": "84b033be7a8b82684536af5ea0fb59012f3eb0ecfa41a8bb55e3c45e5ecbafeb"
     }
   },
   "render": {
