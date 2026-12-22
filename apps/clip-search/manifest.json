@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 6,
-    "channel": "dev"
+    "sequence": 7,
+    "channel": "stable"
   },
   "compatibility": {
     "platform_profile": "rv1126b-linux-gnu-cp311-rknn232-v1",
@@ -89,7 +89,8 @@
       "size": 187166590,
       "mount": "models/clip_images_fp16.rknn",
       "required": true,
-      "share_scope": "content"
+      "share_scope": "content",
+      "x-url": "https://github.com/xr686/recamera-pro-ext-api/releases/download/clip-search-models-v1/clip_images_fp16.rknn"
     },
     {
       "id": "clip-text",
@@ -100,7 +101,8 @@
       "size": 129545073,
       "mount": "models/clip_v21.rknn",
       "required": true,
-      "share_scope": "content"
+      "share_scope": "content",
+      "x-url": "https://files.seeedstudio.com/Solution/models/yolo-world/clip_v21.rknn"
     },
     {
       "id": "clip-vocab",

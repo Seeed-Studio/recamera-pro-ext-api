@@ -1,8 +1,18 @@
 # clip-search models (provenance & reproduction)
 
 The `.rknn` files are gitignored (GitHub 100MB limit; image tower FP16 is 187MB).
-They ship inside the app package tarball (`market/packaging/dist/clip-search-*.tar.gz`)
-and are fetched from `assets/` at build time. Convert them as follows to reproduce.
+They ship inside the app package tarball (`market/packaging/dist/clip-search-*.tar.gz`).
+For CI/publish builds, `market/packaging/fetch_assets.py` resolves them via the
+pinned `x-url` + `sha256` declared on the manifest artifacts:
+
+- `clip_images_fp16.rknn` → GitHub release asset
+  `xr686/recamera-pro-ext-api` tag `clip-search-models-v1`
+  (sha256 `d63df03b4aef18b9457ee5e804360535c49aab80e4bce22bb2bede95ae1e2c0b`).
+- `clip_v21.rknn` → the same Seeed-hosted file used by `open-vocabulary`
+  (`files.seeedstudio.com/Solution/models/yolo-world/clip_v21.rknn`,
+  sha256 `29362861b0f871bd3796960459132c3ec2ba82a4e94eb28b16c9d3fda2570287`).
+
+Convert them as follows to reproduce.
 
 ## image_encoder — `clip_images_fp16.rknn` (187,166,590 B)
 - Source: airockchip/rknn_model_zoo `examples/clip/model/clip_images.onnx`
