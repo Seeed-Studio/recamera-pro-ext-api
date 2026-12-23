@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -10,11 +11,40 @@ from typing import Any, Mapping, Sequence
 
 _TOPIC_SEG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,200}$")
+_PARKING_ID_RE = re.compile(r"^[a-z0-9-]{1,32}$")
 _ASCII_UINT_RE = re.compile(r"^[0-9]+$")
+VEHICLE_CLASS_MAP: dict[int, str] = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+VEHICLE_CLASS_IDS: tuple[int, ...] = tuple(VEHICLE_CLASS_MAP)
 DEFAULT_LABELS = {
     "fire_smoke_v1": {"0": "smoke", "1": "fire"},
     "esk_hub_v1": {"0": "person"},
     "esk_device_v1": {"0": "person"},
+    "edge_security_v1": {"0": "person"},
+    "parking_counting_v1": {str(k): v for k, v in VEHICLE_CLASS_MAP.items()},
+    "parking_slots_v1": {str(k): v for k, v in VEHICLE_CLASS_MAP.items()},
+}
+PROFILE_DEFAULT_MODEL: dict[str, str] = {
+    "esk_hub_v1": "models/yolov8n_zoo_int8.rv1126b.rknn",
+    "esk_device_v1": "models/yolov8n_zoo_int8.rv1126b.rknn",
+    "edge_security_v1": "models/yolov8n_zoo_int8.rv1126b.rknn",
+    "fire_smoke_v1": "models/fire_smoke_yolo11n.rv1126b.int8.rknn",
+    "parking_counting_v1": "models/yolo8n_rawhead_int8.rknn",
+    "parking_slots_v1": "models/yolo8n_rawhead_int8.rknn",
+    "vb_default": "models/yolov8n_zoo_int8.rv1126b.rknn",
+}
+MODEL_CATALOG: dict[str, dict[str, Any]] = {
+    "yolov8n_zoo_int8.rv1126b.rknn": {
+        "classes": ["person"],
+        "sha256": "bb14763094ff06e9f39246eb330da8ae42fb28d1302e2a9d819cf2af2420107a",
+    },
+    "fire_smoke_yolo11n.rv1126b.int8.rknn": {
+        "classes": ["smoke", "fire"],
+        "sha256": "64b1b194143e4cf4a424b9702eafe913e905ef82383fc1672424c049a036b294",
+    },
+    "yolo8n_rawhead_int8.rknn": {
+        "classes": "coco80",
+        "sha256": "5379721bb9b16fa3b9caceb8958175b2e8b0665d4ebcfe4e2524ad1db80d30da",
+    },
 }
 
 
@@ -38,6 +68,66 @@ def validate_topic_root(value: Any) -> str:
     if not root or any(not seg for seg in root.split("/")):
         raise ConfigError("mqtt.topic_root must not contain empty path segments")
     return root
+
+
+_RESERVED_APPDATA_NAMES = frozenset(("config.json", "config.json.tmp", "manifest.json", "state.json"))
+
+
+def has_vb_config_override(mapping: Mapping[str, Any]) -> bool:
+    """Return True iff vb_config_json was explicitly supplied (rejecting non-str/dict types)."""
+    if "vb_config_json" not in mapping or mapping["vb_config_json"] is None:
+        return False
+    val = mapping["vb_config_json"]
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, dict):
+        return True
+    raise ConfigError(f"vb_config_json: must be a JSON string or object, got {type(val).__name__}")
+
+
+_DNS_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+
+
+def validate_preview_token(token: str) -> str:
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E or ch in ';",\\' for ch in token):
+        raise ConfigError("preview_token must contain printable non-delimiter ASCII characters")
+    return token
+
+
+def validate_advertise_host(host: str) -> str:
+    if not host:
+        return ""
+    if "%" in host or any(ch.isspace() for ch in host):
+        raise ConfigError(f"preview_advertise_host must be a valid DNS hostname or IP address, got {host!r}")
+    bracketed = host.startswith("[") and host.endswith("]")
+    bare = host[1:-1] if bracketed else host
+    try:
+        addr = ipaddress.ip_address(bare)
+        if bracketed and addr.version != 6:
+            raise ConfigError(f"bracketed preview_advertise_host must be IPv6, got {host!r}")
+        return host
+    except ValueError:
+        pass
+    if len(host) <= 253 and _DNS_HOST_RE.fullmatch(host):
+        return host
+    raise ConfigError(f"preview_advertise_host must be a valid DNS hostname or IP address, got {host!r}")
+
+
+def opt_str(
+    mapping: Mapping[str, Any], key: str, default: str = "", *, allow_empty: bool = True, strip: bool = True
+) -> str:
+    """Validate optional string field strictly without coercing non-strings via str()."""
+    val = mapping.get(key)
+    if val is None:
+        return default
+    if not isinstance(val, str):
+        raise ConfigError(f"{key}: must be a string, got {type(val).__name__}")
+    out = val.strip() if strip else val
+    if not (out.strip() if not strip else out):
+        if key in mapping and not allow_empty:
+            raise ConfigError(f"{key}: must be a non-empty string")
+        return out if (not strip and val != "") else default
+    return out
 
 
 def check_num(val: Any, name: str, lo: float, hi: float | None = None) -> float:
@@ -108,6 +198,120 @@ def parse_classes(raw: Any) -> list[int]:
     return out
 
 
+def resolve_safe_model_path(
+    raw_path: str, *, profile: str, app_dir: str, extra_roots: Sequence[str] = ()
+) -> str:
+    """Resolve model path fail-closed within app_dir or declared artifact roots."""
+    if not isinstance(raw_path, str):
+        raise ConfigError("model_path must be a string")
+    rel = raw_path.strip() or PROFILE_DEFAULT_MODEL.get(profile, "")
+    if not rel or "\x00" in rel:
+        raise ConfigError(f"invalid model_path {raw_path!r} for profile {profile!r}")
+    if ".." in rel.replace("\\", "/").split("/") or "\\" in rel:
+        raise ConfigError(f"model_path traversal rejected: {raw_path!r}")
+    if not rel.lower().endswith(".rknn"):
+        raise ConfigError(f"model_path must point to an .rknn file: {raw_path!r}")
+    roots = [os.path.realpath(app_dir)]
+    for root in extra_roots:
+        if root and os.path.isdir(root):
+            roots.append(os.path.realpath(root))
+    candidates = [rel] if os.path.isabs(rel) else [os.path.join(r, rel) for r in roots]
+    for candidate in candidates:
+        real_target = os.path.realpath(candidate)
+        contained = False
+        for root in roots:
+            try:
+                if os.path.commonpath([root, real_target]) == root:
+                    contained = True
+                    break
+            except ValueError:
+                continue
+        if not contained:
+            raise ConfigError(f"model_path escapes allowed roots: {raw_path!r}")
+        if os.path.isfile(real_target):
+            return real_target
+    raise ConfigError(f"selected model file missing: {rel!r}")
+
+
+def resolve_safe_state_dir(
+    raw_dir: str, *, app_id: str, site_id: str, stream_id: str, appdata_dir: str | None = None
+) -> str:
+    """Resolve parking persistence dir strictly inside <appdata_root>/<app_id>."""
+    if not _PARKING_ID_RE.fullmatch(site_id) or not _PARKING_ID_RE.fullmatch(stream_id):
+        raise ConfigError(f"invalid parking identity for state_dir: site={site_id!r}, stream={stream_id!r}")
+    if not isinstance(raw_dir, str) or "\x00" in raw_dir or "\\" in raw_dir:
+        raise ConfigError(f"invalid state_dir: {raw_dir!r}")
+    from kit import config as _cfg
+    base = os.path.join(appdata_dir if appdata_dir is not None else _cfg.appdata_root(), app_id)
+    real_base = os.path.realpath(base)
+    cleaned = raw_dir.strip()
+    if cleaned and ".." in cleaned.split("/"):
+        raise ConfigError(f"state_dir traversal rejected: {raw_dir!r}")
+    if not cleaned:
+        target = os.path.join(real_base, "parking-state", site_id, stream_id)
+    else:
+        rel_parts = [p for p in cleaned.split("/") if p and p != "."]
+        if rel_parts and rel_parts[0] in _RESERVED_APPDATA_NAMES:
+            raise ConfigError(f"state_dir collides with reserved appdata path: {raw_dir!r}")
+        root_cand = cleaned if os.path.isabs(cleaned) else os.path.join(real_base, cleaned)
+        real_cand = os.path.realpath(root_cand)
+        try:
+            if os.path.commonpath([real_base, real_cand]) != real_base:
+                raise ConfigError(f"state_dir escapes appdata root: {raw_dir!r}")
+        except ValueError as exc:
+            raise ConfigError(f"state_dir escapes appdata root: {raw_dir!r}") from exc
+        rel_to_base = os.path.relpath(real_cand, real_base)
+        if rel_to_base.split(os.sep, 1)[0] in _RESERVED_APPDATA_NAMES:
+            raise ConfigError(f"state_dir collides with reserved appdata path: {raw_dir!r}")
+        target = os.path.join(real_cand, site_id, stream_id)
+    real_target = os.path.realpath(target)
+    try:
+        if os.path.commonpath([real_base, real_target]) != real_base or real_target == real_base:
+            raise ConfigError(f"state_dir escapes appdata root: {raw_dir!r}")
+    except ValueError as exc:
+        raise ConfigError(f"state_dir escapes appdata root: {raw_dir!r}") from exc
+    return real_target
+
+
+def resolve_catalog_model_classes(
+    model_path: str,
+    *,
+    logical_name: str = "",
+    labels_override: Mapping[str, str] | None = None,
+    app_dir: str | None = None,
+) -> tuple[list[str], str]:
+    """Return (classes, catalog_sha256) for a selected model file."""
+    from kit.app import resolve_class_names
+
+    name = os.path.basename(logical_name) if logical_name else os.path.basename(model_path)
+    entry = MODEL_CATALOG.get(name) or MODEL_CATALOG.get(os.path.basename(model_path))
+    if entry is not None:
+        resolved = resolve_class_names(entry["classes"], app_dir=app_dir, who="vision-generic")
+        if resolved is None:
+            raise ConfigError(f"could not resolve catalog classes for {name!r}")
+        return list(resolved), str(entry.get("sha256", "")).lower()
+    if isinstance(labels_override, Mapping) and len(labels_override) > 0:
+        validated: dict[int, str] = {}
+        for k, v in labels_override.items():
+            ks = str(k)
+            if not _ASCII_UINT_RE.fullmatch(ks) or not isinstance(v, str) or not v.strip():
+                raise ConfigError(f"labels_json: invalid entry {k!r}: {v!r}")
+            idx = int(ks)
+            if idx > 1024:
+                raise ConfigError("labels_json class index exceeds 1024")
+            validated[idx] = v.strip()
+        classes = [""] * (max(validated) + 1)
+        for idx, lbl in validated.items():
+            classes[idx] = lbl
+        return classes, ""
+    raise ConfigError(f"unknown model {name!r}; declare non-empty labels_json or use a catalog model")
+
+
+def _check_parking_classes(cls_list: Any, label: str) -> None:
+    if not isinstance(cls_list, list) or not cls_list or not set(cls_list).issubset(VEHICLE_CLASS_MAP):
+        raise ConfigError(f"{label} must be a non-empty subset of {list(VEHICLE_CLASS_IDS)}, got {cls_list!r}")
+
+
 def verify_profile_model_compatibility(
     vb_config: Mapping[str, Any], model_classes: Sequence[str], loaded_model_path: str = ""
 ) -> None:
@@ -135,8 +339,38 @@ def verify_profile_model_compatibility(
             an_classes = an["config"].get("classes")
             if not isinstance(an_classes, list) or not an_classes or not set(an_classes).issubset(req_ids):
                 raise ConfigError(f"fire_smoke_v1 temporal_debounce.classes={an_classes!r} must be a non-empty subset of {sorted(req_ids)}")
-    elif profile in ("esk_hub_v1", "esk_device_v1") and model_classes and str(model_classes[0]).lower() != "person":
+    elif profile in ("esk_hub_v1", "esk_device_v1", "edge_security_v1") and model_classes and str(model_classes[0]).lower() != "person":
         raise ConfigError(f"{profile} expects class 0='person', got classes={list(model_classes)!r}")
+    elif profile in ("parking_counting_v1", "parking_slots_v1"):
+        for cid, expected in VEHICLE_CLASS_MAP.items():
+            if cid >= len(model_classes) or str(model_classes[cid]).lower() != expected:
+                raise ConfigError(f"{profile} requires COCO vehicle class {cid}={expected!r}, got classes={list(model_classes)[:10]!r}")
+        out_opts = vb_config["app"]["options"]["output"]
+        site_id = str(out_opts.get("site_id", "default-site"))
+        stream_id = str(vb_config["streams"][0]["stream_id"])
+        if not _PARKING_ID_RE.fullmatch(site_id) or not _PARKING_ID_RE.fullmatch(stream_id):
+            raise ConfigError(f"{profile} requires site_id and stream_id matching [a-z0-9-]{{1,32}}, got site={site_id!r}, stream={stream_id!r}")
+        an_name = "line_cross" if profile == "parking_counting_v1" else "slot_coverage"
+        matches = [a for a in vb_config["streams"][0]["options"]["analyzers"] if a["name"] == an_name]
+        if len(matches) != 1:
+            raise ConfigError(f"{profile} requires exactly one {an_name} analyzer, got {len(matches)}")
+        an_cfg = matches[0]["config"]
+        _check_parking_classes(an_cfg.get("classes"), f"{profile} {an_name}.classes")
+        cf = vb_config["streams"][0]["options"].get("classes_filter") or []
+        if profile == "parking_counting_v1":
+            if cf and not set(cf).intersection(an_cfg["classes"]):
+                raise ConfigError(f"{profile} {an_name}.classes={an_cfg['classes']!r} is disjoint from classes_filter={cf!r}")
+        elif profile == "parking_slots_v1":
+            for si, slot in enumerate(an_cfg.get("slots") or ()):
+                if isinstance(slot, dict):
+                    has_slot_cls = slot.get("classes") is not None
+                    if has_slot_cls:
+                        _check_parking_classes(slot["classes"], f"{profile} slot_coverage.slots[{si}].classes")
+                    eff_cls = slot["classes"] if has_slot_cls else an_cfg["classes"]
+                    if cf and not set(cf).intersection(eff_cls):
+                        raise ConfigError(
+                            f"{profile} slot_coverage.slots[{si}].classes={eff_cls!r} is disjoint from classes_filter={cf!r}"
+                        )
     if profile == "esk_device_v1":
         allowed_lc = {
             "lines", "band", "segment_margin", "min_travel",

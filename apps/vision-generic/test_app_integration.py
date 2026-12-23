@@ -361,3 +361,333 @@ def test_disjoint_debounce_and_filter_rejected_and_official_health_reported(tmp_
         assert len(hb_calls) >= 1
     finally:
         app.finish()
+
+
+def test_multimodel_selection_and_fail_closed_portable(tmp_path, monkeypatch):
+    """Portable (no native .so required) tests for B1/B2/M1/M2/M3/M11/M12 guards."""
+    import hashlib
+    import app as app_mod
+    import config_checks
+
+    app_dir = tmp_path / "pkg"
+    models_dir = app_dir / "models"
+    shared_dir = tmp_path / "shared_models"
+    models_dir.mkdir(parents=True)
+    shared_dir.mkdir()
+    monkeypatch.setenv("APPMGR_MODELS_DIR", str(shared_dir))
+    monkeypatch.setenv("APPMGR_APPDATA_DIR", str(tmp_path / "appdata"))
+
+    files = {
+        "yolov8n_zoo_int8.rv1126b.rknn": b"fake-person-rknn",
+        "fire_smoke_yolo11n.rv1126b.int8.rknn": b"fake-fs-rknn",
+        "yolo8n_rawhead_int8.rknn": b"fake-coco-rknn",
+    }
+    patched_catalog = {}
+    for fname, body in files.items():
+        (models_dir / fname).write_bytes(body)
+        patched_catalog[fname] = {
+            "classes": config_checks.MODEL_CATALOG[fname]["classes"],
+            "sha256": hashlib.sha256(body).hexdigest(),
+        }
+    monkeypatch.setattr(config_checks, "MODEL_CATALOG", patched_catalog)
+
+    pipe_calls = []
+
+    class _StubPipe:
+        def __init__(self, cfg):
+            pipe_calls.append(self)
+            self.cfg = cfg
+            self.closed = False
+        def step(self, **kw): return {"tracks": [], "removed": [], "events": [], "states": {}}
+        def reconfigure(self, *a): pass
+        def close(self): self.closed = True
+
+    monkeypatch.setattr(app_mod, "VbPipeline", _StubPipe)
+
+    loads = []
+
+    def _new_app():
+        a = VisionGenericApp()
+        a._manifest = {"models": []}
+        a._bind_class_names([], str(app_dir))
+        a._load_model = lambda p: loads.append(p) or SimpleNamespace(infer=lambda x: [], release=lambda: None)
+        return a
+
+    # B1: explicit empty labels_json "{}" must NOT inherit profile defaults for a non-catalog model.
+    custom = models_dir / "custom_fs.rknn"
+    custom.write_bytes(b"custom-fs")
+    loads.clear()
+    with pytest.raises(ConfigError, match="non-empty labels_json"):
+        _new_app().setup({"profile": "fire_smoke_v1", "model_path": "models/custom_fs.rknn", "labels_json": "{}"})
+    assert loads == []
+
+    # B2: flat model_sha256 conflict is NOT dropped when vb_config_json omits backend.model_sha256.
+    vb_ov = {
+        "schema": "vb.config/1", "device_id": "d1",
+        "backend": {"name": "recamera_pro", "model_path": "models/yolov8n_zoo_int8.rv1126b.rknn"},
+        "mqtt": {"host": "", "port": 1883, "topic_root": "sensecraft/security/d1"},
+        "streams": [{"stream_id": "cam-0", "url": "recamera://frame.sock", "options": {"analyzers": []}}],
+        "app": {"module": "x:Y", "options": {"labels": {"0": "person"}, "output": {"profile": "edge_security_v1"}}},
+    }
+    loads.clear()
+    with pytest.raises(ConfigError, match="conflicts with catalog digest"):
+        _new_app().setup({"model_sha256": "0" * 64, "vb_config_json": json.dumps(vb_ov)})
+    assert loads == []
+
+    # M3: reloading identical vb_config_json succeeds because backend.model_path remains logical.
+    a_ov = _new_app()
+    a_ov.setup({"vb_config_json": json.dumps(vb_ov)})
+    try:
+        assert a_ov._vb_config["backend"]["model_path"] == "models/yolov8n_zoo_int8.rv1126b.rknn"
+        assert a_ov._apply_validated_reload({"vb_config_json": json.dumps(vb_ov)}) is True
+    finally:
+        a_ov.finish()
+
+    # M1: escaping state_dir fails closed before _load_model.
+    lc_an = json.dumps([{"name": "line_cross", "config": {"lines": [{"id": "g", "a": [0.0, 0.5], "b": [1.0, 0.5]}]}}])
+    loads.clear()
+    with pytest.raises(ConfigError, match="state_dir"):
+        _new_app().setup({"profile": "parking_counting_v1", "state_dir": "../escape", "analyzers_json": lc_an})
+    assert loads == []
+
+    # R2-M2 + R3-M2: state_dir="config.json" rejected even when config.json does NOT exist yet!
+    loads.clear()
+    with pytest.raises(ConfigError, match="reserved appdata"):
+        _new_app().setup({"profile": "parking_counting_v1", "state_dir": "config.json", "analyzers_json": lc_an})
+    assert loads == []
+    # R3-M3: invalid preview_token fails BEFORE _load_model.
+    loads.clear()
+    with pytest.raises(ConfigError, match="preview_token"):
+        _new_app().setup({"profile": "edge_security_v1", "preview_port": 8123, "preview_token": "bad;token"})
+    assert loads == []
+    # R3-M1: public start(model_path=...) routes --model through setup() validation BEFORE _load_model runs!
+    loads.clear()
+    a_start = _new_app()
+    with pytest.raises(ConfigError, match="capacity"):
+        a_start.start(
+            model_path="models/yolov8n_zoo_int8.rv1126b.rknn",
+            app_dir=str(app_dir),
+            manifest={"id": "vision-generic", "models": []},
+            config={"profile": "edge_security_v1", "capacity": "bad"},
+        )
+    assert loads == []
+    # R4-M1: combined --model + vb_config_json with traversal in backend.model_path fails BEFORE _load_model.
+    bad_mp_ov = json.loads(json.dumps(vb_ov))
+    bad_mp_ov["backend"]["model_path"] = "../yolov8n_zoo_int8.rv1126b.rknn"
+    loads.clear()
+    with pytest.raises(ConfigError, match="traversal"):
+        _new_app().start(
+            model_path="models/yolov8n_zoo_int8.rv1126b.rknn",
+            app_dir=str(app_dir),
+            manifest={"id": "vision-generic", "models": []},
+            config={"vb_config_json": json.dumps(bad_mp_ov)},
+        )
+    assert loads == []
+
+    # R2-m1: KeyboardInterrupt during _load_model closes native pipeline unconditionally.
+    pipe_calls.clear()
+    a_int = _new_app()
+    a_int._load_model = lambda p: (_ for _ in ()).throw(KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        a_int.setup({"profile": "edge_security_v1"})
+    assert len(pipe_calls) == 1 and pipe_calls[0].closed is True and a_int._pipeline is None
+
+    # M11: vb_default still selects person model so 0.1.0 pinned person SHA-256 continues to work.
+    loads.clear()
+    a_vbd = _new_app()
+    a_vbd.setup({"profile": "vb_default", "model_sha256": patched_catalog["yolov8n_zoo_int8.rv1126b.rknn"]["sha256"]})
+    try:
+        assert len(loads) == 1 and Path(loads[0]).name == "yolov8n_zoo_int8.rv1126b.rknn"
+    finally:
+        a_vbd.finish()
+
+    # M12 + R2-M3: Kit --model fallback resolves catalog classes and enforces digest conflicts!
+    from kit.app import ModelRegistry, _ModelHandle
+    for fname, prof_name, extra in (
+        ("fire_smoke_yolo11n.rv1126b.int8.rknn", "fire_smoke_v1", {}),
+        ("yolo8n_rawhead_int8.rknn", "parking_slots_v1", {"analyzers_json": json.dumps([{"name": "slot_coverage", "config": {"slots": [{"id": "s1", "polygon": [[0.1, 0.1], [0.4, 0.1], [0.4, 0.5], [0.1, 0.5]]}]}}])}),
+    ):
+        a_cli = VisionGenericApp()
+        a_cli._manifest = {"models": []}
+        a_cli._bind_class_names([], str(app_dir))
+        reg = ModelRegistry()
+        reg._register("model", _ModelHandle("model", str(models_dir / fname), a_cli, SimpleNamespace(infer=lambda x: [], release=lambda: None)), ("first",))
+        a_cli.models = reg
+        a_cli.setup({"profile": prof_name, **extra})
+        try:
+            assert a_cli._model_handle is reg[0]
+        finally:
+            a_cli.finish()
+    a_cli_bad = VisionGenericApp()
+    a_cli_bad._manifest = {"models": []}
+    a_cli_bad._bind_class_names([], str(app_dir))
+    reg_bad = ModelRegistry()
+    reg_bad._register("model", _ModelHandle("model", str(models_dir / "fire_smoke_yolo11n.rv1126b.int8.rknn"), a_cli_bad, SimpleNamespace(infer=lambda x: [], release=lambda: None)), ("first",))
+    a_cli_bad.models = reg_bad
+    with pytest.raises(ConfigError, match="conflicts with catalog digest"):
+        a_cli_bad.setup({"profile": "fire_smoke_v1", "model_sha256": "0" * 64})
+
+
+def test_multimodel_selection_and_fail_closed_security(tmp_path, monkeypatch):
+    _require_native_so()
+    import hashlib
+    import config_checks
+
+    app_dir = tmp_path / "pkg"
+    models_dir = app_dir / "models"
+    shared_dir = tmp_path / "shared_models"
+    models_dir.mkdir(parents=True)
+    shared_dir.mkdir()
+    monkeypatch.setenv("APPMGR_MODELS_DIR", str(shared_dir))
+    monkeypatch.setenv("APPMGR_APPDATA_DIR", str(tmp_path / "appdata"))
+
+    files = {
+        "yolov8n_zoo_int8.rv1126b.rknn": b"fake-person-rknn",
+        "fire_smoke_yolo11n.rv1126b.int8.rknn": b"fake-fs-rknn",
+        "yolo8n_rawhead_int8.rknn": b"fake-coco-rknn",
+    }
+    patched_catalog = {}
+    for fname, body in files.items():
+        target = (shared_dir / f"blob-{fname}") if fname.startswith("fire_") else (models_dir / fname)
+        target.write_bytes(body)
+        if fname.startswith("fire_"):
+            (models_dir / fname).symlink_to(target)
+        patched_catalog[fname] = {
+            "classes": config_checks.MODEL_CATALOG[fname]["classes"],
+            "sha256": hashlib.sha256(body).hexdigest(),
+        }
+    outside = tmp_path / "evil.rknn"
+    outside.write_bytes(b"evil")
+    (models_dir / "escape.rknn").symlink_to(outside)
+
+    # First verify real pinned catalog digest rejects tampered bytes BEFORE _load_model runs.
+    loads = []
+    app_tamper = VisionGenericApp()
+    app_tamper._manifest = {"models": []}
+    app_tamper._bind_class_names([], str(app_dir))
+    app_tamper._load_model = lambda p: loads.append(p) or SimpleNamespace(infer=lambda x: [], release=lambda: None)
+    with pytest.raises(ConfigError, match="model_sha256 mismatch"):
+        app_tamper.setup({"profile": "fire_smoke_v1", "preview_port": 0})
+    assert loads == []
+
+    monkeypatch.setattr(config_checks, "MODEL_CATALOG", patched_catalog)
+
+    def _new_app():
+        a = VisionGenericApp()
+        a._manifest = {"models": []}
+        a._bind_class_names([], str(app_dir))
+        a._load_model = lambda p: loads.append(p) or SimpleNamespace(infer=lambda x: [], release=lambda: None)
+        return a
+
+    # M2: invalid native line_cross / slot_coverage config fails BEFORE _load_model runs!
+    from vb_algo_ctypes import VbAlgoError
+    for bad_prof, bad_an in (
+        ("parking_counting_v1", '[{"name":"line_cross","config":{}}]'),
+        ("parking_slots_v1", '[{"name":"slot_coverage","config":{}}]'),
+    ):
+        loads.clear()
+        with pytest.raises(VbAlgoError):
+            _new_app().setup({"profile": bad_prof, "analyzers_json": bad_an})
+        assert loads == []
+
+    # Happy paths: all 4 profiles select their compatible model from manifest models=[].
+    lc_an = json.dumps([{"name": "line_cross", "config": {"lines": [{"id": "g", "a": [0.0, 0.5], "b": [1.0, 0.5]}]}}])
+    sl_an = json.dumps([{"name": "slot_coverage", "config": {"slots": [{"id": "s1", "polygon": [[0.1, 0.1], [0.4, 0.1], [0.4, 0.5], [0.1, 0.5]]}]}}])
+    for prof_cfg, expect_name, expect_frame in (
+        ({"profile": "edge_security_v1", "preview_port": 0}, "yolov8n_zoo_int8.rv1126b.rknn", "hw"),
+        ({"profile": "fire_smoke_v1", "preview_port": 0}, "blob-fire_smoke_yolo11n.rv1126b.int8.rknn", "hw-direct"),
+        ({"profile": "parking_counting_v1", "site_id": "lot-1", "stream_id": "g1", "preview_port": 0, "analyzers_json": lc_an}, "yolo8n_rawhead_int8.rknn", "hw-direct"),
+        ({"profile": "parking_slots_v1", "site_id": "lot-1", "stream_id": "b1", "preview_port": 0, "analyzers_json": sl_an}, "yolo8n_rawhead_int8.rknn", "hw-direct"),
+    ):
+        loads.clear()
+        a = _new_app()
+        a.setup(prof_cfg)
+        try:
+            assert len(loads) == 1 and Path(loads[0]).name == expect_name
+            assert a.model_frame == expect_frame
+            assert a._apply_validated_reload({"confidence": 0.5}) is True and a.confidence == 0.5
+            # Restart-only changes must fail reload.
+            assert a._apply_validated_reload({"model_path": "models/yolo8n_rawhead_int8.rknn"}) is False
+            if prof_cfg["profile"].startswith("parking_"):
+                assert a._apply_validated_reload({"site_id": "other-lot"}) is False
+                assert a._apply_validated_reload({"capacity": 99}) is False
+        finally:
+            a.finish()
+
+    # Incompatible models, path traversal, symlink escape, SHA conflict, and unknown models fail closed before _load_model.
+    for bad_cfg, pat in (
+        ({"profile": "fire_smoke_v1", "model_path": "models/yolov8n_zoo_int8.rv1126b.rknn"}, "fire/smoke model"),
+        ({"profile": "edge_security_v1", "model_path": "models/fire_smoke_yolo11n.rv1126b.int8.rknn"}, "person"),
+        ({"profile": "parking_counting_v1", "model_path": "models/yolov8n_zoo_int8.rv1126b.rknn", "analyzers_json": lc_an}, "COCO vehicle"),
+        ({"profile": "parking_slots_v1", "model_path": "models/fire_smoke_yolo11n.rv1126b.int8.rknn", "analyzers_json": sl_an}, "COCO vehicle"),
+        ({"profile": "edge_security_v1", "model_path": "../evil.rknn"}, "traversal"),
+        ({"profile": "edge_security_v1", "model_path": "models/escape.rknn"}, "escapes"),
+        ({"profile": "edge_security_v1", "model_path": str(outside)}, "escapes"),
+        ({"profile": "fire_smoke_v1", "model_sha256": "a" * 64}, "conflicts with catalog digest"),
+    ):
+        loads.clear()
+        a = _new_app()
+        with pytest.raises(ConfigError, match=pat):
+            a.setup(bad_cfg)
+        assert loads == []
+
+    # Custom non-catalog model inside app_dir fails without labels_json, succeeds with labels_json.
+    custom = models_dir / "custom_fs.rknn"
+    custom.write_bytes(b"custom-fs")
+    loads.clear()
+    a_no_lbl = _new_app()
+    with pytest.raises(ConfigError, match="unknown model"):
+        a_no_lbl.setup({"profile": "fire_smoke_v1", "model_path": "models/custom_fs.rknn"})
+    assert loads == []
+    a_lbl = _new_app()
+    a_lbl.setup({"profile": "fire_smoke_v1", "model_path": "models/custom_fs.rknn", "labels_json": '{"0":"smoke","1":"fire"}'})
+    try:
+        assert loads == [str(custom.resolve())]
+    finally:
+        a_lbl.finish()
+
+    # Conflict between flat model_path and vb_config_json backend.model_path is rejected before _load_model.
+    vb_ov = {
+        "schema": "vb.config/1", "device_id": "d1",
+        "backend": {"name": "recamera_pro", "model_path": "models/yolov8n_zoo_int8.rv1126b.rknn"},
+        "mqtt": {"host": "", "port": 1883, "topic_root": "sensecraft/security/d1"},
+        "streams": [{"stream_id": "cam-0", "url": "recamera://frame.sock", "options": {"analyzers": []}}],
+        "app": {"module": "x:Y", "options": {"labels": {"0": "person"}, "output": {"profile": "edge_security_v1"}}},
+    }
+    # R6-M2: preloaded branch rejects distinct canonical files that share the same basename.
+    from kit.app import ModelRegistry, _ModelHandle
+    other_dir = models_dir / "other"
+    other_dir.mkdir()
+    dup_person = other_dir / "yolov8n_zoo_int8.rv1126b.rknn"
+    dup_person.write_bytes(b"fake-person-other")
+    a_dup = VisionGenericApp()
+    a_dup._manifest = {"models": []}
+    a_dup._bind_class_names([], str(app_dir))
+    reg_dup = ModelRegistry()
+    reg_dup._register("model", _ModelHandle("model", str(models_dir / "yolov8n_zoo_int8.rv1126b.rknn"), a_dup, SimpleNamespace(infer=lambda x: [], release=lambda: None)), ("first",))
+    a_dup.models = reg_dup
+    with pytest.raises(ConfigError, match="conflicts with preloaded model"):
+        a_dup.setup({"model_path": "models/other/yolov8n_zoo_int8.rv1126b.rknn", "vb_config_json": json.dumps(vb_ov)})
+    # R6-m1: symlink alias pointing to the same canonical target passes validation cleanly.
+    alias_person = models_dir / "alias.rknn"
+    alias_person.symlink_to(models_dir / "yolov8n_zoo_int8.rv1126b.rknn")
+    loads.clear()
+    a_alias = _new_app()
+    a_alias.setup({"model_path": "models/alias.rknn", "vb_config_json": json.dumps(vb_ov)})
+    try:
+        assert len(loads) == 1
+    finally:
+        a_alias.finish()
+    # R5-m1: equivalent canonical paths (./models/... vs models/...) are accepted without false conflict.
+    loads.clear()
+    a_eq = _new_app()
+    a_eq.setup({"model_path": "./models/yolov8n_zoo_int8.rv1126b.rknn", "vb_config_json": json.dumps(vb_ov)})
+    try:
+        assert len(loads) == 1
+    finally:
+        a_eq.finish()
+    loads.clear()
+    a_conf = _new_app()
+    with pytest.raises(ConfigError, match="conflicts"):
+        a_conf.setup({"model_path": "models/yolo8n_rawhead_int8.rknn", "vb_config_json": json.dumps(vb_ov)})
+    assert loads == []

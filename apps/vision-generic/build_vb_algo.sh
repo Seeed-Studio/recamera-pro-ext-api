@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Reproducibly build lib/libvb_algo_c.so (aarch64-linux-gnu, stripped, 7 exports)
-# from Seeed-Solution/retail-vision @ 7e773a0549da843e344108fdddb00aa33b6192dd.
+# from Seeed-Solution/retail-vision @ 191f0c8dbdf99c646595342b75a6102c1a3e29e4.
 set -euo pipefail
 
 RETAIL_VISION_REPO="${1:-/home/harvest/project/retail-vision}"
-PINNED_COMMIT="7e773a0549da843e344108fdddb00aa33b6192dd"
+PINNED_COMMIT="191f0c8dbdf99c646595342b75a6102c1a3e29e4"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT

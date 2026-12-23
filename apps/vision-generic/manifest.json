@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 1,
+    "sequence": 2,
     "channel": "stable"
   },
   "compatibility": {
@@ -24,12 +24,34 @@
     {
       "id": "person-model",
       "kind": "rknn",
-      "source": "catalog",
-      "filename": "yolov8n_zoo_int8.rv1126b.rknn",
+      "source": "bundled",
+      "file": "models/yolov8n_zoo_int8.rv1126b.rknn",
       "sha256": "bb14763094ff06e9f39246eb330da8ae42fb28d1302e2a9d819cf2af2420107a",
       "size": 4400076,
       "mount": "models/yolov8n_zoo_int8.rv1126b.rknn",
       "required": true,
+      "share_scope": "content"
+    },
+    {
+      "id": "fire-smoke-model",
+      "kind": "rknn",
+      "source": "bundled",
+      "file": "models/fire_smoke_yolo11n.rv1126b.int8.rknn",
+      "sha256": "64b1b194143e4cf4a424b9702eafe913e905ef82383fc1672424c049a036b294",
+      "size": 4898472,
+      "mount": "models/fire_smoke_yolo11n.rv1126b.int8.rknn",
+      "required": false,
+      "share_scope": "content"
+    },
+    {
+      "id": "coco-model",
+      "kind": "rknn",
+      "source": "bundled",
+      "file": "models/yolo8n_rawhead_int8.rknn",
+      "sha256": "5379721bb9b16fa3b9caceb8958175b2e8b0665d4ebcfe4e2524ad1db80d30da",
+      "size": 4339284,
+      "mount": "models/yolo8n_rawhead_int8.rknn",
+      "required": false,
       "share_scope": "content"
     }
   ],
@@ -115,7 +137,7 @@
   "id": "vision-generic",
   "name": "Generic Vision Base",
   "name_zh": "通用视觉基座",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "image": "/appcenter/apps/vision-generic.png",
   "icon": {
     "path": "icon.png",
@@ -124,8 +146,8 @@
   "type": "self-hosted",
   "scene": "General",
   "scene_zh": "通用",
-  "description": "Config-driven generic edge vision runtime for reCamera Pro (RV1126B). Executes single-stage YOLO models through the scheduled NPU service and delegates tracking and rule analyzers (temporal debounce, line crossing, zone intrusion, dwell, count threshold) to the shared libvb_algo_c.so C++17 kernel via ctypes. Supports esk_hub_v1, esk_device_v1, fire_smoke_v1, and vb_default MQTT output profiles.",
-  "description_zh": "面向 reCamera Pro（RV1126B）的配置驱动通用边缘视觉运行时。通过调度式 NPU 服务运行单阶段 YOLO 模型，经 ctypes 调用共享 C++17 算法内核 libvb_algo_c.so 完成跟踪与规则分析（时序防抖、过线计数、区域入侵、滞留与人数阈值），支持 esk_hub_v1、esk_device_v1、fire_smoke_v1 与 vb_default 四种 MQTT 输出协议。",
+  "description": "Config-driven generic edge vision runtime for reCamera Pro (RV1126B). Executes profile-selected YOLO RKNN models through the scheduled NPU service and delegates tracking and rule analyzers (temporal debounce, line crossing, zone intrusion, dwell, count threshold, slot coverage) to the shared libvb_algo_c.so C++17 kernel via ctypes. Supports esk_hub_v1, esk_device_v1, edge_security_v1, fire_smoke_v1, parking_counting_v1, parking_slots_v1, and vb_default MQTT output profiles.",
+  "description_zh": "面向 reCamera Pro（RV1126B）的配置驱动通用边缘视觉运行时。通过调度式 NPU 服务按协议加载对应 YOLO RKNN 模型，经 ctypes 调用共享 C++17 算法内核 libvb_algo_c.so 完成跟踪与规则分析（时序防抖、过线计数、区域入侵、滞留、人数阈值与车位覆盖），支持 esk_hub_v1、esk_device_v1、edge_security_v1、fire_smoke_v1、parking_counting_v1、parking_slots_v1 与 vb_default 输出协议。",
   "author": "Seeed reCamera Pro",
   "entry": "app.py",
   "package": {
@@ -137,25 +159,7 @@
   "capabilities": [
     "output"
   ],
-  "models": [
-    {
-      "id": "yolov8n_zoo_int8",
-      "file": "models/yolov8n_zoo_int8.rv1126b.rknn",
-      "task": "detect",
-      "input": [
-        1,
-        640,
-        640,
-        3
-      ],
-      "quant": "int8",
-      "head": "rknn_model_zoo",
-      "classes": [
-        "person"
-      ]
-    }
-  ],
-  "x-default_model": "yolov8n_zoo_int8",
+  "models": [],
   "postproc": "detect",
   "render": {
     "schema_version": 1,
@@ -242,24 +246,41 @@
             "options": [
               "esk_hub_v1",
               "esk_device_v1",
+              "edge_security_v1",
               "fire_smoke_v1",
+              "parking_counting_v1",
+              "parking_slots_v1",
               "vb_default"
             ],
             "option_labels": [
-              "Edge Security Hub",
+              "Edge Security Hub (legacy)",
               "Edge Security Device",
+              "Edge Security",
               "Fire & Smoke",
+              "Parking Counting",
+              "Parking Slots",
               "Vision Base Default"
             ],
             "option_labels_zh": [
-              "边缘安防 Hub 模式",
+              "边缘安防 Hub 模式（兼容）",
               "边缘安防单机模式",
+              "边缘安防模式",
               "明火烟雾检测",
+              "停车出入计数",
+              "停车位占用检测",
               "通用视觉默认协议"
             ],
-            "help": "fire_smoke_v1 requires swapping in a fire/smoke model with classes [smoke, fire]; mismatched models fail closed at startup.",
-            "help_zh": "fire_smoke_v1 需替换为类别为 [smoke, fire] 的明火烟雾模型；模型类别不匹配时启动将直接拒绝。",
+            "help": "Each profile selects its compatible bundled RKNN model by default (override via model_path). Incompatible models fail closed before NPU load.",
+            "help_zh": "每种协议默认选择匹配的内置 RKNN 模型（可通过 model_path 覆盖）；不兼容模型将在加载 NPU 前直接拒绝。",
             "default": "esk_hub_v1"
+          },
+          {
+            "key": "model_path",
+            "type": "string",
+            "apply": "restart",
+            "title": "Model path (optional override)",
+            "title_zh": "模型路径（可选覆盖）",
+            "default": ""
           },
           {
             "key": "labels_json",
@@ -419,6 +440,80 @@
             "max": 60.0,
             "step": 0.1,
             "default": 1.0
+          }
+        ]
+      },
+      {
+        "key": "parking",
+        "title": "Parking Options",
+        "title_zh": "停车选项",
+        "items": [
+          {
+            "key": "site_id",
+            "type": "string",
+            "apply": "restart",
+            "title": "Parking site ID",
+            "title_zh": "停车场站点 ID",
+            "default": "default-site"
+          },
+          {
+            "key": "capacity",
+            "type": "integer",
+            "apply": "restart",
+            "title": "Lot capacity",
+            "title_zh": "车场总车位",
+            "min": 0,
+            "max": 100000,
+            "default": 50
+          },
+          {
+            "key": "initial_occupancy",
+            "type": "integer",
+            "apply": "restart",
+            "title": "Initial occupancy",
+            "title_zh": "初始占用车位",
+            "min": 0,
+            "max": 200000,
+            "default": 0
+          },
+          {
+            "key": "entry_direction",
+            "type": "enum",
+            "apply": "restart",
+            "title": "Entry crossing direction",
+            "title_zh": "入场过线方向",
+            "options": [
+              "forward",
+              "backward"
+            ],
+            "option_labels": [
+              "Forward",
+              "Backward"
+            ],
+            "option_labels_zh": [
+              "正向",
+              "反向"
+            ],
+            "default": "forward"
+          },
+          {
+            "key": "unknown_after_s",
+            "type": "number",
+            "apply": "restart",
+            "title": "Slot unknown timeout (s)",
+            "title_zh": "车位失联置未知超时（秒）",
+            "min": 0.5,
+            "max": 3600.0,
+            "step": 0.5,
+            "default": 10.0
+          },
+          {
+            "key": "state_dir",
+            "type": "string",
+            "apply": "restart",
+            "title": "Persistent state directory (optional)",
+            "title_zh": "持久化状态目录（可选）",
+            "default": ""
           }
         ]
       },

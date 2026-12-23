@@ -13,9 +13,14 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 from config_bridge import (
+    MODEL_CATALOG,
+    PROFILE_DEFAULT_MODEL,
     ConfigError,
     build_vb_config,
     is_valid_topic_segment,
+    resolve_catalog_model_classes,
+    resolve_safe_model_path,
+    resolve_safe_state_dir,
     validate_vb_config,
     verify_model_sha256,
     verify_profile_model_compatibility,
@@ -136,3 +141,208 @@ def test_validate_rejects_bad_analyzer_entry():
     cfg["streams"][0]["options"]["analyzers"] = [{"name": "zone"}]
     with pytest.raises(ConfigError):
         validate_vb_config(cfg)
+
+
+def test_edge_security_and_parking_config_and_compatibility():
+    es = build_vb_config({"profile": "edge_security_v1", "device_id": "sec-a", "stream_id": "s0"})
+    assert es["tracker"]["enabled"] is True
+    assert es["mqtt"]["topic_root"] == "sensecraft/security/sec-a"
+    verify_profile_model_compatibility(es, ["person"], es["backend"]["model_path"])
+    with pytest.raises(ConfigError, match="person"):
+        verify_profile_model_compatibility(es, ["smoke", "fire"], es["backend"]["model_path"])
+
+    lc_an = json.dumps([{"name": "line_cross", "config": {
+        "lines": [{"id": "gate", "a": [0.0, 0.5], "b": [1.0, 0.5]}],
+    }}])
+    pc = build_vb_config({
+        "profile": "parking_counting_v1", "site_id": "lot-a", "stream_id": "gate-1",
+        "capacity": 40, "initial_occupancy": 5, "entry_direction": "backward",
+        "analyzers_json": lc_an,
+    })
+    assert pc["mqtt"]["topic_root"] == "lot-a/parking/gate-1"
+    assert pc["streams"][0]["options"]["analyzers"][0]["config"]["classes"] == [2, 3, 5, 7]
+    coco_cls, coco_sha = resolve_catalog_model_classes("models/yolo8n_rawhead_int8.rknn")
+    assert len(coco_cls) == 80 and coco_sha == MODEL_CATALOG["yolo8n_rawhead_int8.rknn"]["sha256"]
+    verify_profile_model_compatibility(pc, coco_cls, pc["backend"]["model_path"])
+    with pytest.raises(ConfigError, match="COCO vehicle"):
+        verify_profile_model_compatibility(pc, ["person"], pc["backend"]["model_path"])
+    with pytest.raises(ConfigError, match="COCO vehicle"):
+        verify_profile_model_compatibility(pc, ["smoke", "fire"], pc["backend"]["model_path"])
+
+    slot_an = json.dumps([{"name": "slot_coverage", "config": {
+        "slots": [{"id": "s1", "polygon": [[0.1, 0.1], [0.4, 0.1], [0.4, 0.5], [0.1, 0.5]]}],
+    }}])
+    ps = build_vb_config({
+        "profile": "parking_slots_v1", "site_id": "lot-a", "stream_id": "bay-1",
+        "analyzers_json": slot_an,
+    })
+    assert ps["tracker"]["enabled"] is True  # m2: matches manifest.json default
+    assert PROFILE_DEFAULT_MODEL["vb_default"] == "models/yolov8n_zoo_int8.rv1126b.rknn"  # M11
+    # Verify effective manifest defaults match bridge behavior for parking_slots_v1.
+    from kit import config as kit_cfg
+    man = json.loads((APP_DIR / "manifest.json").read_text(encoding="utf-8"))
+    flat_man = kit_cfg.flatten_schema(man)
+    flat_man.update({"profile": "parking_slots_v1", "analyzers_json": slot_an})
+    assert build_vb_config(flat_man)["tracker"]["enabled"] is True
+    assert ps["streams"][0]["options"]["analyzers"][0]["config"]["classes"] == [2, 3, 5, 7]
+    verify_profile_model_compatibility(ps, coco_cls, ps["backend"]["model_path"])
+    # M8: per-slot vehicle filter disjoint from global classes_filter must fail closed.
+    disjoint_slot_an = json.dumps([{"name": "slot_coverage", "config": {
+        "slots": [{"id": "s1", "polygon": [[0.1, 0.1], [0.4, 0.1], [0.4, 0.5], [0.1, 0.5]], "classes": [7]}],
+    }}])
+    ps_disjoint = build_vb_config({
+        "profile": "parking_slots_v1", "site_id": "lot-a", "stream_id": "bay-1",
+        "classes_filter": "2", "analyzers_json": disjoint_slot_an,
+    })
+    with pytest.raises(ConfigError, match="slots\\[0\\]\\.classes.*disjoint"):
+        verify_profile_model_compatibility(ps_disjoint, coco_cls, ps_disjoint["backend"]["model_path"])
+    # R2-M4: valid per-slot override [7] with global classes_filter="7" and analyzer default [2] MUST pass.
+    valid_override_an = json.dumps([{"name": "slot_coverage", "config": {
+        "classes": [2],
+        "slots": [{"id": "s1", "polygon": [[0.1, 0.1], [0.4, 0.1], [0.4, 0.5], [0.1, 0.5]], "classes": [7]}],
+    }}])
+    ps_override = build_vb_config({
+        "profile": "parking_slots_v1", "site_id": "lot-a", "stream_id": "bay-1",
+        "classes_filter": "7", "analyzers_json": valid_override_an,
+    })
+    verify_profile_model_compatibility(ps_override, coco_cls, ps_override["backend"]["model_path"])
+    # R2-M1: malformed types and explicit empty required strings must NOT coerce to defaults.
+    for bad_identity in (
+        {"profile": "parking_counting_v1", "site_id": False, "analyzers_json": lc_an},
+        {"profile": "parking_counting_v1", "site_id": "", "analyzers_json": lc_an},
+        {"profile": "parking_counting_v1", "stream_id": 12, "analyzers_json": lc_an},
+        {"profile": "parking_counting_v1", "state_dir": 123, "analyzers_json": lc_an},
+        {"profile": "edge_security_v1", "model_path": []},
+        {"profile": "edge_security_v1", "model_sha256": False},
+    ):
+        with pytest.raises(ConfigError):
+            build_vb_config(bad_identity)
+    # R2-M2: invalid output.capacity is rejected even for non-parking profiles.
+    bad_cap_ov = {
+        "schema": "vb.config/1", "device_id": "d1",
+        "backend": {"name": "recamera_pro", "model_path": "models/yolov8n_zoo_int8.rv1126b.rknn"},
+        "mqtt": {"host": "", "port": 1883, "topic_root": "sensecraft/security/d1"},
+        "streams": [{"stream_id": "cam-0", "url": "recamera://frame.sock", "options": {"analyzers": []}}],
+        "app": {"module": "x:Y", "options": {"labels": {"0": "person"}, "output": {"profile": "edge_security_v1", "capacity": "bad"}}},
+    }
+    with pytest.raises(ConfigError, match="capacity"):
+        build_vb_config({"vb_config_json": json.dumps(bad_cap_ov)})
+    # R3-M3: preview_token syntax and mqtt.keepalive_s checked in shared config validation.
+    with pytest.raises(ConfigError, match="preview_token"):
+        build_vb_config({"preview_port": 8123, "preview_token": "bad;token"})
+    bad_ka_ov = json.loads(json.dumps(bad_cap_ov))
+    bad_ka_ov["app"]["options"]["output"]["capacity"] = 10
+    bad_ka_ov["mqtt"]["keepalive_s"] = "bad"
+    with pytest.raises(ConfigError, match="keepalive_s"):
+        build_vb_config({"vb_config_json": json.dumps(bad_ka_ov)})
+    # R3-M4: false-valued vb_config_json and non-bool tracker_enabled fail closed.
+    for bad_ov in (False, 0, [], {}):
+        with pytest.raises(ConfigError):
+            build_vb_config({"vb_config_json": bad_ov})
+    with pytest.raises(ConfigError, match="tracker_enabled"):
+        build_vb_config({"tracker_enabled": "false"})
+    # R3-M7: MQTT credentials preserve leading/trailing whitespace verbatim.
+    cred_cfg = build_vb_config({"mqtt_username": " user ", "mqtt_password": " abc "})
+    assert cred_cfg["mqtt"]["username"] == " user " and cred_cfg["mqtt"]["password"] == " abc "
+    # R4-m1 + R4-m2 + R5-m2: advertised preview host syntax (no bracketed IPv4/scope) and MQTT UTF-8 length cap.
+    for bad_host in ("camera host", "[127.0.0.1]", "fe80::1%bad host"):
+        with pytest.raises(ConfigError, match="preview_advertise_host"):
+            build_vb_config({"preview_port": 8123, "preview_advertise_host": bad_host})
+    assert build_vb_config({"preview_port": 8123, "preview_advertise_host": "::1"})["app"]["options"]["output"]["preview_advertise_host"] == "::1"
+    assert build_vb_config({"preview_port": 8123, "preview_advertise_host": "[::1]"})["app"]["options"]["output"]["preview_advertise_host"] == "[::1]"
+    with pytest.raises(ConfigError, match="65535"):
+        build_vb_config({"mqtt_username": "u", "mqtt_password": "a" * 65536})
+
+    # Fail-closed parking validations.
+    for bad_cfg in (
+        {"profile": "parking_counting_v1"},
+        {"profile": "parking_slots_v1"},
+        {"profile": "parking_counting_v1", "tracker_enabled": False, "analyzers_json": lc_an},
+        {"profile": "parking_counting_v1", "entry_direction": "left", "analyzers_json": lc_an},
+        {"profile": "parking_counting_v1", "unknown_after_s": 0.1, "analyzers_json": lc_an},
+    ):
+        with pytest.raises(ConfigError):
+            build_vb_config(bad_cfg)
+    bad_site = build_vb_config({"profile": "parking_counting_v1", "site_id": "BAD_SITE", "analyzers_json": lc_an})
+    with pytest.raises(ConfigError, match="site_id"):
+        verify_profile_model_compatibility(bad_site, coco_cls, bad_site["backend"]["model_path"])
+    bad_cls_an = json.dumps([{"name": "line_cross", "config": {
+        "lines": [{"id": "gate", "a": [0.0, 0.5], "b": [1.0, 0.5]}], "classes": [0],
+    }}])
+    bad_cls = build_vb_config({"profile": "parking_counting_v1", "analyzers_json": bad_cls_an})
+    with pytest.raises(ConfigError, match="subset"):
+        verify_profile_model_compatibility(bad_cls, coco_cls, bad_cls["backend"]["model_path"])
+    bad_slot_an = json.dumps([{"name": "slot_coverage", "config": {
+        "slots": [{"id": "s1", "polygon": [[0.1, 0.1], [0.4, 0.1], [0.4, 0.5], [0.1, 0.5]], "classes": [0]}],
+    }}])
+    bad_slot_cls = build_vb_config({"profile": "parking_slots_v1", "analyzers_json": bad_slot_an})
+    with pytest.raises(ConfigError, match="slots\\[0\\]\\.classes"):
+        verify_profile_model_compatibility(bad_slot_cls, coco_cls, bad_slot_cls["backend"]["model_path"])
+
+
+def test_resolve_safe_model_path_and_catalog_lookup(tmp_path):
+    app_dir = tmp_path / "app"
+    models_root = tmp_path / "shared_models"
+    (app_dir / "models").mkdir(parents=True)
+    models_root.mkdir()
+    person = app_dir / "models" / "yolov8n_zoo_int8.rv1126b.rknn"
+    person.write_bytes(b"p")
+    outside = tmp_path / "evil.rknn"
+    outside.write_bytes(b"e")
+    escape_link = app_dir / "models" / "escape.rknn"
+    escape_link.symlink_to(outside)
+    blob = models_root / "64b1b194deadbeef"
+    blob.write_bytes(b"fs")
+    good_link = app_dir / "models" / "fire_smoke_yolo11n.rv1126b.int8.rknn"
+    good_link.symlink_to(blob)
+
+    assert resolve_safe_model_path("", profile="edge_security_v1", app_dir=str(app_dir)) == str(person.resolve())
+    resolved_fs = resolve_safe_model_path(
+        "models/fire_smoke_yolo11n.rv1126b.int8.rknn",
+        profile="fire_smoke_v1", app_dir=str(app_dir), extra_roots=[str(models_root)],
+    )
+    assert resolved_fs == str(blob.resolve())
+    fs_cls, fs_sha = resolve_catalog_model_classes(resolved_fs, logical_name="fire_smoke_yolo11n.rv1126b.int8.rknn")
+    assert fs_cls == ["smoke", "fire"] and fs_sha == MODEL_CATALOG["fire_smoke_yolo11n.rv1126b.int8.rknn"]["sha256"]
+
+    coco_file = models_root / "models" / "yolo8n_rawhead_int8.rknn"
+    coco_file.parent.mkdir()
+    coco_file.write_bytes(b"c")
+    assert resolve_safe_model_path(
+        "", profile="parking_counting_v1", app_dir=str(app_dir), extra_roots=[str(models_root)],
+    ) == str(coco_file.resolve())
+
+    for bad in (
+        "../evil.rknn",
+        "models/../../evil.rknn",
+        "models\\yolov8n_zoo_int8.rv1126b.rknn",
+        "models/not_rknn.onnx",
+        "models/missing.rknn",
+        str(outside),
+        "models/escape.rknn",
+        "models/x\x00.rknn",
+    ):
+        with pytest.raises(ConfigError):
+            resolve_safe_model_path(bad, profile="edge_security_v1", app_dir=str(app_dir), extra_roots=[str(models_root)])
+
+    with pytest.raises(ConfigError, match="unknown model"):
+        resolve_catalog_model_classes(str(outside))
+    custom_cls, custom_sha = resolve_catalog_model_classes(
+        str(outside), labels_override={"2": "car", "3": "motorcycle", "5": "bus", "7": "truck"},
+    )
+    assert custom_sha == "" and custom_cls[2] == "car" and custom_cls[7] == "truck"
+    with pytest.raises(ConfigError, match="non-empty labels_json"):
+        resolve_catalog_model_classes(str(outside), labels_override={})
+
+    # M1 + M10: state_dir containment and (site_id, stream_id) isolation.
+    appdata = tmp_path / "appdata"
+    good_state = resolve_safe_state_dir("", app_id="vision-generic", site_id="lot-a", stream_id="cam-0", appdata_dir=str(appdata))
+    assert good_state == str((appdata / "vision-generic" / "parking-state" / "lot-a" / "cam-0").resolve())
+    rel_state = resolve_safe_state_dir("custom-state", app_id="vision-generic", site_id="lot-a", stream_id="cam-0", appdata_dir=str(appdata))
+    assert rel_state == str((appdata / "vision-generic" / "custom-state" / "lot-a" / "cam-0").resolve())
+    esc_link = appdata / "vision-generic" / "esc-state"
+    esc_link.parent.mkdir(parents=True, exist_ok=True)
+    esc_link.symlink_to(tmp_path)
+    for bad_state in ("../outside", "/tmp/evil-state", "a\\b", "a\x00b", "esc-state", "config.json", "config.json/sub"):
+        with pytest.raises(ConfigError):
+            resolve_safe_state_dir(bad_state, app_id="vision-generic", site_id="lot-a", stream_id="cam-0", appdata_dir=str(appdata))

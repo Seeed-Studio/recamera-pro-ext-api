@@ -6,22 +6,36 @@ import re
 from typing import Any, Mapping
 
 from config_checks import (
+    MODEL_CATALOG,
+    PROFILE_DEFAULT_MODEL,
+    VEHICLE_CLASS_IDS,
+    VEHICLE_CLASS_MAP,
     ConfigError,
     check_int,
     check_num,
+    has_vb_config_override,
     is_valid_topic_segment,
+    opt_str,
     parse_classes,
     parse_json_field,
     parse_labels,
+    resolve_catalog_model_classes,
+    resolve_safe_model_path,
+    resolve_safe_state_dir,
+    validate_advertise_host,
+    validate_preview_token,
     validate_topic_root,
     verify_model_sha256,
     verify_profile_model_compatibility,
 )
 
 VB_SCHEMA = "vb.config/1"
-SUPPORTED_PROFILES = ("esk_hub_v1", "esk_device_v1", "fire_smoke_v1", "vb_default")
-RESERVED_PROFILES = ("parking_counting_v1", "parking_slots_v1")
-ALL_PROFILES = SUPPORTED_PROFILES + RESERVED_PROFILES
+SUPPORTED_PROFILES = (
+    "esk_hub_v1", "esk_device_v1", "edge_security_v1",
+    "fire_smoke_v1", "parking_counting_v1", "parking_slots_v1", "vb_default",
+)
+RESERVED_PROFILES: tuple[str, ...] = ()
+ALL_PROFILES = SUPPORTED_PROFILES
 
 _TOP_KEYS = frozenset((
     "schema", "device_id", "backend", "runtime", "native", "state_dir",
@@ -35,14 +49,23 @@ _SHA256_RE = re.compile(r"^([0-9a-fA-F]{64})?$")
 _STREAM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 __all__ = [
-    "ALL_PROFILES", "ConfigError", "RESERVED_PROFILES", "SUPPORTED_PROFILES",
-    "VB_SCHEMA", "build_vb_config", "is_valid_topic_segment",
+    "ALL_PROFILES", "ConfigError", "MODEL_CATALOG", "PROFILE_DEFAULT_MODEL",
+    "RESERVED_PROFILES", "SUPPORTED_PROFILES", "VB_SCHEMA", "VEHICLE_CLASS_IDS",
+    "VEHICLE_CLASS_MAP", "build_vb_config", "is_valid_topic_segment",
+    "resolve_catalog_model_classes", "resolve_safe_model_path", "resolve_safe_state_dir",
     "validate_vb_config", "verify_model_sha256", "verify_profile_model_compatibility",
 ]
 
 
 def _build_analyzers(flat: Mapping[str, Any], profile: str, conf: float) -> list[dict]:
     if parsed := parse_json_field(flat.get("analyzers_json", ""), "analyzers_json", list):
+        if profile in ("parking_counting_v1", "parking_slots_v1"):
+            an_name = "line_cross" if profile == "parking_counting_v1" else "slot_coverage"
+            out = copy.deepcopy(parsed)
+            for entry in out:
+                if isinstance(entry, dict) and entry.get("name") == an_name and isinstance(entry.get("config"), dict):
+                    entry["config"].setdefault("classes", list(VEHICLE_CLASS_IDS))
+            return out
         return parsed
     if profile == "fire_smoke_v1":
         ws = check_int(flat.get("window_size", 8), "window_size", 1, 1024)
@@ -54,6 +77,10 @@ def _build_analyzers(flat: Mapping[str, Any], profile: str, conf: float) -> list
         return [{"name": "temporal_debounce", "config": {
             "window_size": ws, "min_hits": mh, "min_confidence": conf, "cooldown_s": cd, "classes": classes,
         }}]
+    if profile == "parking_counting_v1":
+        raise ConfigError("parking_counting_v1 requires analyzers_json with a line_cross analyzer")
+    if profile == "parking_slots_v1":
+        raise ConfigError("parking_slots_v1 requires analyzers_json with a slot_coverage analyzer")
     return []
 
 
@@ -96,8 +123,17 @@ def _validate_app(out: dict[str, Any]) -> None:
         raise ConfigError("app.options.output must be an object")
     if (profile := out_opts.setdefault("profile", "vb_default")) not in ALL_PROFILES:
         raise ConfigError(f"unknown output.profile {profile!r}")
-    if profile == "esk_hub_v1" and out["tracker"].get("enabled", True) is False:
-        raise ConfigError("esk_hub_v1 requires tracker.enabled=true for positive track_id")
+    if profile in ("esk_hub_v1", "edge_security_v1", "parking_counting_v1") and out["tracker"].get("enabled", True) is False:
+        raise ConfigError(f"{profile} requires tracker.enabled=true for positive track_id")
+    out_opts["site_id"] = opt_str(out_opts, "site_id", "default-site", allow_empty=False)
+    out_opts["capacity"] = check_int(out_opts.get("capacity", 50), "output.capacity", 0, 100000)
+    out_opts["initial_occupancy"] = check_int(out_opts.get("initial_occupancy", 0), "output.initial_occupancy", 0, 200000)
+    entry_dir = opt_str(out_opts, "entry_direction", "forward", allow_empty=False)
+    if entry_dir not in ("forward", "backward"):
+        raise ConfigError("output.entry_direction must be 'forward' or 'backward'")
+    out_opts["entry_direction"] = entry_dir
+    out_opts["unknown_after_s"] = check_num(out_opts.get("unknown_after_s", 10.0), "output.unknown_after_s", 0.5, 3600.0)
+    out_opts["state_dir"] = opt_str(out_opts, "state_dir", "")
     if profile == "fire_smoke_v1":
         app_opts["labels"] = {str(k): str(v).lower() for k, v in app_opts["labels"].items()}
         deb_count = sum(1 for a in out["streams"][0]["options"]["analyzers"] if a["name"] == "temporal_debounce")
@@ -105,8 +141,9 @@ def _validate_app(out: dict[str, Any]) -> None:
             raise ConfigError(f"fire_smoke_v1 requires exactly one temporal_debounce analyzer, got {deb_count}")
     out_opts["publish_hz"] = check_num(out_opts.get("publish_hz", 1.0), "output.publish_hz", 0.1, 60.0)
     p_port = check_int(out_opts.get("preview_port", 0), "output.preview_port", 0, 65535)
-    p_bind = str(out_opts.get("preview_bind", "127.0.0.1") or "127.0.0.1").strip()
-    p_token = str(out_opts.get("preview_token", "") or "")
+    p_bind = opt_str(out_opts, "preview_bind", "127.0.0.1", allow_empty=False)
+    p_token = validate_preview_token(opt_str(out_opts, "preview_token", "", strip=False))
+    out_opts["preview_advertise_host"] = validate_advertise_host(opt_str(out_opts, "preview_advertise_host", ""))
     if p_port > 0 and p_bind not in ("127.0.0.1", "::1", "localhost") and not p_token:
         raise ConfigError("non-loopback preview_bind requires preview_token")
     out_opts.update({"preview_port": p_port, "preview_bind": p_bind, "preview_token": p_token})
@@ -146,7 +183,13 @@ def validate_vb_config(cfg: Any) -> dict[str, Any]:
         raise ConfigError("mqtt must be an object")
     mqtt["topic_root"] = validate_topic_root(mqtt.get("topic_root"))
     mqtt["port"] = check_int(mqtt.get("port", 1883), "mqtt.port", 1, 65535)
-    mqtt["host"] = str(mqtt.get("host", "") or "").strip()
+    mqtt["host"] = opt_str(mqtt, "host", "")
+    mqtt["username"] = opt_str(mqtt, "username", "", strip=False)
+    mqtt["password"] = opt_str(mqtt, "password", "", strip=False)
+    for cred_key in ("username", "password"):
+        if len(mqtt[cred_key].encode("utf-8")) > 65535:
+            raise ConfigError(f"mqtt.{cred_key}: encoded UTF-8 length exceeds 65535 bytes")
+    mqtt["keepalive_s"] = check_int(mqtt.get("keepalive_s", 30), "mqtt.keepalive_s", 1, 65535)
     mqtt["status_interval_s"] = check_num(mqtt.get("status_interval_s", 30.0), "mqtt.status_interval_s", 1.0, 3600.0)
     _validate_stream(out)
     _validate_app(out)
@@ -155,43 +198,57 @@ def validate_vb_config(cfg: Any) -> dict[str, Any]:
 
 def build_vb_config(flat: Mapping[str, Any], *, model_path: str = "", input_size: int = 640) -> dict[str, Any]:
     """Build and validate normalized vb.config/1 from flat form inputs or vb_config_json."""
-    if (raw_ov := flat.get("vb_config_json", "")) and (not isinstance(raw_ov, str) or raw_ov.strip()):
-        return validate_vb_config(parse_json_field(raw_ov, "vb_config_json", dict))
-    profile = str(flat.get("profile", "esk_hub_v1") or "esk_hub_v1").strip()
+    if has_vb_config_override(flat):
+        return validate_vb_config(parse_json_field(flat["vb_config_json"], "vb_config_json", dict))
+    profile = opt_str(flat, "profile", "esk_hub_v1", allow_empty=False)
     if profile not in ALL_PROFILES:
         raise ConfigError(f"unknown profile {profile!r}")
-    device_id = str(flat.get("device_id", "recamera-pro-01") or "").strip()
+    device_id = opt_str(flat, "device_id", "recamera-pro-01", allow_empty=False)
+    stream_id = opt_str(flat, "stream_id", "cam-0", allow_empty=False)
+    site_id = opt_str(flat, "site_id", "default-site", allow_empty=False)
     conf = check_num(flat.get("confidence", 0.35), "confidence", 0.0, 1.0)
     iou = check_num(flat.get("iou", 0.45), "iou", 0.0, 1.0)
-    topic_root = str(flat.get("topic_root", "") or "").strip() or (
+    topic_root = opt_str(flat, "topic_root", "") or (
         f"vision/fire-smoke/{device_id}" if profile == "fire_smoke_v1"
-        else f"sensecraft/security/{device_id}" if profile.startswith("esk_") else f"vision/{device_id}"
+        else f"sensecraft/security/{device_id}" if profile.startswith("esk_") or profile == "edge_security_v1"
+        else f"{site_id}/parking/{stream_id}" if profile.startswith("parking_")
+        else f"vision/{device_id}"
     )
+    default_model = PROFILE_DEFAULT_MODEL.get(profile, "models/yolov8n_zoo_int8.rv1126b.rknn")
+    flat_mp = opt_str(flat, "model_path", "")
+    flat_sha = opt_str(flat, "model_sha256", "").lower()
+    raw_trk = flat.get("tracker_enabled")
+    if raw_trk is None:
+        tracker_enabled = profile != "fire_smoke_v1"
+    elif isinstance(raw_trk, bool):
+        tracker_enabled = raw_trk
+    else:
+        raise ConfigError(f"tracker_enabled: must be a boolean, got {type(raw_trk).__name__}")
     return validate_vb_config({
         "schema": VB_SCHEMA, "device_id": device_id,
         "backend": {
             "name": "recamera_pro",
-            "model_path": model_path or str(flat.get("model_path", "models/yolov8n_zoo_int8.rv1126b.rknn")),
-            "model_sha256": str(flat.get("model_sha256", "") or "").strip().lower(),
+            "model_path": model_path or flat_mp or default_model,
+            "model_sha256": flat_sha,
             "input_size": [int(input_size), int(input_size)], "align": "center",
             "score_threshold": conf, "nms_threshold": iou,
         },
         "tracker": {
-            "enabled": bool(flat.get("tracker_enabled", profile != "fire_smoke_v1")),
+            "enabled": tracker_enabled,
             "iou_threshold": check_num(flat.get("track_iou", 0.2), "track_iou", 0.0, 1.0),
             "max_lost_s": check_num(flat.get("track_max_lost", 0.75), "track_max_lost", 0.0),
             "min_hits": 1, "class_aware": True, "anchor": "center",
         },
         "analyzers": {"plugins": []},
         "mqtt": {
-            "host": str(flat.get("mqtt_host", "") or "").strip(),
+            "host": opt_str(flat, "mqtt_host", ""),
             "port": check_int(flat.get("mqtt_port", 1883), "mqtt.port", 1, 65535),
-            "username": str(flat.get("mqtt_username", "") or ""),
-            "password": str(flat.get("mqtt_password", "") or ""),
+            "username": opt_str(flat, "mqtt_username", "", strip=False),
+            "password": opt_str(flat, "mqtt_password", "", strip=False),
             "topic_root": topic_root,
             "status_interval_s": check_num(flat.get("status_interval", 30), "status_interval", 1.0, 3600.0),
         },
-        "streams": [{"stream_id": str(flat.get("stream_id", "cam-0") or "").strip(), "url": "recamera://frame.sock",
+        "streams": [{"stream_id": stream_id, "url": "recamera://frame.sock",
             "options": {"max_fps": check_num(flat.get("max_fps", 0.0), "max_fps", 0.0, 120.0),
                         "classes_filter": parse_classes(flat.get("classes_filter", "")),
                         "analyzers": _build_analyzers(flat, profile, conf)}}],
@@ -200,9 +257,15 @@ def build_vb_config(flat: Mapping[str, Any], *, model_path: str = "", input_size
             "output": {
                 "profile": profile, "publish_hz": check_num(flat.get("publish_hz", 1.0), "publish_hz", 0.1, 60.0),
                 "preview_port": check_int(flat.get("preview_port", 0), "preview_port", 0, 65535),
-                "preview_bind": str(flat.get("preview_bind", "127.0.0.1") or "127.0.0.1").strip(),
-                "preview_token": str(flat.get("preview_token", "") or ""),
-                "preview_advertise_host": str(flat.get("preview_advertise_host", "") or "").strip(),
+                "preview_bind": opt_str(flat, "preview_bind", "127.0.0.1", allow_empty=False),
+                "preview_token": opt_str(flat, "preview_token", "", strip=False),
+                "preview_advertise_host": opt_str(flat, "preview_advertise_host", ""),
+                "site_id": site_id,
+                "capacity": check_int(flat.get("capacity", 50), "capacity", 0, 100000),
+                "initial_occupancy": check_int(flat.get("initial_occupancy", 0), "initial_occupancy", 0, 200000),
+                "entry_direction": opt_str(flat, "entry_direction", "forward", allow_empty=False),
+                "unknown_after_s": check_num(flat.get("unknown_after_s", 10.0), "unknown_after_s", 0.5, 3600.0),
+                "state_dir": opt_str(flat, "state_dir", ""),
             },
         }},
     })

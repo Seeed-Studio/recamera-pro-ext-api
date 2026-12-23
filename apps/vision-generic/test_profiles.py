@@ -632,8 +632,7 @@ def test_esk_device_vb_default_label_clear_and_parking_hook(monkeypatch):
     assert vbd.labels == {}
     vbd.shutdown()
     assert json.loads(clients_vb[0].published[-1][1])["online"] is False
-    with pytest.raises(NotImplementedError, match="Step 3"):
-        build_profile("parking_counting_v1", vb_config=cfg_vb)
+    assert build_profile("edge_security_v1", vb_config=build_vb_config({"profile": "edge_security_v1"})).name == "esk_hub_v1"
 
     class DummyParking(OutputProfile):
         name = "parking_test_hook"
@@ -1178,3 +1177,436 @@ def test_saturated_queue_reconnect_retries_online_status_for_all_profiles(monkey
         finally:
             monkeypatch.undo()
             prof.shutdown()
+
+
+def test_parking_state_ordering_recovery_and_rollover_portable(tmp_path, monkeypatch):
+    """Portable (no native .so / external checkout required) parking contract & durability tests."""
+    import profiles.parking as parking_mod
+    from config_checks import ConfigError
+
+    monkeypatch.setenv("APPMGR_APPDATA_DIR", str(tmp_path / "appdata"))
+    day_box = {"d": "2026-12-23"}
+    mono_box = {"t": 10.0}
+    last_frame = {"t": 10.0}
+    monkeypatch.setattr(time, "monotonic", lambda: mono_box["t"])
+    lc_an = json.dumps([{"name": "line_cross", "config": {"lines": [{"id": "gate", "a": [0.0, 0.5], "b": [1.0, 0.5]}]}}])
+    pc_cfg = build_vb_config({
+        "profile": "parking_counting_v1", "site_id": "lot-a", "stream_id": "gate-1",
+        "mqtt_host": "127.0.0.1", "capacity": 10, "initial_occupancy": 2,
+        "entry_direction": "backward", "analyzers_json": lc_an,
+    })
+
+    # M4 + M10: default state_dir persists inside appdata/<app>/parking-state/<site>/<stream>.
+    clients = []
+    prof = build_profile(
+        "parking_counting_v1", vb_config=pc_cfg, today_fn=lambda: day_box["d"],
+        client_factory=lambda *a, **kw: clients.append(FakeMqttClient(*a, **kw)) or clients[-1],
+    )
+    assert prof._state_dir == (tmp_path / "appdata" / "vision-generic" / "parking-state" / "lot-a" / "gate-1").resolve()
+
+    # M5: failed seq.json write must NOT advance _reserved or mutate occupancy.
+    orig_write = parking_mod._atomic_write_json
+    fail_once = {"hit": False}
+
+    def _boom_write(path, data, *, root):
+        if Path(path).name == "seq.json" and not fail_once["hit"]:
+            fail_once["hit"] = True
+            raise OSError("disk full")
+        return orig_write(path, data, root=root)
+
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", _boom_write)
+    with pytest.raises(OSError, match="disk full"):
+        prof.emit_frame(_ctx(seq=1, t=10.0, events=[
+            {"type": "line_cross", "track_id": 1, "fields": {"direction": "backward", "class_id": 2, "score": 0.9}},
+        ]))
+    assert prof._seq._reserved == 0 and prof._seq._seq == 0 and prof.occupancy == 2
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", orig_write)
+
+    # M6: reconnect boot snapshot enqueues FIFO behind offline events (strictly increasing seq!).
+    prof.connect()
+    cli = clients[0]
+    prof.emit_frame(_ctx(seq=2, t=10.1, events=[
+        {"type": "line_cross", "track_id": 2, "fields": {"direction": "backward", "class_id": 2, "score": 0.9}},
+    ]))
+    cli.simulate_connect()
+    assert prof.mqtt.flush(timeout=1.0)
+    seqs = [json.loads(p[1])["seq"] for p in cli.published]
+    # Event 1 (retained across disk-full error!) + Event 2 + reconnect boot = [0,1,2,3,4], occ=4.
+    assert seqs == [0, 1, 2, 3, 4] and prof.occupancy == 4
+
+    # m1: midnight rollover fires on heartbeat even with no frames arriving.
+    day_box["d"] = "2026-12-24"
+    prof.publish_status_if_due()
+    assert prof.mqtt.flush(timeout=1.0)
+    roll = json.loads(cli.published[-1][1])
+    assert roll["reason"] == "daily_rollover" and roll["in_today"] == 0 and roll["occupancy"] == 4
+    prof.shutdown()
+
+    # M9 + M10: corrupt seq.json / list JSON / partial occupancy / wrong site_id fail closed.
+    seq_file = prof._state_dir / "seq.json"
+    seq_file.write_text("[1,2,3]", encoding="utf-8")
+    with pytest.raises(ConfigError, match="JSON object"):
+        build_profile("parking_counting_v1", vb_config=pc_cfg)
+    seq_file.write_text(json.dumps({"site_id": "other-site", "camera_id": "gate-1", "reserved": 64}), encoding="utf-8")
+    with pytest.raises(ConfigError, match="identity mismatch"):
+        build_profile("parking_counting_v1", vb_config=pc_cfg)
+    seq_file.write_text(json.dumps({"site_id": "lot-a", "camera_id": "gate-1", "reserved": 64}), encoding="utf-8")
+    occ_file = prof._state_dir / "occupancy.json"
+    occ_file.write_text(json.dumps({"site_id": "lot-a", "camera_id": "gate-1", "occupancy": 5, "in_today": -1, "out_today": 0, "day": "2026-12-24"}), encoding="utf-8")
+    with pytest.raises(ConfigError, match="in_today"):
+        build_profile("parking_counting_v1", vb_config=pc_cfg)
+    occ_file.write_text(json.dumps({"site_id": "lot-a", "camera_id": "gate-1", "occupancy": 5, "in_today": 1, "out_today": 0, "day": "2026-12-24"}), encoding="utf-8")
+
+    # R2-B1 + R3-B1: occupancy.json without seq.json fails closed for BOTH counting AND slots profiles.
+    seq_file.unlink()
+    with pytest.raises(ConfigError, match="without seq.json"):
+        build_profile("parking_counting_v1", vb_config=pc_cfg)
+    ps_same_cfg = build_vb_config({
+        "profile": "parking_slots_v1", "site_id": "lot-a", "stream_id": "gate-1",
+        "analyzers_json": json.dumps([{"name": "slot_coverage", "config": {"slots": [{"id": "s1", "polygon": [[0.1, 0.2], [0.5, 0.2], [0.5, 0.8], [0.1, 0.8]]}]}}]),
+    })
+    with pytest.raises(ConfigError, match="without seq.json"):
+        build_profile("parking_slots_v1", vb_config=ps_same_cfg)
+    seq_file.write_text(json.dumps({"site_id": "lot-a", "camera_id": "gate-1", "reserved": 64}), encoding="utf-8")
+
+    # R2-M5: failed seq.json write on midnight rollover leaves day/in_today intact so next heartbeat retries.
+    day_box["d"] = "2026-12-25"
+    prof_r = build_profile(
+        "parking_counting_v1", vb_config=pc_cfg, today_fn=lambda: day_box["d"],
+        client_factory=lambda *a, **kw: clients.append(FakeMqttClient(*a, **kw)) or clients[-1],
+    )
+    prof_r._seq._seq = prof_r._seq._reserved  # exhaust reservation
+    prof_r.connect()
+    clients[-1].simulate_connect()
+    prof_r.mqtt.flush(timeout=1.0)
+    # After connect boot (which ran rollover if day differed) set day forward to 2026-12-26 cleanly:
+    day_box["d"] = "2026-12-26"
+    prof_r._seq._seq = prof_r._seq._reserved
+    prof_r.in_today = 7
+    def _fail_seq(path, data, *, root):
+        if Path(path).name == "seq.json":
+            raise OSError("seq disk full")
+        return orig_write(path, data, root=root)
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", _fail_seq)
+    with pytest.raises(OSError, match="seq disk full"):
+        prof_r.publish_status_if_due()
+    # Failed seq.json write leaves persisted day="2026-12-24" and in_today=7 intact!
+    assert prof_r.day == "2026-12-24" and prof_r.in_today == 7
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", orig_write)
+    prof_r.publish_status_if_due()
+    assert prof_r.mqtt.flush(timeout=1.0)
+    assert prof_r.day == "2026-12-26" and prof_r.in_today == 0
+    assert json.loads(clients[-1].published[-1][1])["reason"] == "daily_rollover"
+
+    # R2-M7: failed occupancy.json write on crossing leaves in-memory counters untouched.
+    occ_before = prof_r.occupancy
+    def _fail_occ(path, data, *, root):
+        if Path(path).name == "occupancy.json":
+            raise OSError("occ disk full")
+        return orig_write(path, data, root=root)
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", _fail_occ)
+    with pytest.raises(OSError, match="occ disk full"):
+        prof_r.emit_frame(_ctx(seq=99, t=15.0, events=[
+            {"type": "line_cross", "track_id": 5, "fields": {"direction": "backward", "class_id": 2, "score": 0.9}},
+        ]))
+    assert prof_r.occupancy == occ_before and prof_r.in_today == 0
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", orig_write)
+    # R3-M6: dir fsync failure after os.replace reconciles memory with visible disk state (no double count).
+    orig_fsync_dir = parking_mod._fsync_dir
+    def _boom_dir_fsync(directory):
+        raise OSError(5, "EIO dir fsync")
+    occ_pre_eio = prof_r.occupancy
+    monkeypatch.setattr(parking_mod, "_fsync_dir", _boom_dir_fsync)
+    with pytest.raises(OSError, match="EIO dir fsync"):
+        prof_r.emit_frame(_ctx(seq=100, t=15.1, events=[
+            {"type": "line_cross", "track_id": 6, "fields": {"direction": "backward", "class_id": 2, "score": 0.9}},
+        ]))
+    assert prof_r.occupancy == occ_pre_eio + 1
+    assert json.loads((prof_r._state_dir / "occupancy.json").read_text(encoding="utf-8"))["occupancy"] == occ_pre_eio + 1
+    # Pending event 99 was committed/popped (never double-counted); event 100 stays safely queued for retry.
+    assert len(prof_r._pending) == 1 and prof_r._pending[0][2]["track_id"] == 6
+    monkeypatch.setattr(parking_mod, "_fsync_dir", orig_fsync_dir)
+    prof_r.publish_status_if_due()
+    assert prof_r.occupancy == occ_pre_eio + 2 and len(prof_r._pending) == 0
+    # R4-M2: 257th pending crossing raises ENOSPC explicitly instead of silently evicting oldest event.
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", _fail_occ)
+    for idx in range(256):
+        with pytest.raises(OSError, match="occ disk full"):
+            prof_r.emit_frame(_ctx(seq=200 + idx, t=20.0 + idx * 0.1, events=[
+                {"type": "line_cross", "track_id": 200 + idx, "fields": {"direction": "backward", "class_id": 2, "score": 0.9}},
+            ]))
+    with pytest.raises(OSError, match="queue full"):
+        prof_r.emit_frame(_ctx(seq=500, t=50.0, events=[
+            {"type": "line_cross", "track_id": 500, "fields": {"direction": "backward", "class_id": 2, "score": 0.9}},
+        ]))
+    assert len(prof_r._pending) == 256 and prof_r.pending_overflow_count == 1
+    assert prof_r._pending[0][2]["track_id"] == 200  # oldest event preserved!
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", orig_write)
+    prof_r.shutdown()
+
+    # R4-M3 + R5-M1: Dec 23 23:59:59.999 wall_ms crossing processed after midnight on Dec 24 credits Dec 23, then rolls Dec 24 to 0.
+    import datetime as _dt
+    day_m3 = {"d": "2026-12-23"}
+    dec23_end_ms = int(_dt.datetime(2026, 12, 23, 23, 59, 59, 999000).timestamp() * 1000)
+    m3_clients = []
+    pc_m3 = build_vb_config({
+        "profile": "parking_counting_v1", "site_id": "lot-m3", "stream_id": "gate-m3",
+        "mqtt_host": "127.0.0.1", "capacity": 10, "initial_occupancy": 0,
+        "entry_direction": "backward", "analyzers_json": lc_an,
+    })
+    prof_m3 = build_profile(
+        "parking_counting_v1", vb_config=pc_m3, today_fn=lambda: day_m3["d"],
+        client_factory=lambda *a, **kw: m3_clients.append(FakeMqttClient(*a, **kw)) or m3_clients[-1],
+    )
+    prof_m3.connect()
+    m3_clients[0].simulate_connect()
+    dec23_ctx = FrameContext(
+        frame_id=1, src_w=1280, src_h=720, wall_ms=dec23_end_ms, t_mono_s=1.0,
+        inference_ms=10.0, pipeline_ms=12.0, detections=[], tracks=[], removed=[],
+        events=[{"type": "line_cross", "track_id": 1, "fields": {"direction": "backward", "class_id": 2, "score": 0.9}}],
+        states={}, health={},
+    )
+    day_m3["d"] = "2026-12-24"  # pipeline finished just after midnight!
+    prof_m3.emit_frame(dec23_ctx)
+    assert prof_m3.mqtt.flush(timeout=1.0)
+    msgs_m3 = [json.loads(p[1]) for p in m3_clients[0].published]
+    occ_cross = [m for m in msgs_m3 if m.get("reason") == "crossing"][-1]
+    occ_roll = [m for m in msgs_m3 if m.get("reason") == "daily_rollover"][-1]
+    assert occ_cross["in_today"] == 1 and occ_cross["occupancy"] == 1
+    assert occ_roll["in_today"] == 0 and occ_roll["occupancy"] == 1
+    # R6-m2: rollover timestamp uses processing day, not previous frame's Dec 23 timestamp.
+    assert occ_roll["ts"] != dec23_end_ms
+    prof_m3.shutdown()
+
+    # R6-M1: heartbeat-first midnight rollover keeps Dec 24 in_today=0 when Dec 23 crossing finishes late.
+    day_hb = {"d": "2026-12-23"}
+    hb_clients = []
+    pc_hb = build_vb_config({
+        "profile": "parking_counting_v1", "site_id": "lot-hb", "stream_id": "gate-hb",
+        "mqtt_host": "127.0.0.1", "capacity": 10, "initial_occupancy": 0,
+        "entry_direction": "backward", "analyzers_json": lc_an,
+    })
+    prof_hb = build_profile(
+        "parking_counting_v1", vb_config=pc_hb, today_fn=lambda: day_hb["d"],
+        client_factory=lambda *a, **kw: hb_clients.append(FakeMqttClient(*a, **kw)) or hb_clients[-1],
+    )
+    prof_hb.connect()
+    hb_clients[0].simulate_connect()
+    day_hb["d"] = "2026-12-24"
+    prof_hb.publish_status_if_due()  # heartbeat advances self.day to Dec 24 first
+    prof_hb.emit_frame(dec23_ctx)    # delayed Dec 23 crossing arrives after rollover
+    assert prof_hb.day == "2026-12-24" and prof_hb.occupancy == 1 and prof_hb.in_today == 0
+    prof_hb.shutdown()
+
+    # Different site_id with same stream_id gets isolated directory & starts fresh at initial_occupancy.
+    pc_site_b = build_vb_config({
+        "profile": "parking_counting_v1", "site_id": "lot-b", "stream_id": "gate-1",
+        "initial_occupancy": 0, "analyzers_json": lc_an,
+    })
+    prof_b = build_profile("parking_counting_v1", vb_config=pc_site_b)
+    assert prof_b.occupancy == 0 and prof_b._state_dir != prof._state_dir
+    prof_b.shutdown()
+
+    # B3 + M7: frame-first recovery restores unchanged occupied slot; unknown_after_s uses last_frame_mono_fn directly.
+    slot_an = json.dumps([{"name": "slot_coverage", "config": {
+        "slots": [{"id": "s1", "polygon": [[0.1, 0.2], [0.5, 0.2], [0.5, 0.8], [0.1, 0.8]]}],
+    }}])
+    ps_cfg = build_vb_config({
+        "profile": "parking_slots_v1", "site_id": "lot-a", "stream_id": "bay-1",
+        "mqtt_host": "127.0.0.1", "unknown_after_s": 1.0, "analyzers_json": slot_an,
+    })
+    s_clients = []
+    prof_sl = build_profile(
+        "parking_slots_v1", vb_config=ps_cfg,
+        stream_state_fn=lambda: "running",  # simulates app.py still reporting "running" during 5s grace
+        last_frame_mono_fn=lambda: last_frame["t"],
+        client_factory=lambda *a, **kw: s_clients.append(FakeMqttClient(*a, **kw)) or s_clients[-1],
+    )
+    prof_sl.connect()
+    scli = s_clients[0]
+    scli.simulate_connect()
+    out1 = prof_sl.emit_frame(_ctx(seq=1, t=10.0, events=[
+        {"type": "slot_change", "fields": {"slot_id": "s1", "state": "occupied", "coverage": 0.8}},
+    ]))
+    assert out1[0][1]["occupied"] == 1
+    mono_box["t"] = 11.2  # 1.2s after last_frame even while stream_state_fn() says "running"
+    prof_sl.publish_status_if_due()
+    assert prof_sl.mqtt.flush(timeout=1.0)
+    assert json.loads(scli.published[-1][1])["stream_ok"] is False
+    # Resume with NO slot_change event: emit_frame() must still restore s1=occupied & publish!
+    # R2-M6: failed seq.json write during stale/recovery transition must NOT consume the transition.
+    last_frame["t"] = mono_box["t"] = 12.0
+    prof_sl._seq._seq = prof_sl._seq._reserved
+    def _fail_slot_seq(path, data, *, root):
+        if Path(path).name == "seq.json":
+            raise OSError("slot seq disk full")
+        return orig_write(path, data, root=root)
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", _fail_slot_seq)
+    with pytest.raises(OSError, match="slot seq disk full"):
+        prof_sl.emit_frame(_ctx(seq=2, t=12.0, events=[]))
+    assert prof_sl._stream_ok is False and prof_sl._saved_states is not None
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", orig_write)
+    # R3-M5 + R3-m1: native slot_change lost during failed seq write is retained in _pending_updates
+    # and emitted on next event-free frame; recovery reports restored slot ID in changed[].
+    rec = prof_sl.emit_frame(_ctx(seq=2, t=12.0, events=[]))
+    assert len(rec) == 1 and rec[0][1]["stream_ok"] is True and rec[0][1]["occupied"] == 1
+    assert rec[0][1]["changed"] == ["s1"]
+    assert rec[0][1]["slots"][0]["state"] == "occupied" and rec[0][1]["slots"][0]["cover"] == 0.8
+    prof_sl._seq._seq = prof_sl._seq._reserved
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", _fail_slot_seq)
+    with pytest.raises(OSError, match="slot seq disk full"):
+        prof_sl.emit_frame(_ctx(seq=3, t=12.1, events=[
+            {"type": "slot_change", "fields": {"slot_id": "s1", "state": "free", "coverage": 0.0}},
+        ]))
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", orig_write)
+    retried = prof_sl.emit_frame(_ctx(seq=4, t=12.2, events=[]))
+    assert len(retried) == 1 and retried[0][1]["free"] == 1 and retried[0][1]["changed"] == ["s1"]
+    prof_sl.shutdown()
+
+
+def test_parking_counting_and_slots_native_and_contracts(tmp_path, monkeypatch):
+    park_val = _load_validator(
+        "PARKING_VALIDATOR",
+        "/home/harvest/project/edge-parking-vision/contracts/validate_payload.py",
+        "parking_validate",
+    )
+    from vb_algo_ctypes import VbPipeline, load_library
+    try:
+        load_library()
+    except OSError as exc:
+        pytest.skip(f"bundled libvb_algo_c.so unavailable on this host arch: {exc}")
+
+    monkeypatch.setenv("APPMGR_APPDATA_DIR", str(tmp_path / "appdata"))
+    # 1) parking_counting_v1 over native libvb_algo_c line_cross + rollover + persistence.
+    import datetime as _dt
+    day_box = {"d": _dt.date.fromtimestamp(1700000000).isoformat()}
+    state_dir = "custom-park"
+    lc_an = json.dumps([{"name": "line_cross", "config": {
+        "lines": [{"id": "gate", "a": [0.0, 0.5], "b": [1.0, 0.5]}],
+        "min_track_frames": 3, "segment_margin": 0.0,
+    }}])
+    pc_cfg = build_vb_config({
+        "profile": "parking_counting_v1", "site_id": "lot-a", "stream_id": "gate-1",
+        "mqtt_host": "127.0.0.1", "capacity": 20, "initial_occupancy": 2,
+        "entry_direction": "backward", "state_dir": state_dir, "analyzers_json": lc_an,
+    })
+    clients = []
+    prof_cnt = build_profile(
+        "parking_counting_v1", vb_config=pc_cfg, today_fn=lambda: day_box["d"],
+        client_factory=lambda *a, **kw: clients.append(FakeMqttClient(*a, **kw)) or clients[-1],
+    )
+    prof_cnt.connect()
+    cli = clients[0]
+    cli.simulate_connect()
+    assert prof_cnt.mqtt.flush(timeout=1.0)
+    boot_occ = json.loads(cli.published[0][1])
+    assert boot_occ["reason"] == "boot" and boot_occ["occupancy"] == 2
+    assert park_val.validate("occupancy", boot_occ) == []
+
+    pipe_lc = VbPipeline(pc_cfg)
+    try:
+        emitted = []
+        # Vehicle (class 2 = car) bottom-center moves 0.42 -> 0.46 -> 0.54 (backward => entry_direction="in").
+        # Non-vehicle (class 0 = person) crosses too and must be filtered out by line_cross.classes=[2,3,5,7].
+        for i, cy in enumerate((0.32, 0.36, 0.44)):
+            dets = [
+                {"cx": 0.5, "cy": cy, "w": 0.2, "h": 0.2, "score": 0.91, "class_id": 2},
+                {"cx": 0.2, "cy": cy, "w": 0.1, "h": 0.2, "score": 0.95, "class_id": 0},
+            ]
+            res = pipe_lc.step(seq=i + 1, wall_ms=1700000000000 + i * 100, t_mono_s=i * 0.1,
+                               src_w=640, src_h=640, model_w=640, model_h=640, detections=dets)
+            emitted.extend(prof_cnt.emit_frame(_ctx(seq=i + 1, t=i * 0.1, events=res["events"])))
+        assert len(emitted) == 2
+        cross_topic, cross_msg = emitted[0]
+        occ_topic, occ_msg = emitted[1]
+        assert cross_topic == "lot-a/parking/gate-1/crossing"
+        assert occ_topic == "lot-a/parking/gate-1/occupancy"
+        assert cross_msg["direction"] == "in" and cross_msg["vehicle_class"] == "car"
+        assert cross_msg["occupancy_after"] == 3 and cross_msg["free_after"] == 17
+        assert occ_msg["in_today"] == 1 and occ_msg["out_today"] == 0 and occ_msg["reason"] == "crossing"
+        assert park_val.validate("crossing", cross_msg) == []
+        assert park_val.validate("occupancy", occ_msg) == []
+        # Rollover resets daily counters while keeping occupancy.
+        day_box["d"] = "2026-12-24"
+        roll = prof_cnt.emit_frame(_ctx(seq=4, t=1.0, events=[]))
+        assert len(roll) == 1 and roll[0][1]["reason"] == "daily_rollover"
+        assert roll[0][1]["occupancy"] == 3 and roll[0][1]["in_today"] == 0
+        assert park_val.validate("occupancy", roll[0][1]) == []
+        # Guard against malformed bool class_id / NaN score.
+        assert prof_cnt.emit_frame(_ctx(seq=5, t=1.1, events=[
+            {"type": "line_cross", "track_id": 9, "fields": {"direction": "forward", "class_id": True, "score": 0.9}},
+        ])) == []
+        nan_out = prof_cnt.emit_frame(_ctx(seq=6, t=1.2, events=[
+            {"type": "line_cross", "track_id": 10, "fields": {"direction": "forward", "class_id": 7, "score": float("nan")}},
+        ]))
+        assert nan_out[0][1]["vehicle_class"] == "truck" and nan_out[0][1]["confidence"] == 0.0
+        assert park_val.validate("crossing", nan_out[0][1]) == []
+    finally:
+        pipe_lc.close()
+        prof_cnt.shutdown()
+
+    # Restart restores persisted occupancy & high-water seq.
+    prof_cnt2 = build_profile("parking_counting_v1", vb_config=pc_cfg, today_fn=lambda: day_box["d"])
+    assert prof_cnt2.occupancy == 2  # 3 - 1 truck out
+    assert prof_cnt2._seq.next() >= 64
+    prof_cnt2.shutdown()
+
+    # 2) parking_slots_v1 over native libvb_algo_c slot_coverage + unknown_after_s stall/restore.
+    slot_an = json.dumps([{"name": "slot_coverage", "config": {
+        "occupied_ratio": 0.35, "free_ratio": 0.15, "hold_s": 0.0,
+        "slots": [{"id": "s1", "polygon": [[0.1, 0.2], [0.5, 0.2], [0.5, 0.8], [0.1, 0.8]]}],
+    }}])
+    ps_cfg = build_vb_config({
+        "profile": "parking_slots_v1", "site_id": "lot-a", "stream_id": "bay-1",
+        "mqtt_host": "127.0.0.1", "unknown_after_s": 1.0, "analyzers_json": slot_an,
+    })
+    s_clients, st_box, mono_box = [], {"s": "running"}, {"t": 10.0}
+    monkeypatch.setattr(time, "monotonic", lambda: mono_box["t"])
+    prof_sl = build_profile(
+        "parking_slots_v1", vb_config=ps_cfg, stream_state_fn=lambda: st_box["s"],
+        client_factory=lambda *a, **kw: s_clients.append(FakeMqttClient(*a, **kw)) or s_clients[-1],
+    )
+    prof_sl.connect()
+    scli = s_clients[0]
+    scli.simulate_connect()
+    assert prof_sl.mqtt.flush(timeout=1.0)
+    assert park_val.validate("slots", json.loads(scli.published[0][1])) == []
+
+    pipe_sl = VbPipeline(ps_cfg)
+    try:
+        r_occ = pipe_sl.step(
+            seq=1, wall_ms=1700000001000.0, t_mono_s=10.0, src_w=640, src_h=640, model_w=640, model_h=640,
+            detections=[{"cx": 0.3, "cy": 0.5, "w": 0.4, "h": 0.6, "score": 0.9, "class_id": 2}],
+        )
+        out_occ = prof_sl.emit_frame(_ctx(seq=1, t=10.0, events=r_occ["events"]))
+        assert len(out_occ) == 1
+        assert out_occ[0][0] == "lot-a/parking/bay-1/slots"
+        assert out_occ[0][1]["occupied"] == 1 and out_occ[0][1]["changed"] == ["s1"]
+        assert park_val.validate("slots", out_occ[0][1]) == []
+        # Stall beyond unknown_after_s marks stream_ok=False & slot unknown; recovery restores occupied.
+        st_box["s"] = "reconnecting"
+        prof_sl.publish_status_if_due()
+        mono_box["t"] = 11.5
+        prof_sl.publish_status_if_due()
+        assert prof_sl.mqtt.flush(timeout=1.0)
+        stale_msg = json.loads(scli.published[-1][1])
+        assert stale_msg["stream_ok"] is False and stale_msg["unknown"] == 1
+        assert park_val.validate("slots", stale_msg) == []
+        st_box["s"] = "running"
+        mono_box["t"] = 12.0
+        prof_sl.publish_status_if_due()
+        assert prof_sl.mqtt.flush(timeout=1.0)
+        rec_msg = json.loads(scli.published[-1][1])
+        assert rec_msg["stream_ok"] is True and rec_msg["occupied"] == 1
+        assert park_val.validate("slots", rec_msg) == []
+        # Unknown slot_id event is ignored; non-finite coverage is clamped to 0.0.
+        assert prof_sl.emit_frame(_ctx(seq=2, t=12.1, events=[
+            {"type": "slot_change", "fields": {"slot_id": "rogue", "state": "occupied", "coverage": 0.9}},
+        ])) == []
+        r_free = pipe_sl.step(seq=2, wall_ms=1700000002000.0, t_mono_s=12.2, src_w=640, src_h=640, model_w=640, model_h=640, detections=[])
+        out_free = prof_sl.emit_frame(_ctx(seq=2, t=12.2, events=r_free["events"]))
+        assert len(out_free) == 1 and out_free[0][1]["free"] == 1
+        assert park_val.validate("slots", out_free[0][1]) == []
+    finally:
+        pipe_sl.close()
+        prof_sl.shutdown()
