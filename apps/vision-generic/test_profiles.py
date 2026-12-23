@@ -1344,8 +1344,10 @@ def test_parking_state_ordering_recovery_and_rollover_portable(tmp_path, monkeyp
     monkeypatch.setattr(parking_mod, "_atomic_write_json", orig_write)
     prof_r.shutdown()
 
-    # R4-M3: Dec 23 crossing retried after midnight on Dec 24 credits Dec 23, then rolls Dec 24 to 0.
+    # R4-M3 + R5-M1: Dec 23 23:59:59.999 wall_ms crossing processed after midnight on Dec 24 credits Dec 23, then rolls Dec 24 to 0.
+    import datetime as _dt
     day_m3 = {"d": "2026-12-23"}
+    dec23_end_ms = int(_dt.datetime(2026, 12, 23, 23, 59, 59, 999000).timestamp() * 1000)
     m3_clients = []
     pc_m3 = build_vb_config({
         "profile": "parking_counting_v1", "site_id": "lot-m3", "stream_id": "gate-m3",
@@ -1358,14 +1360,14 @@ def test_parking_state_ordering_recovery_and_rollover_portable(tmp_path, monkeyp
     )
     prof_m3.connect()
     m3_clients[0].simulate_connect()
-    monkeypatch.setattr(parking_mod, "_atomic_write_json", _fail_occ)
-    with pytest.raises(OSError, match="occ disk full"):
-        prof_m3.emit_frame(_ctx(seq=1, t=1.0, events=[
-            {"type": "line_cross", "track_id": 1, "fields": {"direction": "backward", "class_id": 2, "score": 0.9}},
-        ]))
-    monkeypatch.setattr(parking_mod, "_atomic_write_json", orig_write)
-    day_m3["d"] = "2026-12-24"
-    prof_m3.publish_status_if_due()
+    dec23_ctx = FrameContext(
+        frame_id=1, src_w=1280, src_h=720, wall_ms=dec23_end_ms, t_mono_s=1.0,
+        inference_ms=10.0, pipeline_ms=12.0, detections=[], tracks=[], removed=[],
+        events=[{"type": "line_cross", "track_id": 1, "fields": {"direction": "backward", "class_id": 2, "score": 0.9}}],
+        states={}, health={},
+    )
+    day_m3["d"] = "2026-12-24"  # pipeline finished just after midnight!
+    prof_m3.emit_frame(dec23_ctx)
     assert prof_m3.mqtt.flush(timeout=1.0)
     msgs_m3 = [json.loads(p[1]) for p in m3_clients[0].published]
     occ_cross = [m for m in msgs_m3 if m.get("reason") == "crossing"][-1]

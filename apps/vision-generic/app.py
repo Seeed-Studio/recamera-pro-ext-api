@@ -150,8 +150,6 @@ class VisionGenericApp(App):
         has_vb_ov = has_vb_config_override(init_flat)
         flat_mp = opt_str(init_flat, "model_path", "")
         cfg_mp = str(vb_config["backend"]["model_path"])
-        if has_vb_ov and flat_mp and flat_mp != cfg_mp:
-            raise ConfigError("model_path conflicts with vb_config_json backend.model_path")
         flat_sha = opt_str(init_flat, "model_sha256", "").lower()
         if flat_sha and (len(flat_sha) != 64 or any(c not in "0123456789abcdef" for c in flat_sha)):
             raise ConfigError("model_sha256 must be empty or 64 hex chars")

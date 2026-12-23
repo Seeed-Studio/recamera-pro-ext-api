@@ -244,10 +244,12 @@ def test_edge_security_and_parking_config_and_compatibility():
     # R3-M7: MQTT credentials preserve leading/trailing whitespace verbatim.
     cred_cfg = build_vb_config({"mqtt_username": " user ", "mqtt_password": " abc "})
     assert cred_cfg["mqtt"]["username"] == " user " and cred_cfg["mqtt"]["password"] == " abc "
-    # R4-m1 + R4-m2: advertised preview host syntax and MQTT UTF-8 encoded length cap.
-    with pytest.raises(ConfigError, match="preview_advertise_host"):
-        build_vb_config({"preview_port": 8123, "preview_advertise_host": "camera host"})
+    # R4-m1 + R4-m2 + R5-m2: advertised preview host syntax (no bracketed IPv4/scope) and MQTT UTF-8 length cap.
+    for bad_host in ("camera host", "[127.0.0.1]", "fe80::1%bad host"):
+        with pytest.raises(ConfigError, match="preview_advertise_host"):
+            build_vb_config({"preview_port": 8123, "preview_advertise_host": bad_host})
     assert build_vb_config({"preview_port": 8123, "preview_advertise_host": "::1"})["app"]["options"]["output"]["preview_advertise_host"] == "::1"
+    assert build_vb_config({"preview_port": 8123, "preview_advertise_host": "[::1]"})["app"]["options"]["output"]["preview_advertise_host"] == "[::1]"
     with pytest.raises(ConfigError, match="65535"):
         build_vb_config({"mqtt_username": "u", "mqtt_password": "a" * 65536})
 

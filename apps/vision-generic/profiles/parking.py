@@ -338,7 +338,7 @@ class ParkingCountingV1Profile(OutputProfile):
 
     def emit_frame(self, ctx: FrameContext) -> list[tuple[str, dict[str, Any]]]:
         emitted: list[tuple[str, dict[str, Any]]] = []
-        ev_day = self._today_fn()
+        ev_day = datetime.date.fromtimestamp(max(0, int(ctx.wall_ms)) / 1000.0).isoformat()
         with self._lock:
             for ev in ctx.events:
                 if str(ev.get("type", "")) != "line_cross":

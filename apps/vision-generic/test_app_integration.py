@@ -654,6 +654,14 @@ def test_multimodel_selection_and_fail_closed_security(tmp_path, monkeypatch):
         "streams": [{"stream_id": "cam-0", "url": "recamera://frame.sock", "options": {"analyzers": []}}],
         "app": {"module": "x:Y", "options": {"labels": {"0": "person"}, "output": {"profile": "edge_security_v1"}}},
     }
+    # R5-m1: equivalent canonical paths (./models/... vs models/...) are accepted without false conflict.
+    loads.clear()
+    a_eq = _new_app()
+    a_eq.setup({"model_path": "./models/yolov8n_zoo_int8.rv1126b.rknn", "vb_config_json": json.dumps(vb_ov)})
+    try:
+        assert len(loads) == 1
+    finally:
+        a_eq.finish()
     loads.clear()
     a_conf = _new_app()
     with pytest.raises(ConfigError, match="conflicts"):

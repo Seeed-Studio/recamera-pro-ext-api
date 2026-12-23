@@ -97,9 +97,14 @@ def validate_preview_token(token: str) -> str:
 def validate_advertise_host(host: str) -> str:
     if not host:
         return ""
-    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if "%" in host or any(ch.isspace() for ch in host):
+        raise ConfigError(f"preview_advertise_host must be a valid DNS hostname or IP address, got {host!r}")
+    bracketed = host.startswith("[") and host.endswith("]")
+    bare = host[1:-1] if bracketed else host
     try:
-        ipaddress.ip_address(bare)
+        addr = ipaddress.ip_address(bare)
+        if bracketed and addr.version != 6:
+            raise ConfigError(f"bracketed preview_advertise_host must be IPv6, got {host!r}")
         return host
     except ValueError:
         pass
