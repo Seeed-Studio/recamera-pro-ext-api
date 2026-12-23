@@ -170,7 +170,7 @@
           },
           {
             "key": "stream_fps",
-            "type": "number",
+            "type": "integer",
             "apply": "live",
             "title": "Processing / console FPS cap",
             "title_zh": "处理与控制台帧率上限",
