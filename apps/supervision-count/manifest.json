@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 6,
-    "channel": "dev"
+    "sequence": 7,
+    "channel": "stable"
   },
   "compatibility": {
     "platform_profile": "rv1126b-linux-gnu-cp311-rknn232-v1",
