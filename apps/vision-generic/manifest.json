@@ -1,0 +1,544 @@
+{
+  "manifest_version": 2,
+  "release": {
+    "sequence": 1,
+    "channel": "stable"
+  },
+  "compatibility": {
+    "platform_profile": "rv1126b-linux-gnu-cp311-rknn232-v1",
+    "arch": "aarch64",
+    "python": "==3.11.*",
+    "kit_api": ">=0.4,<1",
+    "sdk_abi": ">=1.3,<2",
+    "rknn_runtime": "==2.3.2"
+  },
+  "python": {
+    "runtime_profile": "recamera-ai-cp311-v1",
+    "isolation": "per-release",
+    "wheels": [],
+    "imports": [
+      "PIL"
+    ]
+  },
+  "artifacts": [
+    {
+      "id": "person-model",
+      "kind": "rknn",
+      "source": "catalog",
+      "filename": "yolov8n_zoo_int8.rv1126b.rknn",
+      "sha256": "bb14763094ff06e9f39246eb330da8ae42fb28d1302e2a9d819cf2af2420107a",
+      "size": 4400076,
+      "mount": "models/yolov8n_zoo_int8.rv1126b.rknn",
+      "required": true,
+      "share_scope": "content"
+    }
+  ],
+  "resources": {
+    "claims": [
+      {
+        "name": "camera.frames",
+        "mode": "shared",
+        "required": true
+      },
+      {
+        "name": "npu.rknn",
+        "mode": "scheduled",
+        "required": true
+      },
+      {
+        "name": "rga",
+        "mode": "shared",
+        "required": true
+      },
+      {
+        "name": "result.publish",
+        "mode": "brokered",
+        "required": true
+      }
+    ],
+    "limits": {
+      "memory_mb": 256,
+      "cpu_percent": 300,
+      "storage_mb": 24,
+      "shutdown_grace_sec": 10
+    }
+  },
+  "permissions": {
+    "sdk": [
+      "frame.read",
+      "npu.infer",
+      "rga.use",
+      "result.publish"
+    ],
+    "filesystem": {
+      "read": [
+        "app",
+        "artifacts"
+      ],
+      "write": [
+        "appdata",
+        "tmp"
+      ]
+    },
+    "network": {
+      "listen": [
+        "preview.http"
+      ],
+      "outbound": [
+        "configured.outputs"
+      ]
+    }
+  },
+  "health": {
+    "protocol": "kit-health-v1",
+    "startup_timeout_sec": 120,
+    "stabilization_sec": 3,
+    "liveness_interval_sec": 10,
+    "liveness_failures": 3,
+    "restart": {
+      "policy": "on-failure",
+      "max_attempts": 3,
+      "window_sec": 300,
+      "backoff_sec": [
+        1,
+        5,
+        15
+      ]
+    }
+  },
+  "instances": {
+    "max": 1,
+    "config_scope": "app",
+    "data_scope": "app",
+    "endpoint_mode": "allocated"
+  },
+  "id": "vision-generic",
+  "name": "Generic Vision Base",
+  "name_zh": "通用视觉基座",
+  "version": "0.1.0",
+  "image": "/appcenter/apps/vision-generic.png",
+  "icon": {
+    "path": "icon.png",
+    "media_type": "image/png"
+  },
+  "type": "self-hosted",
+  "scene": "General",
+  "scene_zh": "通用",
+  "description": "Config-driven generic edge vision runtime for reCamera Pro (RV1126B). Executes single-stage YOLO models through the scheduled NPU service and delegates tracking and rule analyzers (temporal debounce, line crossing, zone intrusion, dwell, count threshold) to the shared libvb_algo_c.so C++17 kernel via ctypes. Supports esk_hub_v1, esk_device_v1, fire_smoke_v1, and vb_default MQTT output profiles.",
+  "description_zh": "面向 reCamera Pro（RV1126B）的配置驱动通用边缘视觉运行时。通过调度式 NPU 服务运行单阶段 YOLO 模型，经 ctypes 调用共享 C++17 算法内核 libvb_algo_c.so 完成跟踪与规则分析（时序防抖、过线计数、区域入侵、滞留与人数阈值），支持 esk_hub_v1、esk_device_v1、fire_smoke_v1 与 vb_default 四种 MQTT 输出协议。",
+  "author": "Seeed reCamera Pro",
+  "entry": "app.py",
+  "package": {
+    "exclude": [
+      "test_*.py",
+      "*.md"
+    ]
+  },
+  "capabilities": [
+    "output"
+  ],
+  "models": [
+    {
+      "id": "yolov8n_zoo_int8",
+      "file": "models/yolov8n_zoo_int8.rv1126b.rknn",
+      "task": "detect",
+      "input": [
+        1,
+        640,
+        640,
+        3
+      ],
+      "quant": "int8",
+      "head": "rknn_model_zoo",
+      "classes": [
+        "person"
+      ]
+    }
+  ],
+  "x-default_model": "yolov8n_zoo_int8",
+  "postproc": "detect",
+  "render": {
+    "schema_version": 1,
+    "boxes": {
+      "label": "track_id",
+      "line_width": 2
+    },
+    "stream_osd": {
+      "supported": [
+        "boxes"
+      ],
+      "default": false
+    }
+  },
+  "output": {
+    "contract_version": 2,
+    "sink": "ws",
+    "schema": "results[]{box,cls,cls_name,score,track_id}",
+    "default_channel": [
+      "ws"
+    ],
+    "default_mode": "raw",
+    "fields": [
+      {
+        "name": "box",
+        "from": "results[].box",
+        "type": "bbox<float>[4]",
+        "coord": "pixel_xyxy",
+        "description": "Detection box in original-frame xyxy pixels"
+      },
+      {
+        "name": "cls",
+        "from": "results[].cls",
+        "type": "integer",
+        "description": "Model class id"
+      },
+      {
+        "name": "cls_name",
+        "from": "results[].cls_name",
+        "type": "string",
+        "description": "Semantic class label from configured labels map"
+      },
+      {
+        "name": "score",
+        "from": "results[].score",
+        "type": "float",
+        "description": "Detection confidence score"
+      },
+      {
+        "name": "track_id",
+        "from": "results[].track_id",
+        "type": "integer",
+        "description": "Track id assigned by libvb_algo_c (0 when tracker disabled)"
+      }
+    ],
+    "default_mapping": [
+      {
+        "source": "detection.count",
+        "target": "object_count",
+        "topic": "recamera/{{ app }}/count",
+        "task": "detection"
+      },
+      {
+        "source": "detection.entries",
+        "target": "detections",
+        "topic": "recamera/{{ app }}/detections",
+        "task": "detection"
+      }
+    ]
+  },
+  "config_schema": {
+    "groups": [
+      {
+        "key": "profile",
+        "title": "Profile & Rules",
+        "title_zh": "协议与规则",
+        "items": [
+          {
+            "key": "profile",
+            "type": "enum",
+            "apply": "restart",
+            "title": "Output profile",
+            "title_zh": "输出协议",
+            "options": [
+              "esk_hub_v1",
+              "esk_device_v1",
+              "fire_smoke_v1",
+              "vb_default"
+            ],
+            "option_labels": [
+              "Edge Security Hub",
+              "Edge Security Device",
+              "Fire & Smoke",
+              "Vision Base Default"
+            ],
+            "option_labels_zh": [
+              "边缘安防 Hub 模式",
+              "边缘安防单机模式",
+              "明火烟雾检测",
+              "通用视觉默认协议"
+            ],
+            "help": "fire_smoke_v1 requires swapping in a fire/smoke model with classes [smoke, fire]; mismatched models fail closed at startup.",
+            "help_zh": "fire_smoke_v1 需替换为类别为 [smoke, fire] 的明火烟雾模型；模型类别不匹配时启动将直接拒绝。",
+            "default": "esk_hub_v1"
+          },
+          {
+            "key": "labels_json",
+            "type": "string",
+            "apply": "live",
+            "title": "Class labels JSON",
+            "title_zh": "类别标签 JSON",
+            "default": ""
+          },
+          {
+            "key": "analyzers_json",
+            "type": "string",
+            "apply": "restart",
+            "title": "Analyzers JSON",
+            "title_zh": "分析器配置 JSON",
+            "default": ""
+          },
+          {
+            "key": "vb_config_json",
+            "type": "string",
+            "apply": "restart",
+            "title": "Full vb.config/1 JSON override",
+            "title_zh": "完整 vb.config/1 JSON 覆盖",
+            "default": ""
+          },
+          {
+            "key": "classes_filter",
+            "type": "string",
+            "apply": "live",
+            "title": "Class ID filter (comma-separated)",
+            "title_zh": "类别 ID 过滤（逗号分隔）",
+            "default": ""
+          }
+        ]
+      },
+      {
+        "key": "detection",
+        "title": "Detection & Tracking",
+        "title_zh": "检测与跟踪",
+        "items": [
+          {
+            "key": "confidence",
+            "type": "number",
+            "apply": "live",
+            "title": "Confidence threshold",
+            "title_zh": "置信度阈值",
+            "min": 0.05,
+            "max": 0.95,
+            "step": 0.05,
+            "default": 0.35
+          },
+          {
+            "key": "iou",
+            "type": "number",
+            "apply": "live",
+            "title": "NMS IoU",
+            "title_zh": "NMS IoU",
+            "min": 0.1,
+            "max": 0.9,
+            "step": 0.05,
+            "default": 0.45
+          },
+          {
+            "key": "tracker_enabled",
+            "type": "boolean",
+            "apply": "restart",
+            "title": "Enable tracker",
+            "title_zh": "启用跟踪器",
+            "default": true
+          },
+          {
+            "key": "track_iou",
+            "type": "number",
+            "apply": "restart",
+            "title": "Track association IoU",
+            "title_zh": "跟踪关联 IoU",
+            "min": 0.05,
+            "max": 0.9,
+            "step": 0.05,
+            "default": 0.2
+          },
+          {
+            "key": "track_max_lost",
+            "type": "number",
+            "apply": "restart",
+            "title": "Track expiry (s)",
+            "title_zh": "轨迹保留时长（秒）",
+            "min": 0.1,
+            "max": 10.0,
+            "step": 0.05,
+            "default": 0.75
+          },
+          {
+            "key": "model_sha256",
+            "type": "string",
+            "apply": "restart",
+            "title": "Expected model SHA-256",
+            "title_zh": "期望模型 SHA-256",
+            "default": ""
+          },
+          {
+            "key": "max_fps",
+            "type": "number",
+            "apply": "restart",
+            "title": "Max FPS (0=unlimited)",
+            "title_zh": "最大帧率（0=不限）",
+            "min": 0.0,
+            "max": 60.0,
+            "step": 1.0,
+            "default": 0.0
+          }
+        ]
+      },
+      {
+        "key": "debounce",
+        "title": "Temporal Debounce",
+        "title_zh": "时序防抖",
+        "items": [
+          {
+            "key": "window_size",
+            "type": "integer",
+            "apply": "restart",
+            "title": "Sliding window frames",
+            "title_zh": "滑窗帧数",
+            "min": 1,
+            "max": 128,
+            "default": 8
+          },
+          {
+            "key": "min_hits",
+            "type": "integer",
+            "apply": "restart",
+            "title": "Minimum hits in window",
+            "title_zh": "窗口内最少命中帧数",
+            "min": 1,
+            "max": 128,
+            "default": 5
+          },
+          {
+            "key": "cooldown_s",
+            "type": "number",
+            "apply": "restart",
+            "title": "Cooldown hold (s)",
+            "title_zh": "冷却保持时长（秒）",
+            "min": 0.0,
+            "max": 300.0,
+            "step": 0.5,
+            "default": 5.0
+          },
+          {
+            "key": "publish_hz",
+            "type": "number",
+            "apply": "live",
+            "title": "Batch publish rate (Hz)",
+            "title_zh": "批量发布频率（Hz）",
+            "min": 0.1,
+            "max": 60.0,
+            "step": 0.1,
+            "default": 1.0
+          }
+        ]
+      },
+      {
+        "key": "identity_mqtt",
+        "title": "Identity & MQTT",
+        "title_zh": "标识与 MQTT",
+        "items": [
+          {
+            "key": "device_id",
+            "type": "string",
+            "apply": "restart",
+            "title": "Device ID",
+            "title_zh": "设备 ID",
+            "default": "recamera-pro-01"
+          },
+          {
+            "key": "stream_id",
+            "type": "string",
+            "apply": "restart",
+            "title": "Stream ID",
+            "title_zh": "视频流 ID",
+            "default": "cam-0"
+          },
+          {
+            "key": "topic_root",
+            "type": "string",
+            "apply": "restart",
+            "title": "MQTT topic root (optional)",
+            "title_zh": "MQTT 主题根路径（可选）",
+            "default": ""
+          },
+          {
+            "key": "mqtt_host",
+            "type": "string",
+            "apply": "restart",
+            "title": "Broker host (empty=local only)",
+            "title_zh": "Broker 地址（留空仅本地）",
+            "default": ""
+          },
+          {
+            "key": "mqtt_port",
+            "type": "integer",
+            "apply": "restart",
+            "title": "Broker port",
+            "title_zh": "Broker 端口",
+            "min": 1,
+            "max": 65535,
+            "default": 1883
+          },
+          {
+            "key": "mqtt_username",
+            "type": "string",
+            "apply": "restart",
+            "title": "Username",
+            "title_zh": "用户名",
+            "default": ""
+          },
+          {
+            "key": "mqtt_password",
+            "type": "password",
+            "apply": "restart",
+            "title": "Password",
+            "title_zh": "密码",
+            "default": ""
+          },
+          {
+            "key": "status_interval",
+            "type": "integer",
+            "apply": "restart",
+            "title": "Status heartbeat (s)",
+            "title_zh": "状态心跳（秒）",
+            "min": 5,
+            "max": 300,
+            "step": 5,
+            "default": 30
+          }
+        ]
+      },
+      {
+        "key": "preview",
+        "title": "Preview Endpoint",
+        "title_zh": "预览端点",
+        "items": [
+          {
+            "key": "preview_port",
+            "type": "integer",
+            "apply": "restart",
+            "title": "Preview HTTP port (0=off)",
+            "title_zh": "预览 HTTP 端口（0=关闭）",
+            "min": 0,
+            "max": 65535,
+            "default": 0
+          },
+          {
+            "key": "preview_bind",
+            "type": "string",
+            "apply": "restart",
+            "title": "Preview bind address",
+            "title_zh": "预览监听地址",
+            "default": "127.0.0.1"
+          },
+          {
+            "key": "preview_token",
+            "type": "password",
+            "apply": "restart",
+            "title": "Preview bearer token (required for non-loopback bind)",
+            "title_zh": "预览鉴权令牌（非回环监听必填）",
+            "default": ""
+          },
+          {
+            "key": "preview_advertise_host",
+            "type": "string",
+            "apply": "restart",
+            "title": "Advertised host for hub",
+            "title_zh": "向 Hub 公布的主机地址",
+            "default": ""
+          }
+        ]
+      }
+    ]
+  }
+}
