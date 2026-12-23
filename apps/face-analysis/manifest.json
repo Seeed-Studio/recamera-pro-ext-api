@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 5,
+    "sequence": 6,
     "channel": "stable"
   },
   "compatibility": {
@@ -23,10 +23,10 @@
       "id": "face-detector",
       "kind": "rknn",
       "source": "bundled",
-      "file": "models/yolov8n_face_rawhead_fp16.rknn",
-      "sha256": "2bd39fb861b4ceb9cfa8a2d1b5c7c8d83a9d4a711636ccb3a88c1aec0801a524",
-      "size": 7106678,
-      "mount": "models/yolov8n_face_rawhead_fp16.rknn",
+      "file": "models/yunet_face_640_fp16.rknn",
+      "sha256": "d31c53dd3937c9aafd385ad4d278a94a02152321c9844ff73c37b0689223d02b",
+      "size": 524004,
+      "mount": "models/yunet_face_640_fp16.rknn",
       "required": true,
       "share_scope": "content"
     },
@@ -35,20 +35,9 @@
       "kind": "rknn",
       "source": "bundled",
       "file": "models/fairface_fp16.rknn",
-      "sha256": "e37aadc6b6e15a7a16c521b2a90b1557b454e9dd8d7d150abdda05be6ee04bf7",
+      "sha256": "85dc6421815ddc33c6df501cd0b6a5a8006c2047eeec995bc4e03c07553ae668",
       "size": 42796144,
       "mount": "models/fairface_fp16.rknn",
-      "required": true,
-      "share_scope": "content"
-    },
-    {
-      "id": "emotion",
-      "kind": "rknn",
-      "source": "bundled",
-      "file": "models/emotion_enet_b0_fp16.rknn",
-      "sha256": "32b33fe438b658f6a06d4e18ab150ab319e9f05f26ba52fd2738bc5fc82d3df0",
-      "size": 10479599,
-      "mount": "models/emotion_enet_b0_fp16.rknn",
       "required": true,
       "share_scope": "content"
     }
@@ -133,7 +122,7 @@
   "id": "face-analysis",
   "name": "Face Analysis",
   "name_zh": "客群分析",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "image": "/appcenter/apps/face-analysis.png",
   "icon": {
     "path": "icon.png",
@@ -142,8 +131,8 @@
   "type": "self-hosted",
   "scene": "Retail & Audience",
   "scene_zh": "零售客群",
-  "description": "On-device audience demographics and emotion analysis using a three-stage neural cascade. Detects faces with YOLOv8n-face, then executes a FairFace classifier (age bracket, gender, race) and an 8-class emotion model on cropped 224x224 regions of interest. Emits per-face attribute events and time-windowed demographic aggregations (gender, age, race, and emotion histograms) with support for on-device face blurring and strictly local data processing.",
-  "description_zh": "基于设备端三级神经网络级联的客群分析应用。采用 YOLOv8n-face 检测人脸，并在裁剪的 224×224 区域分别运行 FairFace 属性分类器（年龄段、性别、种族）与 8 类情绪识别模型。输出单人脸结构化属性事件与分时段统计直方图，支持端侧人脸模糊处理且原始图像不出设备。",
+  "description": "On-device audience demographics analysis using a commercially clean two-stage neural cascade. Detects faces with OpenCV Zoo YuNet-640 (MIT), then executes a FairFace ResNet-34 classifier (age bracket, gender, race; MIT code / CC BY 4.0 data) on cropped 224x224 regions of interest. Emits per-face attribute events and time-windowed demographic aggregations (gender, age, and race histograms) with support for on-device face blurring and strictly local data processing.",
+  "description_zh": "基于设备端商用合规两级神经网络级联的客群分析应用。采用 OpenCV Zoo YuNet-640（MIT）检测人脸，并在裁剪的 224×224 区域运行 FairFace ResNet-34 属性分类器（年龄段、性别、种族）。输出单人脸结构化属性事件与分时段统计直方图，支持端侧人脸模糊处理且原始图像不出设备。",
   "author": "Seeed reCamera Pro",
   "entry": "app.py",
   "capabilities": [
@@ -164,8 +153,8 @@
   },
   "models": [
     {
-      "id": "yolov8n_face_rawhead_fp16",
-      "file": "models/yolov8n_face_rawhead_fp16.rknn",
+      "id": "yunet_face_640_fp16",
+      "file": "models/yunet_face_640_fp16.rknn",
       "task": "detect",
       "input": [
         1,
@@ -197,38 +186,14 @@
       },
       "norm": "imagenet-baked",
       "role": "stage2_fairface"
-    },
-    {
-      "id": "emotion_enet_b0_fp16",
-      "file": "models/emotion_enet_b0_fp16.rknn",
-      "task": "classify",
-      "input": [
-        1,
-        224,
-        224,
-        3
-      ],
-      "quant": "fp16",
-      "classes": [
-        "Anger",
-        "Contempt",
-        "Disgust",
-        "Fear",
-        "Happiness",
-        "Neutral",
-        "Sadness",
-        "Surprise"
-      ],
-      "norm": "imagenet-baked",
-      "role": "stage3_emotion"
     }
   ],
-  "x-default_model": "yolov8n_face_rawhead_fp16",
+  "x-default_model": "yunet_face_640_fp16",
   "postproc": "face_detect",
   "render": {
     "schema_version": 1,
     "boxes": {
-      "color_by": "emotion",
+      "color_by": "gender",
       "label": "gender",
       "line_width": 2
     },
@@ -240,8 +205,7 @@
           "faces",
           "gender",
           "age",
-          "race",
-          "emotion"
+          "race"
         ]
       }
     },
@@ -501,17 +465,6 @@
         "title": "Attribute analysis",
         "title_zh": "属性分析",
         "items": [
-          {
-            "key": "emotion_interval",
-            "type": "integer",
-            "apply": "live",
-            "title": "Emotion every N frames",
-            "title_zh": "情绪每 N 帧",
-            "min": 1,
-            "max": 10,
-            "step": 1,
-            "default": 1
-          },
           {
             "key": "min_track_frames",
             "type": "integer",

@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 5,
+    "sequence": 6,
     "channel": "stable"
   },
   "compatibility": {
@@ -23,10 +23,10 @@
       "id": "face-detector",
       "kind": "rknn",
       "source": "bundled",
-      "file": "models/yolov8n_face_rawhead_fp16.rknn",
-      "sha256": "2bd39fb861b4ceb9cfa8a2d1b5c7c8d83a9d4a711636ccb3a88c1aec0801a524",
-      "size": 7106678,
-      "mount": "models/yolov8n_face_rawhead_fp16.rknn",
+      "file": "models/yunet_face_640_fp16.rknn",
+      "sha256": "d31c53dd3937c9aafd385ad4d278a94a02152321c9844ff73c37b0689223d02b",
+      "size": 524004,
+      "mount": "models/yunet_face_640_fp16.rknn",
       "required": true,
       "share_scope": "content"
     },
@@ -35,8 +35,8 @@
       "kind": "rknn",
       "source": "bundled",
       "file": "models/face_landmark_fp16.rknn",
-      "sha256": "9b6b39ed295971dd0d044c10e80625de0376dd850514b2ef25da5f25d29e986d",
-      "size": 1457446,
+      "sha256": "3e0fc2d489e1bd1371230fb9909dfb7d418b7e15f434cf6890483da81b43b1e3",
+      "size": 1457377,
       "mount": "models/face_landmark_fp16.rknn",
       "required": true,
       "share_scope": "content"
@@ -122,7 +122,7 @@
   "id": "facemesh-reader",
   "name": "Facemesh Reader",
   "name_zh": "面部疲劳检测",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "image": "/appcenter/apps/facemesh-reader.png",
   "icon": {
     "path": "icon.png",
@@ -131,8 +131,8 @@
   "type": "self-hosted",
   "scene": "Safety & Care",
   "scene_zh": "安全看护",
-  "description": "On-device drowsiness and fatigue detection using a two-stage facial analysis pipeline. Locates faces via YOLOv8n-face and extracts 468 facial landmarks using MediaPipe FaceMesh on the cropped ROI. Computes eye aspect ratio (EAR), mouth aspect ratio (MAR), blink frequency, yawn events, and composite fatigue indicators through deterministic temporal analysis.",
-  "description_zh": "基于设备端两级视觉级联的面部疲劳与困倦检测应用。采用 YOLOv8n-face 定位人脸，并在裁剪区域运行 468 点 MediaPipe FaceMesh 关键点模型，结合时序分析计算眼睛纵横比（EAR）、嘴部纵横比（MAR）、眨眼频率、打哈欠频次及综合疲劳状态指标。",
+  "description": "On-device drowsiness and fatigue detection using a commercially clean two-stage facial analysis pipeline. Locates faces via OpenCV Zoo YuNet-640 (MIT) and extracts 468 facial landmarks using MediaPipe FaceMesh (Apache-2.0) on the cropped ROI. Computes eye aspect ratio (EAR), mouth aspect ratio (MAR), blink frequency, yawn events, and composite fatigue indicators through deterministic temporal analysis.",
+  "description_zh": "基于设备端商用合规两级视觉级联的面部疲劳与困倦检测应用。采用 OpenCV Zoo YuNet-640（MIT）定位人脸，并在裁剪区域运行 468 点 MediaPipe FaceMesh（Apache-2.0）关键点模型，结合时序分析计算眼睛纵横比（EAR）、嘴部纵横比（MAR）、眨眼频率、打哈欠频次及综合疲劳状态指标。",
   "author": "Seeed reCamera Pro",
   "entry": "app.py",
   "capabilities": [
@@ -171,8 +171,8 @@
   },
   "models": [
     {
-      "id": "yolov8n_face_rawhead_fp16",
-      "file": "models/yolov8n_face_rawhead_fp16.rknn",
+      "id": "yunet_face_640_fp16",
+      "file": "models/yunet_face_640_fp16.rknn",
       "task": "detect",
       "input": [
         1,
@@ -201,7 +201,7 @@
       "role": "stage2_landmark"
     }
   ],
-  "x-default_model": "yolov8n_face_rawhead_fp16",
+  "x-default_model": "yunet_face_640_fp16",
   "postproc": "face_detect",
   "render": {
     "schema_version": 1,

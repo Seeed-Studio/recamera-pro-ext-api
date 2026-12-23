@@ -8,18 +8,15 @@ Python (internal/KIT_APP_SHAPE_SPEC.md §1/§3) -- no cascade framework, no
 declarative stage list:
 
   frame -> self.pre()             letterbox to 640 (manifest models[0].input)
-        -> self.models.det        YOLOv8n-face rawhead
+        -> self.models.det        YuNet-640 (MIT, OpenCV Zoo)
         -> face_post.postprocess  face boxes in ORIGINAL pixels, score-desc
         -> results[:max_faces]    ★business★ top-K faces
         -> self.tracker.update    ★business★ stable identity per face
-        -> for each tracked face: <-- stages 2+3 are a PLAIN `for`, spec §3
+        -> for each tracked face: <-- stage 2 is a PLAIN `for`, spec §3
              attributes.passes_gate  skip ROIs too small to classify
              self.crop_roi_hw        padded SQUARE ROI, cropped on RGA straight
                                      from the camera NV12 dma-buf (hw-roi mode)
              self.models.fairface_fp16        (1,18) -> race/gender/age heads
-             self.models.emotion_enet_b0_fp16 (1,8)  -> AffectNet emotion,
-                                     ★business★ only every `emotion_interval`
-                                     frames
              agg.track(id).add(...)  fold this frame's probabilities into the
                                      track's evidence; the reported label is the
                                      argmax of the ACCUMULATED evidence
@@ -27,7 +24,10 @@ declarative stage list:
         -> self.emit()            one `face` event per face + the periodic
                                   `demographics` aggregate + results[]
 
-`model_frame = "hw-roi"`: stage-1 runs on the RGA letterbox and stages 2/3 crop
+Note: Non-commercial AffectNet emotion weights are omitted by default so the
+bundled package ships 100% commercially clean (MIT / CC BY 4.0) weights.
+
+`model_frame = "hw-roi"`: stage-1 runs on the RGA letterbox and stage 2 crops
 each face ROI off the camera NV12 dma-buf on RGA (`self.crop_roi_hw`), so the
 per-frame full-resolution NV12->RGB convert the old "cpu" path paid is gone --
 this is the cascade path added in docs/guide/hw-preprocess.md §7. It stays
@@ -90,7 +90,7 @@ uint8 224x224 RGB ROI straight to the engine (no /255, no mean/std here).
 
 Run on device (inference requires root):
     python3 -m kit.run /userdata/local/apps/face-analysis \
-        --model models/yolov8n_face_rawhead_fp16.rknn --sink ws --port 8124
+        --model models/yunet_face_640_fp16.rknn --sink ws --port 8124
 """
 
 from kit.app import App, run_app
@@ -100,26 +100,22 @@ from kit.logic.tracker import Tracker, TrackerConfig
 from kit.runtime.postprocess import face_detect as face_post
 from kit.runtime.postprocess import classify as clf
 
-# Classifier input sides (manifest models[1].input / models[2].input).
+# Classifier input side (manifest models[1].input).
 FF_INPUT = 224
-EMO_INPUT = 224
 
-# Manifest model ids. Both classifiers declare task "classify", so the `.cls`
-# alias is ambiguous and deliberately dropped by the registry.
+# Manifest model id for the FairFace attribute classifier.
 FF_ID = "fairface_fp16"
-EMO_ID = "emotion_enet_b0_fp16"
 
 # Head name -> label vocabulary, shared by the accumulator and the emitted
-# fields. The three FairFace heads come off one 18-vector; emotion is its own
-# model. Order is the model's, not ours (kit.runtime.postprocess.classify).
+# fields. The three FairFace heads come off one 18-vector. Order is the model's,
+# not ours (kit.runtime.postprocess.classify).
 LABELS = {
     "race": clf.RACE_LABELS,
     "gender": clf.GENDER_LABELS,
     "age": clf.AGE_LABELS,
-    "emotion": clf.EMOTION_LABELS,
 }
 FF_HEADS = ("race", "gender", "age")
-ALL_HEADS = ("gender", "age", "race", "emotion")
+ALL_HEADS = ("gender", "age", "race")
 
 
 class FaceAnalysisApp(App):
@@ -139,7 +135,6 @@ class FaceAnalysisApp(App):
     max_faces = 5
     crop_pad = -0.05
     min_face_px = 64
-    emotion_interval = 1
     min_track_frames = 3
     evidence_decay = 1.0
     track_max_lost = 15
@@ -150,8 +145,8 @@ class FaceAnalysisApp(App):
         """Build the tracker and the evidence store from the already-bound params.
 
         Called by `App.start()` AFTER the config_schema auto-bind, so every
-        `self.<knob>` below is already populated. All three RKNNs are preloaded
-        by the kit from the manifest `models[]`.
+        `self.<knob>` below is already populated. Both RKNNs (YuNet-640 +
+        FairFace-R34) are preloaded by the kit from the manifest `models[]`.
         """
         super().setup(config)
 
@@ -163,8 +158,7 @@ class FaceAnalysisApp(App):
         print(f"[face-analysis] setup conf={self.confidence} iou={self.iou} "
               f"max_faces={self.max_faces} crop_pad={self.crop_pad} "
               f"min_face_px={self.min_face_px} "
-              f"fairface={FF_ID}({FF_INPUT}) emotion={EMO_ID}({EMO_INPUT}) "
-              f"emotion_interval={self.emotion_interval} "
+              f"fairface={FF_ID}({FF_INPUT}) "
               f"min_track_frames={self.min_track_frames} "
               f"evidence_decay={self.evidence_decay} "
               f"track_max_lost={self.track_max_lost} "
@@ -224,7 +218,6 @@ class FaceAnalysisApp(App):
               f"conf={self.confidence} iou={self.iou} "
               f"max_faces={self.max_faces} crop_pad={self.crop_pad} "
               f"min_face_px={self.min_face_px} "
-              f"emotion_interval={self.emotion_interval} "
               f"min_track_frames={self.min_track_frames} "
               f"evidence_decay={self.evidence_decay} "
               f"track_max_lost={self.track_max_lost} "
@@ -263,8 +256,6 @@ class FaceAnalysisApp(App):
 
             self._frame_idx += 1
             t = frame.pts
-            interval = max(1, int(self.emotion_interval))
-            run_emotion = (self._frame_idx % interval) == 0
 
             # -- 2. identity: track the faces we will classify ----------- #
             # Only the top-K enter the tracker: they are the faces that can
@@ -303,21 +294,6 @@ class FaceAnalysisApp(App):
                 for head in FF_HEADS:
                     ta.add(head, ff[head]["probs"])
 
-                # stage 3: ★business★ emotion runs every `interval` frames. No
-                # cache is needed: the accumulator IS the per-track memory, so
-                # between runs `verdict("emotion")` keeps returning that track's
-                # own accumulated verdict -- never a neighbour's.
-                if run_emotion:
-                    if EMO_INPUT != FF_INPUT:
-                        roi_e, _ = self.crop_roi_hw(frame, r["box"],
-                                                    EMO_INPUT, self.crop_pad)
-                    else:
-                        roi_e = roi
-                    em = clf.emotion_decode(
-                        self.models[EMO_ID].infer(roi_e),
-                        temperature=self._agg.cfg.temp("emotion"))
-                    ta.add("emotion", em["probs"])
-
                 ta.bump_frame(t)
                 self._agg.note_face_frame()
 
@@ -327,9 +303,6 @@ class FaceAnalysisApp(App):
                 for head in FF_HEADS:
                     r[head] = verdicts[head]["label"]
                     r[f"{head}_conf"] = verdicts[head]["confidence"]
-                if verdicts["emotion"]["index"] >= 0:
-                    r["emotion"] = verdicts["emotion"]["label"]
-                    r["emotion_conf"] = verdicts["emotion"]["confidence"]
                 r["stable"] = ta.stable
                 r["evidence_frames"] = ta.frames
 
@@ -348,7 +321,7 @@ class FaceAnalysisApp(App):
                 print(f"[face-analysis] demographics window={agg['window_sec']}s "
                       f"faces={agg['faces']} face_frames={agg['face_frames']} "
                       f"gender={agg['gender']} age={agg['age']} "
-                      f"race={agg['race']} emotion={agg['emotion']}", flush=True)
+                      f"race={agg['race']}", flush=True)
 
             self.emit(events, frame.pts, results=results)
 

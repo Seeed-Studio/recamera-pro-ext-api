@@ -271,10 +271,10 @@ class DropdownControlTests(unittest.TestCase):
         with open(path) as f:
             man = json.load(f)
         clean, errors = appconfig.validate_config(man, {"max_faces": 7,
-                                                        "emotion_interval": 2})
+                                                        "min_track_frames": 4})
         self.assertEqual(errors, [])
         self.assertIsInstance(clean["max_faces"], int)
-        self.assertIsInstance(clean["emotion_interval"], int)
+        self.assertIsInstance(clean["min_track_frames"], int)
 
 
 if __name__ == "__main__":
