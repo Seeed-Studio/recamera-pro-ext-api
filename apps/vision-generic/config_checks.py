@@ -69,6 +69,21 @@ def validate_topic_root(value: Any) -> str:
     return root
 
 
+def opt_str(mapping: Mapping[str, Any], key: str, default: str = "", *, allow_empty: bool = True) -> str:
+    """Validate optional string field strictly without coercing non-strings via str()."""
+    val = mapping.get(key)
+    if val is None:
+        return default
+    if not isinstance(val, str):
+        raise ConfigError(f"{key}: must be a string, got {type(val).__name__}")
+    stripped = val.strip()
+    if not stripped:
+        if key in mapping and not allow_empty:
+            raise ConfigError(f"{key}: must be a non-empty string")
+        return default
+    return stripped
+
+
 def check_num(val: Any, name: str, lo: float, hi: float | None = None) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ConfigError(f"{name}: must be a finite number")
@@ -290,9 +305,10 @@ def verify_profile_model_compatibility(
         an_cfg = matches[0]["config"]
         _check_parking_classes(an_cfg.get("classes"), f"{profile} {an_name}.classes")
         cf = vb_config["streams"][0]["options"].get("classes_filter") or []
-        if cf and not set(cf).intersection(an_cfg["classes"]):
-            raise ConfigError(f"{profile} {an_name}.classes={an_cfg['classes']!r} is disjoint from classes_filter={cf!r}")
-        if profile == "parking_slots_v1":
+        if profile == "parking_counting_v1":
+            if cf and not set(cf).intersection(an_cfg["classes"]):
+                raise ConfigError(f"{profile} {an_name}.classes={an_cfg['classes']!r} is disjoint from classes_filter={cf!r}")
+        elif profile == "parking_slots_v1":
             for si, slot in enumerate(an_cfg.get("slots") or ()):
                 if isinstance(slot, dict):
                     has_slot_cls = slot.get("classes") is not None

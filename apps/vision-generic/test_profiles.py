@@ -1256,6 +1256,56 @@ def test_parking_state_ordering_recovery_and_rollover_portable(tmp_path, monkeyp
         build_profile("parking_counting_v1", vb_config=pc_cfg)
     occ_file.write_text(json.dumps({"site_id": "lot-a", "camera_id": "gate-1", "occupancy": 5, "in_today": 1, "out_today": 0, "day": "2026-12-24"}), encoding="utf-8")
 
+    # R2-B1: occupancy.json without seq.json fails closed instead of resetting seq to 0.
+    seq_file.unlink()
+    with pytest.raises(ConfigError, match="without seq.json"):
+        build_profile("parking_counting_v1", vb_config=pc_cfg)
+    seq_file.write_text(json.dumps({"site_id": "lot-a", "camera_id": "gate-1", "reserved": 64}), encoding="utf-8")
+
+    # R2-M5: failed seq.json write on midnight rollover leaves day/in_today intact so next heartbeat retries.
+    day_box["d"] = "2026-12-25"
+    prof_r = build_profile(
+        "parking_counting_v1", vb_config=pc_cfg, today_fn=lambda: day_box["d"],
+        client_factory=lambda *a, **kw: clients.append(FakeMqttClient(*a, **kw)) or clients[-1],
+    )
+    prof_r._seq._seq = prof_r._seq._reserved  # exhaust reservation
+    prof_r.connect()
+    clients[-1].simulate_connect()
+    prof_r.mqtt.flush(timeout=1.0)
+    # After connect boot (which ran rollover if day differed) set day forward to 2026-12-26 cleanly:
+    day_box["d"] = "2026-12-26"
+    prof_r._seq._seq = prof_r._seq._reserved
+    prof_r.in_today = 7
+    def _fail_seq(path, data, *, root):
+        if Path(path).name == "seq.json":
+            raise OSError("seq disk full")
+        return orig_write(path, data, root=root)
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", _fail_seq)
+    with pytest.raises(OSError, match="seq disk full"):
+        prof_r.publish_status_if_due()
+    # Failed seq.json write leaves persisted day="2026-12-24" and in_today=7 intact!
+    assert prof_r.day == "2026-12-24" and prof_r.in_today == 7
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", orig_write)
+    prof_r.publish_status_if_due()
+    assert prof_r.mqtt.flush(timeout=1.0)
+    assert prof_r.day == "2026-12-26" and prof_r.in_today == 0
+    assert json.loads(clients[-1].published[-1][1])["reason"] == "daily_rollover"
+
+    # R2-M7: failed occupancy.json write on crossing leaves in-memory counters untouched.
+    occ_before = prof_r.occupancy
+    def _fail_occ(path, data, *, root):
+        if Path(path).name == "occupancy.json":
+            raise OSError("occ disk full")
+        return orig_write(path, data, root=root)
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", _fail_occ)
+    with pytest.raises(OSError, match="occ disk full"):
+        prof_r.emit_frame(_ctx(seq=99, t=15.0, events=[
+            {"type": "line_cross", "track_id": 5, "fields": {"direction": "backward", "class_id": 2, "score": 0.9}},
+        ]))
+    assert prof_r.occupancy == occ_before and prof_r.in_today == 0
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", orig_write)
+    prof_r.shutdown()
+
     # Different site_id with same stream_id gets isolated directory & starts fresh at initial_occupancy.
     pc_site_b = build_vb_config({
         "profile": "parking_counting_v1", "site_id": "lot-b", "stream_id": "gate-1",
@@ -1292,7 +1342,18 @@ def test_parking_state_ordering_recovery_and_rollover_portable(tmp_path, monkeyp
     assert prof_sl.mqtt.flush(timeout=1.0)
     assert json.loads(scli.published[-1][1])["stream_ok"] is False
     # Resume with NO slot_change event: emit_frame() must still restore s1=occupied & publish!
+    # R2-M6: failed seq.json write during stale/recovery transition must NOT consume the transition.
     last_frame["t"] = mono_box["t"] = 12.0
+    prof_sl._seq._seq = prof_sl._seq._reserved
+    def _fail_slot_seq(path, data, *, root):
+        if Path(path).name == "seq.json":
+            raise OSError("slot seq disk full")
+        return orig_write(path, data, root=root)
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", _fail_slot_seq)
+    with pytest.raises(OSError, match="slot seq disk full"):
+        prof_sl.emit_frame(_ctx(seq=2, t=12.0, events=[]))
+    assert prof_sl._stream_ok is False and prof_sl._saved_states is not None
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", orig_write)
     rec = prof_sl.emit_frame(_ctx(seq=2, t=12.0, events=[]))
     assert len(rec) == 1 and rec[0][1]["stream_ok"] is True and rec[0][1]["occupied"] == 1
     assert rec[0][1]["slots"][0]["state"] == "occupied" and rec[0][1]["slots"][0]["cover"] == 0.8

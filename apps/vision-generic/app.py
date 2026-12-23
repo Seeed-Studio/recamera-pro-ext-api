@@ -13,15 +13,15 @@ from config_bridge import (
     build_vb_config,
     resolve_catalog_model_classes,
     resolve_safe_model_path,
-    resolve_safe_state_dir,
     verify_model_sha256,
     verify_profile_model_compatibility,
 )
-from config_checks import parse_json_field
+from config_checks import opt_str, parse_json_field
 from decoder import LetterboxGeom, decode_outputs, label_for
 from preview_server import FrameStore, cap_osd_payload, start_preview_server
 from profiles import build_profile
 from profiles.base import FrameContext, now_ms
+from profiles.parking import preflight_parking_state
 from vb_algo_ctypes import VbAlgoError, VbPipeline
 
 APP_ID, APP_VERSION, OSD_MAX_HZ, OSD_MAX_BYTES = "vision-generic", "0.1.1", 60.0, 64 * 1024
@@ -129,35 +129,52 @@ class VisionGenericApp(App):
             setattr(self, k, v)
 
     def _prepare_model_selection(
-        self, init_flat: dict[str, Any], vb_config: dict[str, Any], app_dir: str
+        self,
+        init_flat: dict[str, Any],
+        vb_config: dict[str, Any],
+        app_dir: str,
+        *,
+        preloaded_path: str = "",
     ) -> tuple[str, str, list[str], str]:
-        """Validate model path, digest, labels, and compatibility before pipeline or NPU load."""
+        """Unified validation for catalog, custom, and Kit-preloaded models before NPU/pipeline load."""
         profile = vb_config["app"]["options"]["output"]["profile"]
         raw_ov = init_flat.get("vb_config_json", "")
         has_vb_ov = bool(raw_ov) and (not isinstance(raw_ov, str) or bool(raw_ov.strip()))
-        flat_mp = str(init_flat.get("model_path", "") or "").strip()
+        flat_mp = opt_str(init_flat, "model_path", "")
         cfg_mp = str(vb_config["backend"]["model_path"])
         if has_vb_ov and flat_mp and flat_mp != cfg_mp:
             raise ConfigError("model_path conflicts with vb_config_json backend.model_path")
-        flat_sha = str(init_flat.get("model_sha256", "") or "").strip().lower()
+        flat_sha = opt_str(init_flat, "model_sha256", "").lower()
         if flat_sha and (len(flat_sha) != 64 or any(c not in "0123456789abcdef" for c in flat_sha)):
             raise ConfigError("model_sha256 must be empty or 64 hex chars")
         cfg_sha = str(vb_config["backend"].get("model_sha256", "") or "").strip().lower()
         if flat_sha and cfg_sha and flat_sha != cfg_sha:
             raise ConfigError("model_sha256 conflicts with vb_config_json backend.model_sha256")
         effective_sha = flat_sha or cfg_sha
-        raw_model = cfg_mp if has_vb_ov else flat_mp
-        logical_name = os.path.basename(raw_model or PROFILE_DEFAULT_MODEL.get(profile, ""))
-        extra_roots = [os.environ.get("APPMGR_MODELS_DIR", "/userdata/local/models")]
-        selected_path = resolve_safe_model_path(raw_model, profile=profile, app_dir=app_dir, extra_roots=extra_roots)
         if has_vb_ov:
             raw_lbl_dict = vb_config["app"]["options"].get("labels") or {}
         else:
             raw_lbl_dict = parse_json_field(init_flat.get("labels_json", ""), "labels_json", dict)
         explicit_labels = raw_lbl_dict if raw_lbl_dict else None
-        classes, catalog_sha = resolve_catalog_model_classes(
-            selected_path, logical_name=logical_name, labels_override=explicit_labels, app_dir=app_dir,
-        )
+
+        if preloaded_path:
+            selected_path = preloaded_path
+            logical_name = os.path.basename(cfg_mp if has_vb_ov else preloaded_path)
+            manifest_classes = self._declared_model_classes()
+            if manifest_classes:
+                classes, catalog_sha = manifest_classes, ""
+            else:
+                classes, catalog_sha = resolve_catalog_model_classes(
+                    selected_path, logical_name=logical_name, labels_override=explicit_labels, app_dir=app_dir,
+                )
+        else:
+            raw_model = cfg_mp if has_vb_ov else flat_mp
+            logical_name = os.path.basename(raw_model or PROFILE_DEFAULT_MODEL.get(profile, ""))
+            extra_roots = [os.environ.get("APPMGR_MODELS_DIR", "/userdata/local/models")]
+            selected_path = resolve_safe_model_path(raw_model, profile=profile, app_dir=app_dir, extra_roots=extra_roots)
+            classes, catalog_sha = resolve_catalog_model_classes(
+                selected_path, logical_name=logical_name, labels_override=explicit_labels, app_dir=app_dir,
+            )
         if effective_sha and catalog_sha and effective_sha != catalog_sha:
             raise ConfigError(f"model_sha256 {effective_sha} conflicts with catalog digest {catalog_sha} for {logical_name!r}")
         digest = verify_model_sha256(selected_path, effective_sha or catalog_sha)
@@ -182,20 +199,14 @@ class VisionGenericApp(App):
         vb_config = build_vb_config(init_flat, model_path=preloaded_path, input_size=net_size)
         out_opts = vb_config["app"]["options"]["output"]
         profile_name = out_opts["profile"]
-        if has_preloaded:
-            model_path = logical_name = preloaded_path
-            verify_profile_model_compatibility(vb_config, self._declared_model_classes(), model_path)
-            digest = verify_model_sha256(model_path, vb_config["backend"]["model_sha256"]) if model_path else ""
-            classes: list[str] = []
-        else:
-            model_path, logical_name, classes, digest = self._prepare_model_selection(init_flat, vb_config, app_dir)
+        model_path, logical_name, classes, digest = self._prepare_model_selection(
+            init_flat, vb_config, app_dir, preloaded_path=preloaded_path,
+        )
         if profile_name in ("parking_counting_v1", "parking_slots_v1"):
-            resolve_safe_state_dir(
-                str(out_opts.get("state_dir", "") or ""),
-                app_id=APP_ID, site_id=str(out_opts["site_id"]), stream_id=str(vb_config["streams"][0]["stream_id"]),
-            )
-        # Validate native pipeline config BEFORE invoking _load_model() so invalid analyzer rules fail closed.
+            preflight_parking_state(profile_name, out_opts, str(vb_config["streams"][0]["stream_id"]))
+        # Validate native pipeline config BEFORE invoking _load_model(), owning pipe immediately for BaseException cleanup.
         pipe = VbPipeline(vb_config)
+        self._pipeline = pipe
         try:
             if has_preloaded:
                 handle = preloaded
@@ -216,7 +227,6 @@ class VisionGenericApp(App):
                 if (profile_name in ("esk_hub_v1", "esk_device_v1", "edge_security_v1") or int(out_opts["preview_port"]) > 0)
                 else "hw-direct"
             )
-            self._pipeline = pipe
             self._profile = build_profile(
                 profile_name, vb_config=self._vb_config, frame_store=self._frame_store,
                 health_fn=self.health, fps_fn=self.measured_fps, stream_state_fn=self._current_stream_state,
@@ -228,7 +238,7 @@ class VisionGenericApp(App):
                     self._frame_store, self.stream_id, out_opts["preview_bind"], p_port,
                     debug_fn=self.health, auth_token=out_opts["preview_token"],
                 )
-        except Exception:
+        except BaseException:
             self._pipeline = None
             pipe.close()
             raise

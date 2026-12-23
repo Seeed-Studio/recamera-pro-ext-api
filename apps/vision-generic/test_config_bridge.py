@@ -196,6 +196,37 @@ def test_edge_security_and_parking_config_and_compatibility():
     })
     with pytest.raises(ConfigError, match="slots\\[0\\]\\.classes.*disjoint"):
         verify_profile_model_compatibility(ps_disjoint, coco_cls, ps_disjoint["backend"]["model_path"])
+    # R2-M4: valid per-slot override [7] with global classes_filter="7" and analyzer default [2] MUST pass.
+    valid_override_an = json.dumps([{"name": "slot_coverage", "config": {
+        "classes": [2],
+        "slots": [{"id": "s1", "polygon": [[0.1, 0.1], [0.4, 0.1], [0.4, 0.5], [0.1, 0.5]], "classes": [7]}],
+    }}])
+    ps_override = build_vb_config({
+        "profile": "parking_slots_v1", "site_id": "lot-a", "stream_id": "bay-1",
+        "classes_filter": "7", "analyzers_json": valid_override_an,
+    })
+    verify_profile_model_compatibility(ps_override, coco_cls, ps_override["backend"]["model_path"])
+    # R2-M1: malformed types and explicit empty required strings must NOT coerce to defaults.
+    for bad_identity in (
+        {"profile": "parking_counting_v1", "site_id": False, "analyzers_json": lc_an},
+        {"profile": "parking_counting_v1", "site_id": "", "analyzers_json": lc_an},
+        {"profile": "parking_counting_v1", "stream_id": 12, "analyzers_json": lc_an},
+        {"profile": "parking_counting_v1", "state_dir": 123, "analyzers_json": lc_an},
+        {"profile": "edge_security_v1", "model_path": []},
+        {"profile": "edge_security_v1", "model_sha256": False},
+    ):
+        with pytest.raises(ConfigError):
+            build_vb_config(bad_identity)
+    # R2-M2: invalid output.capacity is rejected even for non-parking profiles.
+    bad_cap_ov = {
+        "schema": "vb.config/1", "device_id": "d1",
+        "backend": {"name": "recamera_pro", "model_path": "models/yolov8n_zoo_int8.rv1126b.rknn"},
+        "mqtt": {"host": "", "port": 1883, "topic_root": "sensecraft/security/d1"},
+        "streams": [{"stream_id": "cam-0", "url": "recamera://frame.sock", "options": {"analyzers": []}}],
+        "app": {"module": "x:Y", "options": {"labels": {"0": "person"}, "output": {"profile": "edge_security_v1", "capacity": "bad"}}},
+    }
+    with pytest.raises(ConfigError, match="capacity"):
+        build_vb_config({"vb_config_json": json.dumps(bad_cap_ov)})
 
     # Fail-closed parking validations.
     for bad_cfg in (

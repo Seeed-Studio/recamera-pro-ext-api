@@ -395,7 +395,8 @@ def test_multimodel_selection_and_fail_closed_portable(tmp_path, monkeypatch):
 
     class _StubPipe:
         def __init__(self, cfg):
-            pipe_calls.append(cfg)
+            pipe_calls.append(self)
+            self.cfg = cfg
             self.closed = False
         def step(self, **kw): return {"tracks": [], "removed": [], "events": [], "states": {}}
         def reconfigure(self, *a): pass
@@ -449,6 +450,23 @@ def test_multimodel_selection_and_fail_closed_portable(tmp_path, monkeypatch):
         _new_app().setup({"profile": "parking_counting_v1", "state_dir": "../escape", "analyzers_json": lc_an})
     assert loads == []
 
+    # R2-M2: state_dir pointing to existing regular file config.json fails BEFORE _load_model.
+    cfg_file = tmp_path / "appdata" / "vision-generic" / "config.json"
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_text("{}", encoding="utf-8")
+    loads.clear()
+    with pytest.raises(ConfigError, match="state dir"):
+        _new_app().setup({"profile": "parking_counting_v1", "state_dir": "config.json", "analyzers_json": lc_an})
+    assert loads == []
+
+    # R2-m1: KeyboardInterrupt during _load_model closes native pipeline unconditionally.
+    pipe_calls.clear()
+    a_int = _new_app()
+    a_int._load_model = lambda p: (_ for _ in ()).throw(KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        a_int.setup({"profile": "edge_security_v1"})
+    assert len(pipe_calls) == 1 and pipe_calls[0].closed is True and a_int._pipeline is None
+
     # M11: vb_default still selects person model so 0.1.0 pinned person SHA-256 continues to work.
     loads.clear()
     a_vbd = _new_app()
@@ -458,19 +476,31 @@ def test_multimodel_selection_and_fail_closed_portable(tmp_path, monkeypatch):
     finally:
         a_vbd.finish()
 
-    # M12: Kit --model fallback registers under .model/.first (no .det alias).
+    # M12 + R2-M3: Kit --model fallback resolves catalog classes and enforces digest conflicts!
     from kit.app import ModelRegistry, _ModelHandle
-    a_cli = VisionGenericApp()
-    a_cli._manifest = {"models": []}
-    a_cli._bind_class_names([], str(app_dir))
-    reg = ModelRegistry()
-    reg._register("model", _ModelHandle("model", str(models_dir / "yolov8n_zoo_int8.rv1126b.rknn"), a_cli, SimpleNamespace(infer=lambda x: [], release=lambda: None)), ("first",))
-    a_cli.models = reg
-    a_cli.setup({"profile": "vb_default"})
-    try:
-        assert a_cli._model_handle is reg[0]
-    finally:
-        a_cli.finish()
+    for fname, prof_name, extra in (
+        ("fire_smoke_yolo11n.rv1126b.int8.rknn", "fire_smoke_v1", {}),
+        ("yolo8n_rawhead_int8.rknn", "parking_slots_v1", {"analyzers_json": json.dumps([{"name": "slot_coverage", "config": {"slots": [{"id": "s1", "polygon": [[0.1, 0.1], [0.4, 0.1], [0.4, 0.5], [0.1, 0.5]]}]}}])}),
+    ):
+        a_cli = VisionGenericApp()
+        a_cli._manifest = {"models": []}
+        a_cli._bind_class_names([], str(app_dir))
+        reg = ModelRegistry()
+        reg._register("model", _ModelHandle("model", str(models_dir / fname), a_cli, SimpleNamespace(infer=lambda x: [], release=lambda: None)), ("first",))
+        a_cli.models = reg
+        a_cli.setup({"profile": prof_name, **extra})
+        try:
+            assert a_cli._model_handle is reg[0]
+        finally:
+            a_cli.finish()
+    a_cli_bad = VisionGenericApp()
+    a_cli_bad._manifest = {"models": []}
+    a_cli_bad._bind_class_names([], str(app_dir))
+    reg_bad = ModelRegistry()
+    reg_bad._register("model", _ModelHandle("model", str(models_dir / "fire_smoke_yolo11n.rv1126b.int8.rknn"), a_cli_bad, SimpleNamespace(infer=lambda x: [], release=lambda: None)), ("first",))
+    a_cli_bad.models = reg_bad
+    with pytest.raises(ConfigError, match="conflicts with catalog digest"):
+        a_cli_bad.setup({"profile": "fire_smoke_v1", "model_sha256": "0" * 64})
 
 
 def test_multimodel_selection_and_fail_closed_security(tmp_path, monkeypatch):
