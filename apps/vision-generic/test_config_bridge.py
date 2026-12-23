@@ -14,11 +14,13 @@ if str(APP_DIR) not in sys.path:
 
 from config_bridge import (
     MODEL_CATALOG,
+    PROFILE_DEFAULT_MODEL,
     ConfigError,
     build_vb_config,
     is_valid_topic_segment,
     resolve_catalog_model_classes,
     resolve_safe_model_path,
+    resolve_safe_state_dir,
     validate_vb_config,
     verify_model_sha256,
     verify_profile_model_compatibility,
@@ -174,9 +176,26 @@ def test_edge_security_and_parking_config_and_compatibility():
         "profile": "parking_slots_v1", "site_id": "lot-a", "stream_id": "bay-1",
         "analyzers_json": slot_an,
     })
-    assert ps["tracker"]["enabled"] is False
+    assert ps["tracker"]["enabled"] is True  # m2: matches manifest.json default
+    assert PROFILE_DEFAULT_MODEL["vb_default"] == "models/yolov8n_zoo_int8.rv1126b.rknn"  # M11
+    # Verify effective manifest defaults match bridge behavior for parking_slots_v1.
+    from kit import config as kit_cfg
+    man = json.loads((APP_DIR / "manifest.json").read_text(encoding="utf-8"))
+    flat_man = kit_cfg.flatten_schema(man)
+    flat_man.update({"profile": "parking_slots_v1", "analyzers_json": slot_an})
+    assert build_vb_config(flat_man)["tracker"]["enabled"] is True
     assert ps["streams"][0]["options"]["analyzers"][0]["config"]["classes"] == [2, 3, 5, 7]
     verify_profile_model_compatibility(ps, coco_cls, ps["backend"]["model_path"])
+    # M8: per-slot vehicle filter disjoint from global classes_filter must fail closed.
+    disjoint_slot_an = json.dumps([{"name": "slot_coverage", "config": {
+        "slots": [{"id": "s1", "polygon": [[0.1, 0.1], [0.4, 0.1], [0.4, 0.5], [0.1, 0.5]], "classes": [7]}],
+    }}])
+    ps_disjoint = build_vb_config({
+        "profile": "parking_slots_v1", "site_id": "lot-a", "stream_id": "bay-1",
+        "classes_filter": "2", "analyzers_json": disjoint_slot_an,
+    })
+    with pytest.raises(ConfigError, match="slots\\[0\\]\\.classes.*disjoint"):
+        verify_profile_model_compatibility(ps_disjoint, coco_cls, ps_disjoint["backend"]["model_path"])
 
     # Fail-closed parking validations.
     for bad_cfg in (
@@ -256,3 +275,18 @@ def test_resolve_safe_model_path_and_catalog_lookup(tmp_path):
         str(outside), labels_override={"2": "car", "3": "motorcycle", "5": "bus", "7": "truck"},
     )
     assert custom_sha == "" and custom_cls[2] == "car" and custom_cls[7] == "truck"
+    with pytest.raises(ConfigError, match="non-empty labels_json"):
+        resolve_catalog_model_classes(str(outside), labels_override={})
+
+    # M1 + M10: state_dir containment and (site_id, stream_id) isolation.
+    appdata = tmp_path / "appdata"
+    good_state = resolve_safe_state_dir("", app_id="vision-generic", site_id="lot-a", stream_id="cam-0", appdata_dir=str(appdata))
+    assert good_state == str((appdata / "vision-generic" / "parking-state" / "lot-a" / "cam-0").resolve())
+    rel_state = resolve_safe_state_dir("custom-state", app_id="vision-generic", site_id="lot-a", stream_id="cam-0", appdata_dir=str(appdata))
+    assert rel_state == str((appdata / "vision-generic" / "custom-state" / "lot-a" / "cam-0").resolve())
+    esc_link = appdata / "vision-generic" / "esc-state"
+    esc_link.parent.mkdir(parents=True, exist_ok=True)
+    esc_link.symlink_to(tmp_path)
+    for bad_state in ("../outside", "/tmp/evil-state", "a\\b", "a\x00b", "esc-state"):
+        with pytest.raises(ConfigError):
+            resolve_safe_state_dir(bad_state, app_id="vision-generic", site_id="lot-a", stream_id="cam-0", appdata_dir=str(appdata))

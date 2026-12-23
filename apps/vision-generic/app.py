@@ -13,9 +13,11 @@ from config_bridge import (
     build_vb_config,
     resolve_catalog_model_classes,
     resolve_safe_model_path,
+    resolve_safe_state_dir,
     verify_model_sha256,
     verify_profile_model_compatibility,
 )
+from config_checks import parse_json_field
 from decoder import LetterboxGeom, decode_outputs, label_for
 from preview_server import FrameStore, cap_osd_payload, start_preview_server
 from profiles import build_profile
@@ -34,7 +36,7 @@ _FLAT_KEYS = (
     "site_id", "capacity", "initial_occupancy", "entry_direction", "unknown_after_s", "state_dir",
 )
 _RESTART_RAW_KEYS = (
-    "model_path", "analyzers_json", "vb_config_json", "window_size", "min_hits", "cooldown_s",
+    "model_path", "model_sha256", "analyzers_json", "vb_config_json", "window_size", "min_hits", "cooldown_s",
     "site_id", "capacity", "initial_occupancy", "entry_direction", "unknown_after_s", "state_dir",
 )
 
@@ -68,6 +70,9 @@ class VisionGenericApp(App):
         self._last_osd_ts, self._stream_state, self._stop, self._model_digest = -1e9, "reconnecting", False, ""
         self._restart_raw: dict[str, Any] = {}
         self._selected_model_classes: list[str] = []
+        self._selected_model_logical: str = ""
+        self._resolved_model_path: str = ""
+        self._model_handle: Any = None
         self._app_dir: str | None = None
         self._cfg_lock = threading.Lock()
         self._conf_override: float | None = None
@@ -123,11 +128,10 @@ class VisionGenericApp(App):
         ):
             setattr(self, k, v)
 
-    def _resolve_and_load_model(
+    def _prepare_model_selection(
         self, init_flat: dict[str, Any], vb_config: dict[str, Any], app_dir: str
-    ) -> tuple[str, list[str], str]:
-        from kit.app import _ModelHandle
-
+    ) -> tuple[str, str, list[str], str]:
+        """Validate model path, digest, labels, and compatibility before pipeline or NPU load."""
         profile = vb_config["app"]["options"]["output"]["profile"]
         raw_ov = init_flat.get("vb_config_json", "")
         has_vb_ov = bool(raw_ov) and (not isinstance(raw_ov, str) or bool(raw_ov.strip()))
@@ -135,71 +139,99 @@ class VisionGenericApp(App):
         cfg_mp = str(vb_config["backend"]["model_path"])
         if has_vb_ov and flat_mp and flat_mp != cfg_mp:
             raise ConfigError("model_path conflicts with vb_config_json backend.model_path")
+        flat_sha = str(init_flat.get("model_sha256", "") or "").strip().lower()
+        if flat_sha and (len(flat_sha) != 64 or any(c not in "0123456789abcdef" for c in flat_sha)):
+            raise ConfigError("model_sha256 must be empty or 64 hex chars")
+        cfg_sha = str(vb_config["backend"].get("model_sha256", "") or "").strip().lower()
+        if flat_sha and cfg_sha and flat_sha != cfg_sha:
+            raise ConfigError("model_sha256 conflicts with vb_config_json backend.model_sha256")
+        effective_sha = flat_sha or cfg_sha
         raw_model = cfg_mp if has_vb_ov else flat_mp
         logical_name = os.path.basename(raw_model or PROFILE_DEFAULT_MODEL.get(profile, ""))
         extra_roots = [os.environ.get("APPMGR_MODELS_DIR", "/userdata/local/models")]
         selected_path = resolve_safe_model_path(raw_model, profile=profile, app_dir=app_dir, extra_roots=extra_roots)
-        raw_lbl = init_flat.get("labels_json", "")
-        has_lbl = has_vb_ov or (bool(raw_lbl) and (not isinstance(raw_lbl, str) or bool(raw_lbl.strip())))
-        labels_ov = vb_config["app"]["options"].get("labels") if has_lbl else None
+        if has_vb_ov:
+            raw_lbl_dict = vb_config["app"]["options"].get("labels") or {}
+        else:
+            raw_lbl_dict = parse_json_field(init_flat.get("labels_json", ""), "labels_json", dict)
+        explicit_labels = raw_lbl_dict if raw_lbl_dict else None
         classes, catalog_sha = resolve_catalog_model_classes(
-            selected_path, logical_name=logical_name, labels_override=labels_ov, app_dir=app_dir,
+            selected_path, logical_name=logical_name, labels_override=explicit_labels, app_dir=app_dir,
         )
-        cfg_sha = str(vb_config["backend"].get("model_sha256", "") or "").strip().lower()
-        if cfg_sha and catalog_sha and cfg_sha != catalog_sha:
-            raise ConfigError(f"model_sha256 {cfg_sha} conflicts with catalog digest {catalog_sha} for {logical_name!r}")
-        digest = verify_model_sha256(selected_path, cfg_sha or catalog_sha)
-        vb_config["backend"]["model_path"] = selected_path
-        verify_profile_model_compatibility(vb_config, classes, selected_path)
-        self.models._register(
-            "det", _ModelHandle("det", selected_path, self, self._load_model(selected_path)),
-            ("detect", "model", "first"),
-        )
-        return selected_path, list(classes), digest
+        if effective_sha and catalog_sha and effective_sha != catalog_sha:
+            raise ConfigError(f"model_sha256 {effective_sha} conflicts with catalog digest {catalog_sha} for {logical_name!r}")
+        digest = verify_model_sha256(selected_path, effective_sha or catalog_sha)
+        verify_profile_model_compatibility(vb_config, classes, logical_name)
+        return selected_path, logical_name, list(classes), digest
 
     def setup(self, config: dict[str, Any]) -> None:
         super().setup(config)
         if not logging.getLogger().handlers:
             logging.basicConfig(level=logging.INFO, stream=sys.stdout)
         from kit import config as _cfg
+        from kit.app import _ModelHandle
         app_dir = (self._rt.get("app_dir") if self._rt else None) or self._app_dir or _cfg.app_dir_of(self)
         net_size = int(self._pre_size or self.input_size)
         self._restart_raw = {}
         init_flat = self._flat_config(config)
-        self._selected_model_classes = []
-        preloaded_path = self.models.det.path if len(self.models) else ""
-        self._vb_config = build_vb_config(init_flat, model_path=preloaded_path, input_size=net_size)
-        if len(self.models):
-            model_path = preloaded_path
-            verify_profile_model_compatibility(self._vb_config, self._declared_model_classes(), model_path)
-            self._model_digest = verify_model_sha256(model_path, self._vb_config["backend"]["model_sha256"]) if model_path else ""
+        self._selected_model_classes, self._selected_model_logical, self._resolved_model_path = [], "", ""
+        self._model_handle = None
+        has_preloaded = len(self.models) > 0
+        preloaded = self.models[0] if has_preloaded else None
+        preloaded_path = preloaded.path if preloaded is not None else ""
+        vb_config = build_vb_config(init_flat, model_path=preloaded_path, input_size=net_size)
+        out_opts = vb_config["app"]["options"]["output"]
+        profile_name = out_opts["profile"]
+        if has_preloaded:
+            model_path = logical_name = preloaded_path
+            verify_profile_model_compatibility(vb_config, self._declared_model_classes(), model_path)
+            digest = verify_model_sha256(model_path, vb_config["backend"]["model_sha256"]) if model_path else ""
+            classes: list[str] = []
         else:
-            model_path, self._selected_model_classes, self._model_digest = self._resolve_and_load_model(
-                init_flat, self._vb_config, app_dir,
+            model_path, logical_name, classes, digest = self._prepare_model_selection(init_flat, vb_config, app_dir)
+        if profile_name in ("parking_counting_v1", "parking_slots_v1"):
+            resolve_safe_state_dir(
+                str(out_opts.get("state_dir", "") or ""),
+                app_id=APP_ID, site_id=str(out_opts["site_id"]), stream_id=str(vb_config["streams"][0]["stream_id"]),
             )
-        self._stream_state, self._last_frame_mono = "reconnecting", None
-        self._frame_times.clear()
-        self._conf_override = None
-        self._persisted_conf = float(self._vb_config["backend"]["score_threshold"])
-        self._sync_from_vb_config(self._vb_config)
-        self._restart_raw = {k: init_flat.get(k) for k in _RESTART_RAW_KEYS}
-        out_opts = self._vb_config["app"]["options"]["output"]
-        self.model_frame = (
-            "hw"
-            if (out_opts["profile"] in ("esk_hub_v1", "esk_device_v1", "edge_security_v1") or int(out_opts["preview_port"]) > 0)
-            else "hw-direct"
-        )
-        self._pipeline = VbPipeline(self._vb_config)
-        self._profile = build_profile(
-            out_opts["profile"], vb_config=self._vb_config, frame_store=self._frame_store,
-            health_fn=self.health, fps_fn=self.measured_fps, stream_state_fn=self._current_stream_state,
-            on_set_conf=self._set_conf_threshold, model_id=_model_id(model_path, self._model_digest), app_version=APP_VERSION,
-        )
-        if (p_port := int(out_opts["preview_port"])) > 0:
-            self._preview_server = start_preview_server(
-                self._frame_store, self.stream_id, out_opts["preview_bind"], p_port,
-                debug_fn=self.health, auth_token=out_opts["preview_token"],
+        # Validate native pipeline config BEFORE invoking _load_model() so invalid analyzer rules fail closed.
+        pipe = VbPipeline(vb_config)
+        try:
+            if has_preloaded:
+                handle = preloaded
+            else:
+                handle = _ModelHandle("det", model_path, self, self._load_model(model_path))
+                self.models._register("det", handle, ("detect", "model", "first"))
+            self._vb_config = vb_config
+            self._selected_model_classes, self._selected_model_logical = classes, logical_name
+            self._resolved_model_path, self._model_digest, self._model_handle = model_path, digest, handle
+            self._stream_state, self._last_frame_mono = "reconnecting", None
+            self._frame_times.clear()
+            self._conf_override = None
+            self._persisted_conf = float(self._vb_config["backend"]["score_threshold"])
+            self._sync_from_vb_config(self._vb_config)
+            self._restart_raw = {k: init_flat.get(k) for k in _RESTART_RAW_KEYS}
+            self.model_frame = (
+                "hw"
+                if (profile_name in ("esk_hub_v1", "esk_device_v1", "edge_security_v1") or int(out_opts["preview_port"]) > 0)
+                else "hw-direct"
             )
+            self._pipeline = pipe
+            self._profile = build_profile(
+                profile_name, vb_config=self._vb_config, frame_store=self._frame_store,
+                health_fn=self.health, fps_fn=self.measured_fps, stream_state_fn=self._current_stream_state,
+                last_frame_mono_fn=lambda: self._last_frame_mono,
+                on_set_conf=self._set_conf_threshold, model_id=_model_id(model_path, self._model_digest), app_version=APP_VERSION,
+            )
+            if (p_port := int(out_opts["preview_port"])) > 0:
+                self._preview_server = start_preview_server(
+                    self._frame_store, self.stream_id, out_opts["preview_bind"], p_port,
+                    debug_fn=self.health, auth_token=out_opts["preview_token"],
+                )
+        except Exception:
+            self._pipeline = None
+            pipe.close()
+            raise
 
     def _current_stream_state(self) -> str:
         if self._stream_state == "stopped":
@@ -330,7 +362,7 @@ class VisionGenericApp(App):
                 if not conf_explicit:
                     flat["confidence"] = self._persisted_conf
                 candidate = build_vb_config(flat, model_path=model_path, input_size=net_size)
-                verify_profile_model_compatibility(candidate, self._declared_model_classes(), model_path)
+                verify_profile_model_compatibility(candidate, self._declared_model_classes(), self._selected_model_logical or model_path)
                 self._check_restart_only_unchanged(flat, candidate)
                 raw_conf = float(candidate["backend"]["score_threshold"])
                 next_persisted, next_override = self._persisted_conf, self._conf_override
@@ -380,7 +412,8 @@ class VisionGenericApp(App):
             self._frame_store.put(frame.data)
         inp = self.pre(frame).data
         t_inf0 = time.perf_counter()
-        outputs = self.models.det.infer(inp)
+        handle = self._model_handle if self._model_handle is not None else self.models[0]
+        outputs = handle.infer(inp)
         infer_ms = (time.perf_counter() - t_inf0) * 1000.0
         net_size = int(self._pre_size or self.input_size)
         geom = LetterboxGeom.fit(frame.w, frame.h, net_size, net_size, align=0)

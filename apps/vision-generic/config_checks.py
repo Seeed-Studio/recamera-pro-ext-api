@@ -29,7 +29,7 @@ PROFILE_DEFAULT_MODEL: dict[str, str] = {
     "fire_smoke_v1": "models/fire_smoke_yolo11n.rv1126b.int8.rknn",
     "parking_counting_v1": "models/yolo8n_rawhead_int8.rknn",
     "parking_slots_v1": "models/yolo8n_rawhead_int8.rknn",
-    "vb_default": "models/yolo8n_rawhead_int8.rknn",
+    "vb_default": "models/yolov8n_zoo_int8.rv1126b.rknn",
 }
 MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "yolov8n_zoo_int8.rv1126b.rknn": {
@@ -172,6 +172,40 @@ def resolve_safe_model_path(
     raise ConfigError(f"selected model file missing: {rel!r}")
 
 
+def resolve_safe_state_dir(
+    raw_dir: str, *, app_id: str, site_id: str, stream_id: str, appdata_dir: str | None = None
+) -> str:
+    """Resolve parking persistence dir strictly inside <appdata_root>/<app_id>."""
+    if not _PARKING_ID_RE.fullmatch(site_id) or not _PARKING_ID_RE.fullmatch(stream_id):
+        raise ConfigError(f"invalid parking identity for state_dir: site={site_id!r}, stream={stream_id!r}")
+    if not isinstance(raw_dir, str) or "\x00" in raw_dir or "\\" in raw_dir:
+        raise ConfigError(f"invalid state_dir: {raw_dir!r}")
+    from kit import config as _cfg
+    base = os.path.join(appdata_dir if appdata_dir is not None else _cfg.appdata_root(), app_id)
+    real_base = os.path.realpath(base)
+    cleaned = raw_dir.strip()
+    if cleaned and ".." in cleaned.split("/"):
+        raise ConfigError(f"state_dir traversal rejected: {raw_dir!r}")
+    if not cleaned:
+        target = os.path.join(real_base, "parking-state", site_id, stream_id)
+    else:
+        root_cand = cleaned if os.path.isabs(cleaned) else os.path.join(real_base, cleaned)
+        real_cand = os.path.realpath(root_cand)
+        try:
+            if os.path.commonpath([real_base, real_cand]) != real_base:
+                raise ConfigError(f"state_dir escapes appdata root: {raw_dir!r}")
+        except ValueError as exc:
+            raise ConfigError(f"state_dir escapes appdata root: {raw_dir!r}") from exc
+        target = os.path.join(real_cand, site_id, stream_id)
+    real_target = os.path.realpath(target)
+    try:
+        if os.path.commonpath([real_base, real_target]) != real_base or real_target == real_base:
+            raise ConfigError(f"state_dir escapes appdata root: {raw_dir!r}")
+    except ValueError as exc:
+        raise ConfigError(f"state_dir escapes appdata root: {raw_dir!r}") from exc
+    return real_target
+
+
 def resolve_catalog_model_classes(
     model_path: str,
     *,
@@ -189,15 +223,21 @@ def resolve_catalog_model_classes(
         if resolved is None:
             raise ConfigError(f"could not resolve catalog classes for {name!r}")
         return list(resolved), str(entry.get("sha256", "")).lower()
-    if labels_override:
-        max_idx = max(int(k) for k in labels_override)
-        if max_idx > 1024:
-            raise ConfigError("labels_json class index exceeds 1024")
-        classes = [""] * (max_idx + 1)
+    if isinstance(labels_override, Mapping) and len(labels_override) > 0:
+        validated: dict[int, str] = {}
         for k, v in labels_override.items():
-            classes[int(k)] = str(v)
+            ks = str(k)
+            if not _ASCII_UINT_RE.fullmatch(ks) or not isinstance(v, str) or not v.strip():
+                raise ConfigError(f"labels_json: invalid entry {k!r}: {v!r}")
+            idx = int(ks)
+            if idx > 1024:
+                raise ConfigError("labels_json class index exceeds 1024")
+            validated[idx] = v.strip()
+        classes = [""] * (max(validated) + 1)
+        for idx, lbl in validated.items():
+            classes[idx] = lbl
         return classes, ""
-    raise ConfigError(f"unknown model {name!r}; declare labels_json or use a catalog model")
+    raise ConfigError(f"unknown model {name!r}; declare non-empty labels_json or use a catalog model")
 
 
 def _check_parking_classes(cls_list: Any, label: str) -> None:
@@ -249,13 +289,20 @@ def verify_profile_model_compatibility(
             raise ConfigError(f"{profile} requires exactly one {an_name} analyzer, got {len(matches)}")
         an_cfg = matches[0]["config"]
         _check_parking_classes(an_cfg.get("classes"), f"{profile} {an_name}.classes")
-        if profile == "parking_slots_v1":
-            for si, slot in enumerate(an_cfg.get("slots") or ()):
-                if isinstance(slot, dict) and slot.get("classes") is not None:
-                    _check_parking_classes(slot["classes"], f"{profile} slot_coverage.slots[{si}].classes")
         cf = vb_config["streams"][0]["options"].get("classes_filter") or []
         if cf and not set(cf).intersection(an_cfg["classes"]):
             raise ConfigError(f"{profile} {an_name}.classes={an_cfg['classes']!r} is disjoint from classes_filter={cf!r}")
+        if profile == "parking_slots_v1":
+            for si, slot in enumerate(an_cfg.get("slots") or ()):
+                if isinstance(slot, dict):
+                    has_slot_cls = slot.get("classes") is not None
+                    if has_slot_cls:
+                        _check_parking_classes(slot["classes"], f"{profile} slot_coverage.slots[{si}].classes")
+                    eff_cls = slot["classes"] if has_slot_cls else an_cfg["classes"]
+                    if cf and not set(cf).intersection(eff_cls):
+                        raise ConfigError(
+                            f"{profile} slot_coverage.slots[{si}].classes={eff_cls!r} is disjoint from classes_filter={cf!r}"
+                        )
     if profile == "esk_device_v1":
         allowed_lc = {
             "lines", "band", "segment_margin", "min_travel",

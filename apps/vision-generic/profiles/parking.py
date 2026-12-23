@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from config_checks import VEHICLE_CLASS_MAP
+from config_checks import ConfigError, VEHICLE_CLASS_MAP, resolve_safe_state_dir
 
 from .base import BoundedMqttPublisher, FrameContext, OutputProfile, now_ms
 
@@ -20,11 +20,18 @@ OCCUPANCY_SCHEMA = "parking.occupancy/1"
 SLOTS_SCHEMA = "parking.slots/1"
 HARD_MAX_FACTOR = 2
 _SEQ_RESERVE = 64
+_APP_ID = "vision-generic"
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+def _atomic_write_json(path: Path, data: dict[str, Any], *, root: Path) -> None:
+    if path.is_symlink() or os.path.commonpath([str(root), os.path.realpath(path)]) != str(root):
+        raise ConfigError(f"refusing to write outside state root: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.commonpath([str(root), os.path.realpath(path.parent)]) != str(root):
+        raise ConfigError(f"state parent escaped root: {path.parent}")
     tmp = path.with_suffix(path.suffix + ".tmp")
+    if tmp.is_symlink():
+        raise ConfigError(f"refusing to overwrite symlink: {tmp}")
     raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     with open(tmp, "wb") as fh:
         fh.write(raw)
@@ -33,26 +40,37 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-class _SeqAllocator:
-    """Monotonic per-camera seq allocator with optional atomic high-water persistence."""
+def _read_state_json(path: Path, *, root: Path, site_id: str, camera_id: str) -> dict[str, Any] | None:
+    if path.is_symlink():
+        raise ConfigError(f"state file may not be a symlink: {path}")
+    real_p = os.path.realpath(path)
+    if os.path.commonpath([str(root), real_p]) != str(root):
+        raise ConfigError(f"state file escapes root: {path}")
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ConfigError(f"failed to read state file {path}: {exc}") from exc
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise ConfigError(f"corrupt JSON in state file {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"state file {path} must contain a JSON object")
+    if data.get("site_id") != site_id or data.get("camera_id") != camera_id:
+        raise ConfigError(
+            f"state file {path} identity mismatch: expected ({site_id!r}, {camera_id!r}), "
+            f"got ({data.get('site_id')!r}, {data.get('camera_id')!r})"
+        )
+    return data
 
-    def __init__(self, state_dir: Path | None) -> None:
-        self._path = None if state_dir is None else state_dir / "seq.json"
-        self._seq = self._reserved = 0
-        if self._path is not None:
-            try:
-                loaded = json.loads(self._path.read_text(encoding="utf-8"))
-                self._seq = self._reserved = max(0, int(loaded.get("reserved", 0)))
-            except (OSError, ValueError, TypeError):
-                self._seq = self._reserved = 0
 
-    def next(self) -> int:
-        if self._path is not None and self._seq >= self._reserved:
-            self._reserved += _SEQ_RESERVE
-            _atomic_write_json(self._path, {"reserved": self._reserved})
-        val = self._seq
-        self._seq += 1
-        return val
+def _require_nonneg_int(data: Mapping[str, Any], key: str, path: Path) -> int:
+    val = data.get(key)
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ConfigError(f"state file {path} field {key!r} must be a non-negative integer, got {val!r}")
+    return val
 
 
 def _make_envelope(schema: str, site_id: str, camera_id: str, ts_ms: int, seq: int) -> dict[str, Any]:
@@ -67,9 +85,44 @@ def _make_envelope(schema: str, site_id: str, camera_id: str, ts_ms: int, seq: i
     }
 
 
-def _resolve_state_dir(out_opts: Mapping[str, Any], stream_id: str) -> Path | None:
-    raw = str(out_opts.get("state_dir", "") or "").strip()
-    return None if not raw else Path(raw) / stream_id
+def _open_state_dir(out_opts: Mapping[str, Any], site_id: str, stream_id: str) -> Path:
+    resolved = Path(resolve_safe_state_dir(
+        str(out_opts.get("state_dir", "") or ""),
+        app_id=_APP_ID, site_id=site_id, stream_id=stream_id,
+    ))
+    try:
+        resolved.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ConfigError(f"cannot create parking state dir {resolved}: {exc}") from exc
+    return resolved
+
+
+class _SeqAllocator:
+    """Persistent monotonic per-(site, camera) seq allocator with atomic reservation."""
+
+    def __init__(self, state_dir: Path, site_id: str, camera_id: str) -> None:
+        self._root = state_dir
+        self._path = state_dir / "seq.json"
+        self._site_id = site_id
+        self._camera_id = camera_id
+        self._seq = self._reserved = 0
+        loaded = _read_state_json(self._path, root=state_dir, site_id=site_id, camera_id=camera_id)
+        if loaded is not None:
+            reserved = _require_nonneg_int(loaded, "reserved", self._path)
+            self._seq = self._reserved = reserved
+
+    def next(self) -> int:
+        if self._seq >= self._reserved:
+            proposed = self._reserved + _SEQ_RESERVE
+            _atomic_write_json(
+                self._path,
+                {"site_id": self._site_id, "camera_id": self._camera_id, "reserved": proposed},
+                root=self._root,
+            )
+            self._reserved = proposed
+        val = self._seq
+        self._seq += 1
+        return val
 
 
 class ParkingCountingV1Profile(OutputProfile):
@@ -93,8 +146,8 @@ class ParkingCountingV1Profile(OutputProfile):
         self.capacity = max(0, int(out_opts.get("capacity", 50)))
         self.entry_direction = str(out_opts.get("entry_direction", "forward"))
         self._today_fn = today_fn or (lambda: datetime.date.today().isoformat())
-        self._state_dir = _resolve_state_dir(out_opts, self.stream_id)
-        self._seq = _SeqAllocator(self._state_dir)
+        self._state_dir = _open_state_dir(out_opts, self.site_id, self.stream_id)
+        self._seq = _SeqAllocator(self._state_dir, self.site_id, self.stream_id)
         self._lock = threading.Lock()
         self.occupancy = max(0, min(int(out_opts.get("initial_occupancy", 0)), self.capacity * HARD_MAX_FACTOR))
         self.in_today = self.out_today = 0
@@ -110,28 +163,34 @@ class ParkingCountingV1Profile(OutputProfile):
             username=str(mqtt.get("username", "")), password=str(mqtt.get("password", "")),
             client_id=f"park-cnt-{self.device_id}-{self.stream_id}",
             keepalive=int(mqtt.get("keepalive_s", 30)),
-            on_connect=lambda _c: self._publish_occupancy("boot", now_ms(), coalesced=True),
+            on_connect=lambda _c: self._publish_occupancy("boot", now_ms()),
             client_factory=client_factory,
         )
 
     def _load_occupancy(self) -> None:
-        if self._state_dir is None:
+        path = self._state_dir / "occupancy.json"
+        data = _read_state_json(path, root=self._state_dir, site_id=self.site_id, camera_id=self.stream_id)
+        if data is None:
             return
+        occ = _require_nonneg_int(data, "occupancy", path)
+        in_td = _require_nonneg_int(data, "in_today", path)
+        out_td = _require_nonneg_int(data, "out_today", path)
+        day = data.get("day")
+        if not isinstance(day, str):
+            raise ConfigError(f"state file {path} field 'day' must be an ISO date string")
         try:
-            data = json.loads((self._state_dir / "occupancy.json").read_text(encoding="utf-8"))
-            self.occupancy = max(0, min(int(data["occupancy"]), self.capacity * HARD_MAX_FACTOR))
-            self.in_today = max(0, int(data.get("in_today", 0)))
-            self.out_today = max(0, int(data.get("out_today", 0)))
-            self.day = str(data.get("day") or self.day)
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+            datetime.date.fromisoformat(day)
+        except ValueError as exc:
+            raise ConfigError(f"state file {path} field 'day' is not ISO date: {day!r}") from exc
+        self.occupancy = min(occ, self.capacity * HARD_MAX_FACTOR)
+        self.in_today, self.out_today, self.day = in_td, out_td, day
 
     def _persist_occupancy(self) -> None:
-        if self._state_dir is not None:
-            _atomic_write_json(self._state_dir / "occupancy.json", {
-                "occupancy": self.occupancy, "in_today": self.in_today,
-                "out_today": self.out_today, "day": self.day,
-            })
+        _atomic_write_json(self._state_dir / "occupancy.json", {
+            "site_id": self.site_id, "camera_id": self.stream_id,
+            "occupancy": self.occupancy, "in_today": self.in_today,
+            "out_today": self.out_today, "day": self.day,
+        }, root=self._state_dir)
 
     def _maybe_rollover(self, *, persist: bool = True) -> bool:
         today = self._today_fn()
@@ -153,43 +212,48 @@ class ParkingCountingV1Profile(OutputProfile):
             "reason": reason,
         }
 
-    def _publish_occupancy(self, reason: str, ts_ms: int, *, coalesced: bool = False) -> dict[str, Any]:
+    def _publish_occupancy(self, reason: str, ts_ms: int) -> dict[str, Any]:
+        # Allocate seq and enqueue FIFO under self._lock so publish order stays monotonic.
         with self._lock:
             payload = self._occupancy_payload(reason, ts_ms)
-        if coalesced:
-            self.mqtt.publish_status_latest(self.topic_occupancy, payload, qos=1, retain=True)
-        else:
-            self.mqtt.publish(self.topic_occupancy, payload, qos=1, retain=True)
+            self.mqtt.publish(self.topic_occupancy, payload, qos=1, retain=True, queue_offline=True)
         return payload
 
     def connect(self) -> None:
         self.mqtt.connect()
 
+    def publish_status_if_due(self) -> None:
+        with self._lock:
+            if not self._maybe_rollover():
+                return
+            payload = self._occupancy_payload("daily_rollover", now_ms())
+            self.mqtt.publish(self.topic_occupancy, payload, qos=1, retain=True, queue_offline=True)
+
     def emit_frame(self, ctx: FrameContext) -> list[tuple[str, dict[str, Any]]]:
         emitted: list[tuple[str, dict[str, Any]]] = []
-        rollover_msg: dict[str, Any] | None = None
         with self._lock:
             if self._maybe_rollover():
                 rollover_msg = self._occupancy_payload("daily_rollover", ctx.wall_ms)
-        if rollover_msg is not None:
-            emitted.append((self.topic_occupancy, rollover_msg))
-            self.mqtt.publish(self.topic_occupancy, rollover_msg, qos=1, retain=True)
-        for ev in ctx.events:
-            if str(ev.get("type", "")) != "line_cross":
-                continue
-            fields = ev.get("fields") or {}
-            raw_dir = str(fields.get("direction", ""))
-            if raw_dir not in ("forward", "backward"):
-                continue
-            cid = fields.get("class_id")
-            if isinstance(cid, bool) or not isinstance(cid, int) or cid not in VEHICLE_CLASS_MAP:
-                continue
-            vcls = VEHICLE_CLASS_MAP[cid]
-            direction = "in" if raw_dir == self.entry_direction else "out"
-            raw_conf = fields.get("score", 0.0)
-            conf = float(raw_conf) if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool) else 0.0
-            conf = max(0.0, min(1.0, conf)) if math.isfinite(conf) else 0.0
-            with self._lock:
+                self.mqtt.publish(self.topic_occupancy, rollover_msg, qos=1, retain=True, queue_offline=True)
+                emitted.append((self.topic_occupancy, rollover_msg))
+            for ev in ctx.events:
+                if str(ev.get("type", "")) != "line_cross":
+                    continue
+                fields = ev.get("fields") or {}
+                raw_dir = str(fields.get("direction", ""))
+                if raw_dir not in ("forward", "backward"):
+                    continue
+                cid = fields.get("class_id")
+                if isinstance(cid, bool) or not isinstance(cid, int) or cid not in VEHICLE_CLASS_MAP:
+                    continue
+                vcls = VEHICLE_CLASS_MAP[cid]
+                direction = "in" if raw_dir == self.entry_direction else "out"
+                raw_conf = fields.get("score", 0.0)
+                conf = float(raw_conf) if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool) else 0.0
+                conf = max(0.0, min(1.0, conf)) if math.isfinite(conf) else 0.0
+                # Reserve sequence numbers before mutating occupancy/disk so write failure leaves state intact.
+                cross_seq = self._seq.next()
+                occ_seq = self._seq.next()
                 self._maybe_rollover()
                 self.occupancy = max(0, min(self.occupancy + (1 if direction == "in" else -1), self.capacity * HARD_MAX_FACTOR))
                 if direction == "in":
@@ -199,7 +263,7 @@ class ParkingCountingV1Profile(OutputProfile):
                 self._persist_occupancy()
                 free_after = max(self.capacity - self.occupancy, 0)
                 cross_msg = {
-                    **_make_envelope(CROSSING_SCHEMA, self.site_id, self.stream_id, ctx.wall_ms, self._seq.next()),
+                    **_make_envelope(CROSSING_SCHEMA, self.site_id, self.stream_id, ctx.wall_ms, cross_seq),
                     "direction": direction,
                     "track_id": max(0, int(ev.get("track_id", 0))),
                     "vehicle_class": vcls,
@@ -207,10 +271,18 @@ class ParkingCountingV1Profile(OutputProfile):
                     "occupancy_after": self.occupancy,
                     "free_after": free_after,
                 }
-                occ_msg = self._occupancy_payload("crossing", ctx.wall_ms)
-            self.mqtt.publish(self.topic_crossing, cross_msg, qos=1, retain=False)
-            self.mqtt.publish(self.topic_occupancy, occ_msg, qos=1, retain=True)
-            emitted.extend(((self.topic_crossing, cross_msg), (self.topic_occupancy, occ_msg)))
+                occ_msg = {
+                    **_make_envelope(OCCUPANCY_SCHEMA, self.site_id, self.stream_id, ctx.wall_ms, occ_seq),
+                    "occupancy": self.occupancy,
+                    "capacity": self.capacity,
+                    "free": free_after,
+                    "in_today": self.in_today,
+                    "out_today": self.out_today,
+                    "reason": "crossing",
+                }
+                self.mqtt.publish(self.topic_crossing, cross_msg, qos=1, retain=False, queue_offline=True)
+                self.mqtt.publish(self.topic_occupancy, occ_msg, qos=1, retain=True, queue_offline=True)
+                emitted.extend(((self.topic_crossing, cross_msg), (self.topic_occupancy, occ_msg)))
         return emitted
 
     def shutdown(self) -> None:
@@ -228,6 +300,7 @@ class ParkingSlotsV1Profile(OutputProfile):
         *,
         vb_config: Mapping[str, Any],
         stream_state_fn: Callable[[], str] | None = None,
+        last_frame_mono_fn: Callable[[], float | None] | None = None,
         client_factory=None,
         **_: Any,
     ) -> None:
@@ -237,8 +310,12 @@ class ParkingSlotsV1Profile(OutputProfile):
         self.stream_id = str(vb_config["streams"][0]["stream_id"])
         self.site_id = str(out_opts.get("site_id", "default-site"))
         self.unknown_after_s = max(0.5, float(out_opts.get("unknown_after_s", 10.0)))
-        self.stream_state_fn = stream_state_fn or (lambda: "running")
-        self._seq = _SeqAllocator(_resolve_state_dir(out_opts, self.stream_id))
+        self.stream_state_fn = stream_state_fn
+        self._last_frame_mono_fn = last_frame_mono_fn
+        self._started_mono = time.monotonic()
+        self._last_emitted_mono: float | None = None
+        state_dir = _open_state_dir(out_opts, self.site_id, self.stream_id)
+        self._seq = _SeqAllocator(state_dir, self.site_id, self.stream_id)
         self._lock = threading.Lock()
         self._down_since: float | None = None
         self._stream_ok = True
@@ -258,7 +335,7 @@ class ParkingSlotsV1Profile(OutputProfile):
             username=str(mqtt.get("username", "")), password=str(mqtt.get("password", "")),
             client_id=f"park-slt-{self.device_id}-{self.stream_id}",
             keepalive=int(mqtt.get("keepalive_s", 30)),
-            on_connect=lambda _c: self._publish_slots_snapshot([], coalesced=True),
+            on_connect=lambda _c: self._publish_slots_snapshot([]),
             client_factory=client_factory,
         )
 
@@ -277,52 +354,63 @@ class ParkingSlotsV1Profile(OutputProfile):
             "stream_ok": self._stream_ok,
         }
 
-    def _publish_slots_snapshot(self, changed: list[str], *, coalesced: bool = False) -> dict[str, Any]:
+    def _publish_slots_snapshot(self, changed: list[str]) -> dict[str, Any]:
+        # Allocate seq and enqueue FIFO under self._lock so publish order stays monotonic.
         with self._lock:
             payload = self._slots_payload(changed, now_ms())
-        if coalesced:
-            self.mqtt.publish_status_latest(self.topic_slots, payload, qos=1, retain=True)
-        else:
-            self.mqtt.publish(self.topic_slots, payload, qos=1, retain=True)
+            self.mqtt.publish(self.topic_slots, payload, qos=1, retain=True, queue_offline=True)
         return payload
+
+    def _recover_locked(self) -> bool:
+        if self._stream_ok:
+            return False
+        self._stream_ok = True
+        if self._saved_states is not None:
+            self._slots = {k: dict(v) for k, v in self._saved_states.items()}
+            self._saved_states = None
+        return True
+
+    def _is_stale(self, mono: float) -> bool:
+        if self.stream_state_fn is not None and self.stream_state_fn() == "stopped":
+            return True
+        if self._last_frame_mono_fn is not None:
+            last = self._last_frame_mono_fn()
+            ref = self._started_mono if last is None else last
+            return (mono - ref) >= self.unknown_after_s
+        if self.stream_state_fn is not None and self.stream_state_fn() != "running":
+            if self._down_since is None:
+                self._down_since = mono
+            return (mono - self._down_since) >= self.unknown_after_s
+        self._down_since = None
+        return False
 
     def connect(self) -> None:
         self.mqtt.connect()
 
     def publish_status_if_due(self) -> None:
-        state = self.stream_state_fn()
         mono = time.monotonic()
-        publish_msg: dict[str, Any] | None = None
         with self._lock:
-            if state == "running":
-                self._down_since = None
-                if not self._stream_ok:
-                    self._stream_ok = True
-                    if self._saved_states is not None:
-                        self._slots = {k: dict(v) for k, v in self._saved_states.items()}
-                        self._saved_states = None
-                    publish_msg = self._slots_payload([], now_ms())
-            else:
-                if self._down_since is None:
-                    self._down_since = mono
-                elif self._stream_ok and (mono - self._down_since) >= self.unknown_after_s:
-                    self._saved_states = {k: dict(v) for k, v in self._slots.items()}
-                    ts = now_ms()
-                    changed = [k for k, v in self._slots.items() if v["state"] != "unknown"]
-                    for v in self._slots.values():
-                        v["state"], v["since"], v["cover"] = "unknown", ts, 0.0
-                    self._stream_ok = False
-                    publish_msg = self._slots_payload(changed, ts)
-        if publish_msg is not None:
-            self.mqtt.publish(self.topic_slots, publish_msg, qos=1, retain=True)
+            stale = self._is_stale(mono)
+            if not stale:
+                if self._recover_locked():
+                    payload = self._slots_payload([], now_ms())
+                    self.mqtt.publish(self.topic_slots, payload, qos=1, retain=True, queue_offline=True)
+            elif self._stream_ok:
+                self._saved_states = {k: dict(v) for k, v in self._slots.items()}
+                ts = now_ms()
+                changed = [k for k, v in self._slots.items() if v["state"] != "unknown"]
+                for v in self._slots.values():
+                    v["state"], v["since"], v["cover"] = "unknown", ts, 0.0
+                self._stream_ok = False
+                payload = self._slots_payload(changed, ts)
+                self.mqtt.publish(self.topic_slots, payload, qos=1, retain=True, queue_offline=True)
 
     def emit_frame(self, ctx: FrameContext) -> list[tuple[str, dict[str, Any]]]:
         changed: list[str] = []
         with self._lock:
             self._down_since = None
-            if not self._stream_ok:
-                self._stream_ok = True
-                self._saved_states = None
+            self._last_emitted_mono = ctx.t_mono_s
+            recovered = self._recover_locked()
             for ev in ctx.events:
                 if str(ev.get("type", "")) != "slot_change":
                     continue
@@ -337,10 +425,10 @@ class ParkingSlotsV1Profile(OutputProfile):
                 self._slots[sid] = {"id": sid, "state": st, "since": max(0, int(ctx.wall_ms)), "cover": round(cover, 4)}
                 if sid not in changed:
                     changed.append(sid)
-            if not changed:
+            if not changed and not recovered:
                 return []
             payload = self._slots_payload(changed, ctx.wall_ms)
-        self.mqtt.publish(self.topic_slots, payload, qos=1, retain=True)
+            self.mqtt.publish(self.topic_slots, payload, qos=1, retain=True, queue_offline=True)
         return [(self.topic_slots, payload)]
 
     def shutdown(self) -> None:

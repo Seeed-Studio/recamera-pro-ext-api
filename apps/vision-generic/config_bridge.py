@@ -19,6 +19,7 @@ from config_checks import (
     parse_labels,
     resolve_catalog_model_classes,
     resolve_safe_model_path,
+    resolve_safe_state_dir,
     validate_topic_root,
     verify_model_sha256,
     verify_profile_model_compatibility,
@@ -47,7 +48,7 @@ __all__ = [
     "ALL_PROFILES", "ConfigError", "MODEL_CATALOG", "PROFILE_DEFAULT_MODEL",
     "RESERVED_PROFILES", "SUPPORTED_PROFILES", "VB_SCHEMA", "VEHICLE_CLASS_IDS",
     "VEHICLE_CLASS_MAP", "build_vb_config", "is_valid_topic_segment",
-    "resolve_catalog_model_classes", "resolve_safe_model_path",
+    "resolve_catalog_model_classes", "resolve_safe_model_path", "resolve_safe_state_dir",
     "validate_vb_config", "verify_model_sha256", "verify_profile_model_compatibility",
 ]
 
@@ -214,7 +215,7 @@ def build_vb_config(flat: Mapping[str, Any], *, model_path: str = "", input_size
             "score_threshold": conf, "nms_threshold": iou,
         },
         "tracker": {
-            "enabled": bool(flat.get("tracker_enabled", profile not in ("fire_smoke_v1", "parking_slots_v1"))),
+            "enabled": bool(flat.get("tracker_enabled", profile != "fire_smoke_v1")),
             "iou_threshold": check_num(flat.get("track_iou", 0.2), "track_iou", 0.0, 1.0),
             "max_lost_s": check_num(flat.get("track_max_lost", 0.75), "track_max_lost", 0.0),
             "min_hits": 1, "class_aware": True, "anchor": "center",
