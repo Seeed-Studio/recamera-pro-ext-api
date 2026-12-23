@@ -471,6 +471,18 @@ def test_multimodel_selection_and_fail_closed_portable(tmp_path, monkeypatch):
             config={"profile": "edge_security_v1", "capacity": "bad"},
         )
     assert loads == []
+    # R4-M1: combined --model + vb_config_json with traversal in backend.model_path fails BEFORE _load_model.
+    bad_mp_ov = json.loads(json.dumps(vb_ov))
+    bad_mp_ov["backend"]["model_path"] = "../yolov8n_zoo_int8.rv1126b.rknn"
+    loads.clear()
+    with pytest.raises(ConfigError, match="traversal"):
+        _new_app().start(
+            model_path="models/yolov8n_zoo_int8.rv1126b.rknn",
+            app_dir=str(app_dir),
+            manifest={"id": "vision-generic", "models": []},
+            config={"vb_config_json": json.dumps(bad_mp_ov)},
+        )
+    assert loads == []
 
     # R2-m1: KeyboardInterrupt during _load_model closes native pipeline unconditionally.
     pipe_calls.clear()

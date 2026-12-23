@@ -186,13 +186,26 @@ class VisionGenericApp(App):
                 )
         else:
             cli_mp = self._cli_model_path.strip()
-            if cli_mp and flat_mp and cli_mp != flat_mp:
-                raise ConfigError(f"--model {cli_mp!r} conflicts with model_path {flat_mp!r}")
-            if cli_mp and has_vb_ov and os.path.basename(cli_mp) != os.path.basename(cfg_mp):
-                raise ConfigError(f"--model {cli_mp!r} conflicts with vb_config_json backend.model_path {cfg_mp!r}")
-            raw_model = cli_mp or (cfg_mp if has_vb_ov else flat_mp)
+            explicit_specs: list[tuple[str, str]] = []
+            if cli_mp:
+                explicit_specs.append(("--model", cli_mp))
+            if flat_mp:
+                explicit_specs.append(("model_path", flat_mp))
+            if has_vb_ov:
+                explicit_specs.append(("vb_config_json backend.model_path", cfg_mp))
+            if explicit_specs:
+                resolved_pairs = [
+                    (label, raw, resolve_safe_model_path(raw, profile=profile, app_dir=app_dir, extra_roots=extra_roots))
+                    for label, raw in explicit_specs
+                ]
+                first_label, raw_model, selected_path = resolved_pairs[0]
+                for other_label, other_raw, other_path in resolved_pairs[1:]:
+                    if other_path != selected_path:
+                        raise ConfigError(f"{first_label} {raw_model!r} conflicts with {other_label} {other_raw!r}")
+            else:
+                raw_model = ""
+                selected_path = resolve_safe_model_path("", profile=profile, app_dir=app_dir, extra_roots=extra_roots)
             logical_name = os.path.basename(raw_model or PROFILE_DEFAULT_MODEL.get(profile, ""))
-            selected_path = resolve_safe_model_path(raw_model, profile=profile, app_dir=app_dir, extra_roots=extra_roots)
             classes, catalog_sha = resolve_catalog_model_classes(
                 selected_path, logical_name=logical_name, labels_override=explicit_labels, app_dir=app_dir,
             )

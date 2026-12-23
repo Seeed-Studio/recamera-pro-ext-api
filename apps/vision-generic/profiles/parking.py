@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import collections
 import datetime
+import errno
 import json
 import math
 import os
@@ -210,7 +211,8 @@ class ParkingCountingV1Profile(OutputProfile):
         self._state_dir = _open_state_dir(out_opts, self.site_id, self.stream_id)
         self._seq = _SeqAllocator(self._state_dir, self.site_id, self.stream_id)
         self._lock = threading.Lock()
-        self._pending: collections.deque[tuple[int, dict[str, Any]]] = collections.deque(maxlen=_MAX_PENDING_EVENTS)
+        self._pending: collections.deque[tuple[int, str, dict[str, Any]]] = collections.deque()
+        self.pending_overflow_count = 0
         self.occupancy = max(0, min(int(out_opts.get("initial_occupancy", 0)), self.capacity * HARD_MAX_FACTOR))
         self.in_today = self.out_today = 0
         self.day = self._today_fn()
@@ -260,9 +262,9 @@ class ParkingCountingV1Profile(OutputProfile):
             "reason": reason,
         }
 
-    def _rollover_locked(self, ts_ms: int) -> dict[str, Any] | None:
-        today = self._today_fn()
-        if today == self.day:
+    def _rollover_locked(self, ts_ms: int, *, target_day: str | None = None) -> dict[str, Any] | None:
+        today = self._today_fn() if target_day is None else target_day
+        if today <= self.day:
             return None
         seq = self._seq.next()
         dur_exc: _PostCommitDurabilityError | None = None
@@ -279,8 +281,8 @@ class ParkingCountingV1Profile(OutputProfile):
     def _drain_pending_locked(self) -> list[tuple[str, dict[str, Any]]]:
         emitted: list[tuple[str, dict[str, Any]]] = []
         while self._pending:
-            wall_ms, ev = self._pending[0]
-            if (roll_msg := self._rollover_locked(wall_ms)) is not None:
+            wall_ms, ev_day, ev = self._pending[0]
+            if (roll_msg := self._rollover_locked(wall_ms, target_day=ev_day)) is not None:
                 emitted.append((self.topic_occupancy, roll_msg))
             fields = ev.get("fields") or {}
             raw_dir = str(fields.get("direction", ""))
@@ -336,6 +338,7 @@ class ParkingCountingV1Profile(OutputProfile):
 
     def emit_frame(self, ctx: FrameContext) -> list[tuple[str, dict[str, Any]]]:
         emitted: list[tuple[str, dict[str, Any]]] = []
+        ev_day = self._today_fn()
         with self._lock:
             for ev in ctx.events:
                 if str(ev.get("type", "")) != "line_cross":
@@ -346,10 +349,16 @@ class ParkingCountingV1Profile(OutputProfile):
                 cid = fields.get("class_id")
                 if isinstance(cid, bool) or not isinstance(cid, int) or cid not in VEHICLE_CLASS_MAP:
                     continue
-                self._pending.append((ctx.wall_ms, dict(ev)))
+                if len(self._pending) >= _MAX_PENDING_EVENTS:
+                    self.pending_overflow_count += 1
+                    raise OSError(
+                        errno.ENOSPC,
+                        f"parking pending crossing queue full ({_MAX_PENDING_EVENTS}); refusing silent event loss",
+                    )
+                self._pending.append((ctx.wall_ms, ev_day, dict(ev)))
+            emitted.extend(self._drain_pending_locked())
             if (roll_msg := self._rollover_locked(ctx.wall_ms)) is not None:
                 emitted.append((self.topic_occupancy, roll_msg))
-            emitted.extend(self._drain_pending_locked())
         return emitted
 
     def shutdown(self) -> None:

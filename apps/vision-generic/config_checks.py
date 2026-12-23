@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -84,10 +85,27 @@ def has_vb_config_override(mapping: Mapping[str, Any]) -> bool:
     raise ConfigError(f"vb_config_json: must be a JSON string or object, got {type(val).__name__}")
 
 
+_DNS_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+
+
 def validate_preview_token(token: str) -> str:
     if any(ord(ch) < 0x21 or ord(ch) > 0x7E or ch in ';",\\' for ch in token):
         raise ConfigError("preview_token must contain printable non-delimiter ASCII characters")
     return token
+
+
+def validate_advertise_host(host: str) -> str:
+    if not host:
+        return ""
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        ipaddress.ip_address(bare)
+        return host
+    except ValueError:
+        pass
+    if len(host) <= 253 and _DNS_HOST_RE.fullmatch(host):
+        return host
+    raise ConfigError(f"preview_advertise_host must be a valid DNS hostname or IP address, got {host!r}")
 
 
 def opt_str(

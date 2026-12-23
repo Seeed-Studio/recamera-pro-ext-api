@@ -1324,11 +1324,55 @@ def test_parking_state_ordering_recovery_and_rollover_portable(tmp_path, monkeyp
     assert prof_r.occupancy == occ_pre_eio + 1
     assert json.loads((prof_r._state_dir / "occupancy.json").read_text(encoding="utf-8"))["occupancy"] == occ_pre_eio + 1
     # Pending event 99 was committed/popped (never double-counted); event 100 stays safely queued for retry.
-    assert len(prof_r._pending) == 1 and prof_r._pending[0][1]["track_id"] == 6
+    assert len(prof_r._pending) == 1 and prof_r._pending[0][2]["track_id"] == 6
     monkeypatch.setattr(parking_mod, "_fsync_dir", orig_fsync_dir)
     prof_r.publish_status_if_due()
     assert prof_r.occupancy == occ_pre_eio + 2 and len(prof_r._pending) == 0
+    # R4-M2: 257th pending crossing raises ENOSPC explicitly instead of silently evicting oldest event.
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", _fail_occ)
+    for idx in range(256):
+        with pytest.raises(OSError, match="occ disk full"):
+            prof_r.emit_frame(_ctx(seq=200 + idx, t=20.0 + idx * 0.1, events=[
+                {"type": "line_cross", "track_id": 200 + idx, "fields": {"direction": "backward", "class_id": 2, "score": 0.9}},
+            ]))
+    with pytest.raises(OSError, match="queue full"):
+        prof_r.emit_frame(_ctx(seq=500, t=50.0, events=[
+            {"type": "line_cross", "track_id": 500, "fields": {"direction": "backward", "class_id": 2, "score": 0.9}},
+        ]))
+    assert len(prof_r._pending) == 256 and prof_r.pending_overflow_count == 1
+    assert prof_r._pending[0][2]["track_id"] == 200  # oldest event preserved!
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", orig_write)
     prof_r.shutdown()
+
+    # R4-M3: Dec 23 crossing retried after midnight on Dec 24 credits Dec 23, then rolls Dec 24 to 0.
+    day_m3 = {"d": "2026-12-23"}
+    m3_clients = []
+    pc_m3 = build_vb_config({
+        "profile": "parking_counting_v1", "site_id": "lot-m3", "stream_id": "gate-m3",
+        "mqtt_host": "127.0.0.1", "capacity": 10, "initial_occupancy": 0,
+        "entry_direction": "backward", "analyzers_json": lc_an,
+    })
+    prof_m3 = build_profile(
+        "parking_counting_v1", vb_config=pc_m3, today_fn=lambda: day_m3["d"],
+        client_factory=lambda *a, **kw: m3_clients.append(FakeMqttClient(*a, **kw)) or m3_clients[-1],
+    )
+    prof_m3.connect()
+    m3_clients[0].simulate_connect()
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", _fail_occ)
+    with pytest.raises(OSError, match="occ disk full"):
+        prof_m3.emit_frame(_ctx(seq=1, t=1.0, events=[
+            {"type": "line_cross", "track_id": 1, "fields": {"direction": "backward", "class_id": 2, "score": 0.9}},
+        ]))
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", orig_write)
+    day_m3["d"] = "2026-12-24"
+    prof_m3.publish_status_if_due()
+    assert prof_m3.mqtt.flush(timeout=1.0)
+    msgs_m3 = [json.loads(p[1]) for p in m3_clients[0].published]
+    occ_cross = [m for m in msgs_m3 if m.get("reason") == "crossing"][-1]
+    occ_roll = [m for m in msgs_m3 if m.get("reason") == "daily_rollover"][-1]
+    assert occ_cross["in_today"] == 1 and occ_cross["occupancy"] == 1
+    assert occ_roll["in_today"] == 0 and occ_roll["occupancy"] == 1
+    prof_m3.shutdown()
 
     # Different site_id with same stream_id gets isolated directory & starts fresh at initial_occupancy.
     pc_site_b = build_vb_config({

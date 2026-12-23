@@ -22,6 +22,7 @@ from config_checks import (
     resolve_catalog_model_classes,
     resolve_safe_model_path,
     resolve_safe_state_dir,
+    validate_advertise_host,
     validate_preview_token,
     validate_topic_root,
     verify_model_sha256,
@@ -142,7 +143,7 @@ def _validate_app(out: dict[str, Any]) -> None:
     p_port = check_int(out_opts.get("preview_port", 0), "output.preview_port", 0, 65535)
     p_bind = opt_str(out_opts, "preview_bind", "127.0.0.1", allow_empty=False)
     p_token = validate_preview_token(opt_str(out_opts, "preview_token", "", strip=False))
-    out_opts["preview_advertise_host"] = opt_str(out_opts, "preview_advertise_host", "")
+    out_opts["preview_advertise_host"] = validate_advertise_host(opt_str(out_opts, "preview_advertise_host", ""))
     if p_port > 0 and p_bind not in ("127.0.0.1", "::1", "localhost") and not p_token:
         raise ConfigError("non-loopback preview_bind requires preview_token")
     out_opts.update({"preview_port": p_port, "preview_bind": p_bind, "preview_token": p_token})
@@ -185,6 +186,9 @@ def validate_vb_config(cfg: Any) -> dict[str, Any]:
     mqtt["host"] = opt_str(mqtt, "host", "")
     mqtt["username"] = opt_str(mqtt, "username", "", strip=False)
     mqtt["password"] = opt_str(mqtt, "password", "", strip=False)
+    for cred_key in ("username", "password"):
+        if len(mqtt[cred_key].encode("utf-8")) > 65535:
+            raise ConfigError(f"mqtt.{cred_key}: encoded UTF-8 length exceeds 65535 bytes")
     mqtt["keepalive_s"] = check_int(mqtt.get("keepalive_s", 30), "mqtt.keepalive_s", 1, 65535)
     mqtt["status_interval_s"] = check_num(mqtt.get("status_interval_s", 30.0), "mqtt.status_interval_s", 1.0, 3600.0)
     _validate_stream(out)
