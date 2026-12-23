@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 5,
+    "sequence": 6,
     "channel": "dev"
   },
   "compatibility": {
@@ -107,7 +107,7 @@
   "id": "supervision-count",
   "name": "Supervision Blocks",
   "name_zh": "积木式视觉编排",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "self-hosted",
   "entry": "app.py",
   "author": "reCamera Pro Demo",
