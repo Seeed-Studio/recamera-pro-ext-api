@@ -632,8 +632,7 @@ def test_esk_device_vb_default_label_clear_and_parking_hook(monkeypatch):
     assert vbd.labels == {}
     vbd.shutdown()
     assert json.loads(clients_vb[0].published[-1][1])["online"] is False
-    with pytest.raises(NotImplementedError, match="Step 3"):
-        build_profile("parking_counting_v1", vb_config=cfg_vb)
+    assert build_profile("edge_security_v1", vb_config=build_vb_config({"profile": "edge_security_v1"})).name == "esk_hub_v1"
 
     class DummyParking(OutputProfile):
         name = "parking_test_hook"
@@ -1178,3 +1177,149 @@ def test_saturated_queue_reconnect_retries_online_status_for_all_profiles(monkey
         finally:
             monkeypatch.undo()
             prof.shutdown()
+
+
+def test_parking_counting_and_slots_native_and_contracts(tmp_path, monkeypatch):
+    park_val = _load_validator(
+        "PARKING_VALIDATOR",
+        "/home/harvest/project/edge-parking-vision/contracts/validate_payload.py",
+        "parking_validate",
+    )
+    from vb_algo_ctypes import VbPipeline, load_library
+    try:
+        load_library()
+    except OSError as exc:
+        pytest.skip(f"bundled libvb_algo_c.so unavailable on this host arch: {exc}")
+
+    # 1) parking_counting_v1 over native libvb_algo_c line_cross + rollover + persistence.
+    day_box = {"d": "2026-12-23"}
+    state_dir = tmp_path / "park_state"
+    lc_an = json.dumps([{"name": "line_cross", "config": {
+        "lines": [{"id": "gate", "a": [0.0, 0.5], "b": [1.0, 0.5]}],
+        "min_track_frames": 3, "segment_margin": 0.0,
+    }}])
+    pc_cfg = build_vb_config({
+        "profile": "parking_counting_v1", "site_id": "lot-a", "stream_id": "gate-1",
+        "mqtt_host": "127.0.0.1", "capacity": 20, "initial_occupancy": 2,
+        "entry_direction": "backward", "state_dir": str(state_dir), "analyzers_json": lc_an,
+    })
+    clients = []
+    prof_cnt = build_profile(
+        "parking_counting_v1", vb_config=pc_cfg, today_fn=lambda: day_box["d"],
+        client_factory=lambda *a, **kw: clients.append(FakeMqttClient(*a, **kw)) or clients[-1],
+    )
+    prof_cnt.connect()
+    cli = clients[0]
+    cli.simulate_connect()
+    assert prof_cnt.mqtt.flush(timeout=1.0)
+    boot_occ = json.loads(cli.published[0][1])
+    assert boot_occ["reason"] == "boot" and boot_occ["occupancy"] == 2
+    assert park_val.validate("occupancy", boot_occ) == []
+
+    pipe_lc = VbPipeline(pc_cfg)
+    try:
+        emitted = []
+        # Vehicle (class 2 = car) bottom-center moves 0.42 -> 0.46 -> 0.54 (backward => entry_direction="in").
+        # Non-vehicle (class 0 = person) crosses too and must be filtered out by line_cross.classes=[2,3,5,7].
+        for i, cy in enumerate((0.32, 0.36, 0.44)):
+            dets = [
+                {"cx": 0.5, "cy": cy, "w": 0.2, "h": 0.2, "score": 0.91, "class_id": 2},
+                {"cx": 0.2, "cy": cy, "w": 0.1, "h": 0.2, "score": 0.95, "class_id": 0},
+            ]
+            res = pipe_lc.step(seq=i + 1, wall_ms=1700000000000 + i * 100, t_mono_s=i * 0.1,
+                               src_w=640, src_h=640, model_w=640, model_h=640, detections=dets)
+            emitted.extend(prof_cnt.emit_frame(_ctx(seq=i + 1, t=i * 0.1, events=res["events"])))
+        assert len(emitted) == 2
+        cross_topic, cross_msg = emitted[0]
+        occ_topic, occ_msg = emitted[1]
+        assert cross_topic == "lot-a/parking/gate-1/crossing"
+        assert occ_topic == "lot-a/parking/gate-1/occupancy"
+        assert cross_msg["direction"] == "in" and cross_msg["vehicle_class"] == "car"
+        assert cross_msg["occupancy_after"] == 3 and cross_msg["free_after"] == 17
+        assert occ_msg["in_today"] == 1 and occ_msg["out_today"] == 0 and occ_msg["reason"] == "crossing"
+        assert park_val.validate("crossing", cross_msg) == []
+        assert park_val.validate("occupancy", occ_msg) == []
+        # Rollover resets daily counters while keeping occupancy.
+        day_box["d"] = "2026-12-24"
+        roll = prof_cnt.emit_frame(_ctx(seq=4, t=1.0, events=[]))
+        assert len(roll) == 1 and roll[0][1]["reason"] == "daily_rollover"
+        assert roll[0][1]["occupancy"] == 3 and roll[0][1]["in_today"] == 0
+        assert park_val.validate("occupancy", roll[0][1]) == []
+        # Guard against malformed bool class_id / NaN score.
+        assert prof_cnt.emit_frame(_ctx(seq=5, t=1.1, events=[
+            {"type": "line_cross", "track_id": 9, "fields": {"direction": "forward", "class_id": True, "score": 0.9}},
+        ])) == []
+        nan_out = prof_cnt.emit_frame(_ctx(seq=6, t=1.2, events=[
+            {"type": "line_cross", "track_id": 10, "fields": {"direction": "forward", "class_id": 7, "score": float("nan")}},
+        ]))
+        assert nan_out[0][1]["vehicle_class"] == "truck" and nan_out[0][1]["confidence"] == 0.0
+        assert park_val.validate("crossing", nan_out[0][1]) == []
+    finally:
+        pipe_lc.close()
+        prof_cnt.shutdown()
+
+    # Restart restores persisted occupancy & high-water seq.
+    prof_cnt2 = build_profile("parking_counting_v1", vb_config=pc_cfg, today_fn=lambda: day_box["d"])
+    assert prof_cnt2.occupancy == 2  # 3 - 1 truck out
+    assert prof_cnt2._seq.next() >= 64
+    prof_cnt2.shutdown()
+
+    # 2) parking_slots_v1 over native libvb_algo_c slot_coverage + unknown_after_s stall/restore.
+    slot_an = json.dumps([{"name": "slot_coverage", "config": {
+        "occupied_ratio": 0.35, "free_ratio": 0.15, "hold_s": 0.0,
+        "slots": [{"id": "s1", "polygon": [[0.1, 0.2], [0.5, 0.2], [0.5, 0.8], [0.1, 0.8]]}],
+    }}])
+    ps_cfg = build_vb_config({
+        "profile": "parking_slots_v1", "site_id": "lot-a", "stream_id": "bay-1",
+        "mqtt_host": "127.0.0.1", "unknown_after_s": 1.0, "analyzers_json": slot_an,
+    })
+    s_clients, st_box, mono_box = [], {"s": "running"}, {"t": 10.0}
+    monkeypatch.setattr(time, "monotonic", lambda: mono_box["t"])
+    prof_sl = build_profile(
+        "parking_slots_v1", vb_config=ps_cfg, stream_state_fn=lambda: st_box["s"],
+        client_factory=lambda *a, **kw: s_clients.append(FakeMqttClient(*a, **kw)) or s_clients[-1],
+    )
+    prof_sl.connect()
+    scli = s_clients[0]
+    scli.simulate_connect()
+    assert prof_sl.mqtt.flush(timeout=1.0)
+    assert park_val.validate("slots", json.loads(scli.published[0][1])) == []
+
+    pipe_sl = VbPipeline(ps_cfg)
+    try:
+        r_occ = pipe_sl.step(
+            seq=1, wall_ms=1700000001000.0, t_mono_s=10.0, src_w=640, src_h=640, model_w=640, model_h=640,
+            detections=[{"cx": 0.3, "cy": 0.5, "w": 0.4, "h": 0.6, "score": 0.9, "class_id": 2}],
+        )
+        out_occ = prof_sl.emit_frame(_ctx(seq=1, t=10.0, events=r_occ["events"]))
+        assert len(out_occ) == 1
+        assert out_occ[0][0] == "lot-a/parking/bay-1/slots"
+        assert out_occ[0][1]["occupied"] == 1 and out_occ[0][1]["changed"] == ["s1"]
+        assert park_val.validate("slots", out_occ[0][1]) == []
+        # Stall beyond unknown_after_s marks stream_ok=False & slot unknown; recovery restores occupied.
+        st_box["s"] = "reconnecting"
+        prof_sl.publish_status_if_due()
+        mono_box["t"] = 11.5
+        prof_sl.publish_status_if_due()
+        assert prof_sl.mqtt.flush(timeout=1.0)
+        stale_msg = json.loads(scli.published[-1][1])
+        assert stale_msg["stream_ok"] is False and stale_msg["unknown"] == 1
+        assert park_val.validate("slots", stale_msg) == []
+        st_box["s"] = "running"
+        mono_box["t"] = 12.0
+        prof_sl.publish_status_if_due()
+        assert prof_sl.mqtt.flush(timeout=1.0)
+        rec_msg = json.loads(scli.published[-1][1])
+        assert rec_msg["stream_ok"] is True and rec_msg["occupied"] == 1
+        assert park_val.validate("slots", rec_msg) == []
+        # Unknown slot_id event is ignored; non-finite coverage is clamped to 0.0.
+        assert prof_sl.emit_frame(_ctx(seq=2, t=12.1, events=[
+            {"type": "slot_change", "fields": {"slot_id": "rogue", "state": "occupied", "coverage": 0.9}},
+        ])) == []
+        r_free = pipe_sl.step(seq=2, wall_ms=1700000002000.0, t_mono_s=12.2, src_w=640, src_h=640, model_w=640, model_h=640, detections=[])
+        out_free = prof_sl.emit_frame(_ctx(seq=2, t=12.2, events=r_free["events"]))
+        assert len(out_free) == 1 and out_free[0][1]["free"] == 1
+        assert park_val.validate("slots", out_free[0][1]) == []
+    finally:
+        pipe_sl.close()
+        prof_sl.shutdown()

@@ -6,6 +6,10 @@ import re
 from typing import Any, Mapping
 
 from config_checks import (
+    MODEL_CATALOG,
+    PROFILE_DEFAULT_MODEL,
+    VEHICLE_CLASS_IDS,
+    VEHICLE_CLASS_MAP,
     ConfigError,
     check_int,
     check_num,
@@ -13,15 +17,20 @@ from config_checks import (
     parse_classes,
     parse_json_field,
     parse_labels,
+    resolve_catalog_model_classes,
+    resolve_safe_model_path,
     validate_topic_root,
     verify_model_sha256,
     verify_profile_model_compatibility,
 )
 
 VB_SCHEMA = "vb.config/1"
-SUPPORTED_PROFILES = ("esk_hub_v1", "esk_device_v1", "fire_smoke_v1", "vb_default")
-RESERVED_PROFILES = ("parking_counting_v1", "parking_slots_v1")
-ALL_PROFILES = SUPPORTED_PROFILES + RESERVED_PROFILES
+SUPPORTED_PROFILES = (
+    "esk_hub_v1", "esk_device_v1", "edge_security_v1",
+    "fire_smoke_v1", "parking_counting_v1", "parking_slots_v1", "vb_default",
+)
+RESERVED_PROFILES: tuple[str, ...] = ()
+ALL_PROFILES = SUPPORTED_PROFILES
 
 _TOP_KEYS = frozenset((
     "schema", "device_id", "backend", "runtime", "native", "state_dir",
@@ -35,14 +44,23 @@ _SHA256_RE = re.compile(r"^([0-9a-fA-F]{64})?$")
 _STREAM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 __all__ = [
-    "ALL_PROFILES", "ConfigError", "RESERVED_PROFILES", "SUPPORTED_PROFILES",
-    "VB_SCHEMA", "build_vb_config", "is_valid_topic_segment",
+    "ALL_PROFILES", "ConfigError", "MODEL_CATALOG", "PROFILE_DEFAULT_MODEL",
+    "RESERVED_PROFILES", "SUPPORTED_PROFILES", "VB_SCHEMA", "VEHICLE_CLASS_IDS",
+    "VEHICLE_CLASS_MAP", "build_vb_config", "is_valid_topic_segment",
+    "resolve_catalog_model_classes", "resolve_safe_model_path",
     "validate_vb_config", "verify_model_sha256", "verify_profile_model_compatibility",
 ]
 
 
 def _build_analyzers(flat: Mapping[str, Any], profile: str, conf: float) -> list[dict]:
     if parsed := parse_json_field(flat.get("analyzers_json", ""), "analyzers_json", list):
+        if profile in ("parking_counting_v1", "parking_slots_v1"):
+            an_name = "line_cross" if profile == "parking_counting_v1" else "slot_coverage"
+            out = copy.deepcopy(parsed)
+            for entry in out:
+                if isinstance(entry, dict) and entry.get("name") == an_name and isinstance(entry.get("config"), dict):
+                    entry["config"].setdefault("classes", list(VEHICLE_CLASS_IDS))
+            return out
         return parsed
     if profile == "fire_smoke_v1":
         ws = check_int(flat.get("window_size", 8), "window_size", 1, 1024)
@@ -54,6 +72,10 @@ def _build_analyzers(flat: Mapping[str, Any], profile: str, conf: float) -> list
         return [{"name": "temporal_debounce", "config": {
             "window_size": ws, "min_hits": mh, "min_confidence": conf, "cooldown_s": cd, "classes": classes,
         }}]
+    if profile == "parking_counting_v1":
+        raise ConfigError("parking_counting_v1 requires analyzers_json with a line_cross analyzer")
+    if profile == "parking_slots_v1":
+        raise ConfigError("parking_slots_v1 requires analyzers_json with a slot_coverage analyzer")
     return []
 
 
@@ -96,8 +118,18 @@ def _validate_app(out: dict[str, Any]) -> None:
         raise ConfigError("app.options.output must be an object")
     if (profile := out_opts.setdefault("profile", "vb_default")) not in ALL_PROFILES:
         raise ConfigError(f"unknown output.profile {profile!r}")
-    if profile == "esk_hub_v1" and out["tracker"].get("enabled", True) is False:
-        raise ConfigError("esk_hub_v1 requires tracker.enabled=true for positive track_id")
+    if profile in ("esk_hub_v1", "edge_security_v1", "parking_counting_v1") and out["tracker"].get("enabled", True) is False:
+        raise ConfigError(f"{profile} requires tracker.enabled=true for positive track_id")
+    if profile in ("parking_counting_v1", "parking_slots_v1"):
+        out_opts["site_id"] = str(out_opts.get("site_id", "default-site") or "default-site").strip()
+        out_opts["capacity"] = check_int(out_opts.get("capacity", 50), "output.capacity", 0, 100000)
+        out_opts["initial_occupancy"] = check_int(out_opts.get("initial_occupancy", 0), "output.initial_occupancy", 0, 200000)
+        entry_dir = str(out_opts.get("entry_direction", "forward") or "forward").strip()
+        if entry_dir not in ("forward", "backward"):
+            raise ConfigError("output.entry_direction must be 'forward' or 'backward'")
+        out_opts["entry_direction"] = entry_dir
+        out_opts["unknown_after_s"] = check_num(out_opts.get("unknown_after_s", 10.0), "output.unknown_after_s", 0.5, 3600.0)
+        out_opts["state_dir"] = str(out_opts.get("state_dir", "") or "").strip()
     if profile == "fire_smoke_v1":
         app_opts["labels"] = {str(k): str(v).lower() for k, v in app_opts["labels"].items()}
         deb_count = sum(1 for a in out["streams"][0]["options"]["analyzers"] if a["name"] == "temporal_debounce")
@@ -161,23 +193,28 @@ def build_vb_config(flat: Mapping[str, Any], *, model_path: str = "", input_size
     if profile not in ALL_PROFILES:
         raise ConfigError(f"unknown profile {profile!r}")
     device_id = str(flat.get("device_id", "recamera-pro-01") or "").strip()
+    stream_id = str(flat.get("stream_id", "cam-0") or "").strip()
+    site_id = str(flat.get("site_id", "default-site") or "default-site").strip()
     conf = check_num(flat.get("confidence", 0.35), "confidence", 0.0, 1.0)
     iou = check_num(flat.get("iou", 0.45), "iou", 0.0, 1.0)
     topic_root = str(flat.get("topic_root", "") or "").strip() or (
         f"vision/fire-smoke/{device_id}" if profile == "fire_smoke_v1"
-        else f"sensecraft/security/{device_id}" if profile.startswith("esk_") else f"vision/{device_id}"
+        else f"sensecraft/security/{device_id}" if profile.startswith("esk_") or profile == "edge_security_v1"
+        else f"{site_id}/parking/{stream_id}" if profile.startswith("parking_")
+        else f"vision/{device_id}"
     )
+    default_model = PROFILE_DEFAULT_MODEL.get(profile, "models/yolov8n_zoo_int8.rv1126b.rknn")
     return validate_vb_config({
         "schema": VB_SCHEMA, "device_id": device_id,
         "backend": {
             "name": "recamera_pro",
-            "model_path": model_path or str(flat.get("model_path", "models/yolov8n_zoo_int8.rv1126b.rknn")),
+            "model_path": model_path or str(flat.get("model_path", "") or "").strip() or default_model,
             "model_sha256": str(flat.get("model_sha256", "") or "").strip().lower(),
             "input_size": [int(input_size), int(input_size)], "align": "center",
             "score_threshold": conf, "nms_threshold": iou,
         },
         "tracker": {
-            "enabled": bool(flat.get("tracker_enabled", profile != "fire_smoke_v1")),
+            "enabled": bool(flat.get("tracker_enabled", profile not in ("fire_smoke_v1", "parking_slots_v1"))),
             "iou_threshold": check_num(flat.get("track_iou", 0.2), "track_iou", 0.0, 1.0),
             "max_lost_s": check_num(flat.get("track_max_lost", 0.75), "track_max_lost", 0.0),
             "min_hits": 1, "class_aware": True, "anchor": "center",
@@ -191,7 +228,7 @@ def build_vb_config(flat: Mapping[str, Any], *, model_path: str = "", input_size
             "topic_root": topic_root,
             "status_interval_s": check_num(flat.get("status_interval", 30), "status_interval", 1.0, 3600.0),
         },
-        "streams": [{"stream_id": str(flat.get("stream_id", "cam-0") or "").strip(), "url": "recamera://frame.sock",
+        "streams": [{"stream_id": stream_id, "url": "recamera://frame.sock",
             "options": {"max_fps": check_num(flat.get("max_fps", 0.0), "max_fps", 0.0, 120.0),
                         "classes_filter": parse_classes(flat.get("classes_filter", "")),
                         "analyzers": _build_analyzers(flat, profile, conf)}}],
@@ -203,6 +240,12 @@ def build_vb_config(flat: Mapping[str, Any], *, model_path: str = "", input_size
                 "preview_bind": str(flat.get("preview_bind", "127.0.0.1") or "127.0.0.1").strip(),
                 "preview_token": str(flat.get("preview_token", "") or ""),
                 "preview_advertise_host": str(flat.get("preview_advertise_host", "") or "").strip(),
+                "site_id": site_id,
+                "capacity": check_int(flat.get("capacity", 50), "capacity", 0, 100000),
+                "initial_occupancy": check_int(flat.get("initial_occupancy", 0), "initial_occupancy", 0, 200000),
+                "entry_direction": str(flat.get("entry_direction", "forward") or "forward").strip(),
+                "unknown_after_s": check_num(flat.get("unknown_after_s", 10.0), "unknown_after_s", 0.5, 3600.0),
+                "state_dir": str(flat.get("state_dir", "") or "").strip(),
             },
         }},
     })

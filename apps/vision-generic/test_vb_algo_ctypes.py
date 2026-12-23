@@ -20,6 +20,7 @@ def _resolve_fixtures_dir() -> Path | None:
     if env_dir := os.environ.get("VB_FIXTURES_DIR"):
         return Path(env_dir)
     for candidate in (
+        Path("/home/harvest/.config/orca/chat-scratch/vision-step3b/rv-src/contracts/fixtures/vb/analyzers"),
         Path("/home/harvest/.config/orca/chat-scratch/step2b-vision-generic/rv-src/contracts/fixtures/vb/analyzers"),
         Path("/home/harvest/project/retail-vision/contracts/fixtures/vb/analyzers"),
     ):
@@ -36,7 +37,7 @@ def _fixture_paths() -> list[Path]:
         return []
     return sorted(
         p for p in RV_FIXTURES.glob("*.json")
-        if p.name != "plugin_count.json" and not p.name.startswith(("slot_", "text_vote_"))
+        if p.name != "plugin_count.json" and not p.name.startswith(("text_vote_",))
     )
 
 

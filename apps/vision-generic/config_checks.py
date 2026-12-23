@@ -10,11 +10,40 @@ from typing import Any, Mapping, Sequence
 
 _TOPIC_SEG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,200}$")
+_PARKING_ID_RE = re.compile(r"^[a-z0-9-]{1,32}$")
 _ASCII_UINT_RE = re.compile(r"^[0-9]+$")
+VEHICLE_CLASS_MAP: dict[int, str] = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+VEHICLE_CLASS_IDS: tuple[int, ...] = tuple(VEHICLE_CLASS_MAP)
 DEFAULT_LABELS = {
     "fire_smoke_v1": {"0": "smoke", "1": "fire"},
     "esk_hub_v1": {"0": "person"},
     "esk_device_v1": {"0": "person"},
+    "edge_security_v1": {"0": "person"},
+    "parking_counting_v1": {str(k): v for k, v in VEHICLE_CLASS_MAP.items()},
+    "parking_slots_v1": {str(k): v for k, v in VEHICLE_CLASS_MAP.items()},
+}
+PROFILE_DEFAULT_MODEL: dict[str, str] = {
+    "esk_hub_v1": "models/yolov8n_zoo_int8.rv1126b.rknn",
+    "esk_device_v1": "models/yolov8n_zoo_int8.rv1126b.rknn",
+    "edge_security_v1": "models/yolov8n_zoo_int8.rv1126b.rknn",
+    "fire_smoke_v1": "models/fire_smoke_yolo11n.rv1126b.int8.rknn",
+    "parking_counting_v1": "models/yolo8n_rawhead_int8.rknn",
+    "parking_slots_v1": "models/yolo8n_rawhead_int8.rknn",
+    "vb_default": "models/yolo8n_rawhead_int8.rknn",
+}
+MODEL_CATALOG: dict[str, dict[str, Any]] = {
+    "yolov8n_zoo_int8.rv1126b.rknn": {
+        "classes": ["person"],
+        "sha256": "bb14763094ff06e9f39246eb330da8ae42fb28d1302e2a9d819cf2af2420107a",
+    },
+    "fire_smoke_yolo11n.rv1126b.int8.rknn": {
+        "classes": ["smoke", "fire"],
+        "sha256": "64b1b194143e4cf4a424b9702eafe913e905ef82383fc1672424c049a036b294",
+    },
+    "yolo8n_rawhead_int8.rknn": {
+        "classes": "coco80",
+        "sha256": "5379721bb9b16fa3b9caceb8958175b2e8b0665d4ebcfe4e2524ad1db80d30da",
+    },
 }
 
 
@@ -108,6 +137,74 @@ def parse_classes(raw: Any) -> list[int]:
     return out
 
 
+def resolve_safe_model_path(
+    raw_path: str, *, profile: str, app_dir: str, extra_roots: Sequence[str] = ()
+) -> str:
+    """Resolve model path fail-closed within app_dir or declared artifact roots."""
+    if not isinstance(raw_path, str):
+        raise ConfigError("model_path must be a string")
+    rel = raw_path.strip() or PROFILE_DEFAULT_MODEL.get(profile, "")
+    if not rel or "\x00" in rel:
+        raise ConfigError(f"invalid model_path {raw_path!r} for profile {profile!r}")
+    if ".." in rel.replace("\\", "/").split("/") or "\\" in rel:
+        raise ConfigError(f"model_path traversal rejected: {raw_path!r}")
+    if not rel.lower().endswith(".rknn"):
+        raise ConfigError(f"model_path must point to an .rknn file: {raw_path!r}")
+    roots = [os.path.realpath(app_dir)]
+    for root in extra_roots:
+        if root and os.path.isdir(root):
+            roots.append(os.path.realpath(root))
+    candidates = [rel] if os.path.isabs(rel) else [os.path.join(r, rel) for r in roots]
+    for candidate in candidates:
+        real_target = os.path.realpath(candidate)
+        contained = False
+        for root in roots:
+            try:
+                if os.path.commonpath([root, real_target]) == root:
+                    contained = True
+                    break
+            except ValueError:
+                continue
+        if not contained:
+            raise ConfigError(f"model_path escapes allowed roots: {raw_path!r}")
+        if os.path.isfile(real_target):
+            return real_target
+    raise ConfigError(f"selected model file missing: {rel!r}")
+
+
+def resolve_catalog_model_classes(
+    model_path: str,
+    *,
+    logical_name: str = "",
+    labels_override: Mapping[str, str] | None = None,
+    app_dir: str | None = None,
+) -> tuple[list[str], str]:
+    """Return (classes, catalog_sha256) for a selected model file."""
+    from kit.app import resolve_class_names
+
+    name = os.path.basename(logical_name) if logical_name else os.path.basename(model_path)
+    entry = MODEL_CATALOG.get(name) or MODEL_CATALOG.get(os.path.basename(model_path))
+    if entry is not None:
+        resolved = resolve_class_names(entry["classes"], app_dir=app_dir, who="vision-generic")
+        if resolved is None:
+            raise ConfigError(f"could not resolve catalog classes for {name!r}")
+        return list(resolved), str(entry.get("sha256", "")).lower()
+    if labels_override:
+        max_idx = max(int(k) for k in labels_override)
+        if max_idx > 1024:
+            raise ConfigError("labels_json class index exceeds 1024")
+        classes = [""] * (max_idx + 1)
+        for k, v in labels_override.items():
+            classes[int(k)] = str(v)
+        return classes, ""
+    raise ConfigError(f"unknown model {name!r}; declare labels_json or use a catalog model")
+
+
+def _check_parking_classes(cls_list: Any, label: str) -> None:
+    if not isinstance(cls_list, list) or not cls_list or not set(cls_list).issubset(VEHICLE_CLASS_MAP):
+        raise ConfigError(f"{label} must be a non-empty subset of {list(VEHICLE_CLASS_IDS)}, got {cls_list!r}")
+
+
 def verify_profile_model_compatibility(
     vb_config: Mapping[str, Any], model_classes: Sequence[str], loaded_model_path: str = ""
 ) -> None:
@@ -135,8 +232,30 @@ def verify_profile_model_compatibility(
             an_classes = an["config"].get("classes")
             if not isinstance(an_classes, list) or not an_classes or not set(an_classes).issubset(req_ids):
                 raise ConfigError(f"fire_smoke_v1 temporal_debounce.classes={an_classes!r} must be a non-empty subset of {sorted(req_ids)}")
-    elif profile in ("esk_hub_v1", "esk_device_v1") and model_classes and str(model_classes[0]).lower() != "person":
+    elif profile in ("esk_hub_v1", "esk_device_v1", "edge_security_v1") and model_classes and str(model_classes[0]).lower() != "person":
         raise ConfigError(f"{profile} expects class 0='person', got classes={list(model_classes)!r}")
+    elif profile in ("parking_counting_v1", "parking_slots_v1"):
+        for cid, expected in VEHICLE_CLASS_MAP.items():
+            if cid >= len(model_classes) or str(model_classes[cid]).lower() != expected:
+                raise ConfigError(f"{profile} requires COCO vehicle class {cid}={expected!r}, got classes={list(model_classes)[:10]!r}")
+        out_opts = vb_config["app"]["options"]["output"]
+        site_id = str(out_opts.get("site_id", "default-site"))
+        stream_id = str(vb_config["streams"][0]["stream_id"])
+        if not _PARKING_ID_RE.fullmatch(site_id) or not _PARKING_ID_RE.fullmatch(stream_id):
+            raise ConfigError(f"{profile} requires site_id and stream_id matching [a-z0-9-]{{1,32}}, got site={site_id!r}, stream={stream_id!r}")
+        an_name = "line_cross" if profile == "parking_counting_v1" else "slot_coverage"
+        matches = [a for a in vb_config["streams"][0]["options"]["analyzers"] if a["name"] == an_name]
+        if len(matches) != 1:
+            raise ConfigError(f"{profile} requires exactly one {an_name} analyzer, got {len(matches)}")
+        an_cfg = matches[0]["config"]
+        _check_parking_classes(an_cfg.get("classes"), f"{profile} {an_name}.classes")
+        if profile == "parking_slots_v1":
+            for si, slot in enumerate(an_cfg.get("slots") or ()):
+                if isinstance(slot, dict) and slot.get("classes") is not None:
+                    _check_parking_classes(slot["classes"], f"{profile} slot_coverage.slots[{si}].classes")
+        cf = vb_config["streams"][0]["options"].get("classes_filter") or []
+        if cf and not set(cf).intersection(an_cfg["classes"]):
+            raise ConfigError(f"{profile} {an_name}.classes={an_cfg['classes']!r} is disjoint from classes_filter={cf!r}")
     if profile == "esk_device_v1":
         allowed_lc = {
             "lines", "band", "segment_margin", "min_travel",

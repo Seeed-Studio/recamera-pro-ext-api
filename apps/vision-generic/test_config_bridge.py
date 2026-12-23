@@ -13,9 +13,12 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 from config_bridge import (
+    MODEL_CATALOG,
     ConfigError,
     build_vb_config,
     is_valid_topic_segment,
+    resolve_catalog_model_classes,
+    resolve_safe_model_path,
     validate_vb_config,
     verify_model_sha256,
     verify_profile_model_compatibility,
@@ -136,3 +139,120 @@ def test_validate_rejects_bad_analyzer_entry():
     cfg["streams"][0]["options"]["analyzers"] = [{"name": "zone"}]
     with pytest.raises(ConfigError):
         validate_vb_config(cfg)
+
+
+def test_edge_security_and_parking_config_and_compatibility():
+    es = build_vb_config({"profile": "edge_security_v1", "device_id": "sec-a", "stream_id": "s0"})
+    assert es["tracker"]["enabled"] is True
+    assert es["mqtt"]["topic_root"] == "sensecraft/security/sec-a"
+    verify_profile_model_compatibility(es, ["person"], es["backend"]["model_path"])
+    with pytest.raises(ConfigError, match="person"):
+        verify_profile_model_compatibility(es, ["smoke", "fire"], es["backend"]["model_path"])
+
+    lc_an = json.dumps([{"name": "line_cross", "config": {
+        "lines": [{"id": "gate", "a": [0.0, 0.5], "b": [1.0, 0.5]}],
+    }}])
+    pc = build_vb_config({
+        "profile": "parking_counting_v1", "site_id": "lot-a", "stream_id": "gate-1",
+        "capacity": 40, "initial_occupancy": 5, "entry_direction": "backward",
+        "analyzers_json": lc_an,
+    })
+    assert pc["mqtt"]["topic_root"] == "lot-a/parking/gate-1"
+    assert pc["streams"][0]["options"]["analyzers"][0]["config"]["classes"] == [2, 3, 5, 7]
+    coco_cls, coco_sha = resolve_catalog_model_classes("models/yolo8n_rawhead_int8.rknn")
+    assert len(coco_cls) == 80 and coco_sha == MODEL_CATALOG["yolo8n_rawhead_int8.rknn"]["sha256"]
+    verify_profile_model_compatibility(pc, coco_cls, pc["backend"]["model_path"])
+    with pytest.raises(ConfigError, match="COCO vehicle"):
+        verify_profile_model_compatibility(pc, ["person"], pc["backend"]["model_path"])
+    with pytest.raises(ConfigError, match="COCO vehicle"):
+        verify_profile_model_compatibility(pc, ["smoke", "fire"], pc["backend"]["model_path"])
+
+    slot_an = json.dumps([{"name": "slot_coverage", "config": {
+        "slots": [{"id": "s1", "polygon": [[0.1, 0.1], [0.4, 0.1], [0.4, 0.5], [0.1, 0.5]]}],
+    }}])
+    ps = build_vb_config({
+        "profile": "parking_slots_v1", "site_id": "lot-a", "stream_id": "bay-1",
+        "analyzers_json": slot_an,
+    })
+    assert ps["tracker"]["enabled"] is False
+    assert ps["streams"][0]["options"]["analyzers"][0]["config"]["classes"] == [2, 3, 5, 7]
+    verify_profile_model_compatibility(ps, coco_cls, ps["backend"]["model_path"])
+
+    # Fail-closed parking validations.
+    for bad_cfg in (
+        {"profile": "parking_counting_v1"},
+        {"profile": "parking_slots_v1"},
+        {"profile": "parking_counting_v1", "tracker_enabled": False, "analyzers_json": lc_an},
+        {"profile": "parking_counting_v1", "entry_direction": "left", "analyzers_json": lc_an},
+        {"profile": "parking_counting_v1", "unknown_after_s": 0.1, "analyzers_json": lc_an},
+    ):
+        with pytest.raises(ConfigError):
+            build_vb_config(bad_cfg)
+    bad_site = build_vb_config({"profile": "parking_counting_v1", "site_id": "BAD_SITE", "analyzers_json": lc_an})
+    with pytest.raises(ConfigError, match="site_id"):
+        verify_profile_model_compatibility(bad_site, coco_cls, bad_site["backend"]["model_path"])
+    bad_cls_an = json.dumps([{"name": "line_cross", "config": {
+        "lines": [{"id": "gate", "a": [0.0, 0.5], "b": [1.0, 0.5]}], "classes": [0],
+    }}])
+    bad_cls = build_vb_config({"profile": "parking_counting_v1", "analyzers_json": bad_cls_an})
+    with pytest.raises(ConfigError, match="subset"):
+        verify_profile_model_compatibility(bad_cls, coco_cls, bad_cls["backend"]["model_path"])
+    bad_slot_an = json.dumps([{"name": "slot_coverage", "config": {
+        "slots": [{"id": "s1", "polygon": [[0.1, 0.1], [0.4, 0.1], [0.4, 0.5], [0.1, 0.5]], "classes": [0]}],
+    }}])
+    bad_slot_cls = build_vb_config({"profile": "parking_slots_v1", "analyzers_json": bad_slot_an})
+    with pytest.raises(ConfigError, match="slots\\[0\\]\\.classes"):
+        verify_profile_model_compatibility(bad_slot_cls, coco_cls, bad_slot_cls["backend"]["model_path"])
+
+
+def test_resolve_safe_model_path_and_catalog_lookup(tmp_path):
+    app_dir = tmp_path / "app"
+    models_root = tmp_path / "shared_models"
+    (app_dir / "models").mkdir(parents=True)
+    models_root.mkdir()
+    person = app_dir / "models" / "yolov8n_zoo_int8.rv1126b.rknn"
+    person.write_bytes(b"p")
+    outside = tmp_path / "evil.rknn"
+    outside.write_bytes(b"e")
+    escape_link = app_dir / "models" / "escape.rknn"
+    escape_link.symlink_to(outside)
+    blob = models_root / "64b1b194deadbeef"
+    blob.write_bytes(b"fs")
+    good_link = app_dir / "models" / "fire_smoke_yolo11n.rv1126b.int8.rknn"
+    good_link.symlink_to(blob)
+
+    assert resolve_safe_model_path("", profile="edge_security_v1", app_dir=str(app_dir)) == str(person.resolve())
+    resolved_fs = resolve_safe_model_path(
+        "models/fire_smoke_yolo11n.rv1126b.int8.rknn",
+        profile="fire_smoke_v1", app_dir=str(app_dir), extra_roots=[str(models_root)],
+    )
+    assert resolved_fs == str(blob.resolve())
+    fs_cls, fs_sha = resolve_catalog_model_classes(resolved_fs, logical_name="fire_smoke_yolo11n.rv1126b.int8.rknn")
+    assert fs_cls == ["smoke", "fire"] and fs_sha == MODEL_CATALOG["fire_smoke_yolo11n.rv1126b.int8.rknn"]["sha256"]
+
+    coco_file = models_root / "models" / "yolo8n_rawhead_int8.rknn"
+    coco_file.parent.mkdir()
+    coco_file.write_bytes(b"c")
+    assert resolve_safe_model_path(
+        "", profile="parking_counting_v1", app_dir=str(app_dir), extra_roots=[str(models_root)],
+    ) == str(coco_file.resolve())
+
+    for bad in (
+        "../evil.rknn",
+        "models/../../evil.rknn",
+        "models\\yolov8n_zoo_int8.rv1126b.rknn",
+        "models/not_rknn.onnx",
+        "models/missing.rknn",
+        str(outside),
+        "models/escape.rknn",
+        "models/x\x00.rknn",
+    ):
+        with pytest.raises(ConfigError):
+            resolve_safe_model_path(bad, profile="edge_security_v1", app_dir=str(app_dir), extra_roots=[str(models_root)])
+
+    with pytest.raises(ConfigError, match="unknown model"):
+        resolve_catalog_model_classes(str(outside))
+    custom_cls, custom_sha = resolve_catalog_model_classes(
+        str(outside), labels_override={"2": "car", "3": "motorcycle", "5": "bus", "7": "truck"},
+    )
+    assert custom_sha == "" and custom_cls[2] == "car" and custom_cls[7] == "truck"
