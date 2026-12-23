@@ -1374,7 +1374,29 @@ def test_parking_state_ordering_recovery_and_rollover_portable(tmp_path, monkeyp
     occ_roll = [m for m in msgs_m3 if m.get("reason") == "daily_rollover"][-1]
     assert occ_cross["in_today"] == 1 and occ_cross["occupancy"] == 1
     assert occ_roll["in_today"] == 0 and occ_roll["occupancy"] == 1
+    # R6-m2: rollover timestamp uses processing day, not previous frame's Dec 23 timestamp.
+    assert occ_roll["ts"] != dec23_end_ms
     prof_m3.shutdown()
+
+    # R6-M1: heartbeat-first midnight rollover keeps Dec 24 in_today=0 when Dec 23 crossing finishes late.
+    day_hb = {"d": "2026-12-23"}
+    hb_clients = []
+    pc_hb = build_vb_config({
+        "profile": "parking_counting_v1", "site_id": "lot-hb", "stream_id": "gate-hb",
+        "mqtt_host": "127.0.0.1", "capacity": 10, "initial_occupancy": 0,
+        "entry_direction": "backward", "analyzers_json": lc_an,
+    })
+    prof_hb = build_profile(
+        "parking_counting_v1", vb_config=pc_hb, today_fn=lambda: day_hb["d"],
+        client_factory=lambda *a, **kw: hb_clients.append(FakeMqttClient(*a, **kw)) or hb_clients[-1],
+    )
+    prof_hb.connect()
+    hb_clients[0].simulate_connect()
+    day_hb["d"] = "2026-12-24"
+    prof_hb.publish_status_if_due()  # heartbeat advances self.day to Dec 24 first
+    prof_hb.emit_frame(dec23_ctx)    # delayed Dec 23 crossing arrives after rollover
+    assert prof_hb.day == "2026-12-24" and prof_hb.occupancy == 1 and prof_hb.in_today == 0
+    prof_hb.shutdown()
 
     # Different site_id with same stream_id gets isolated directory & starts fresh at initial_occupancy.
     pc_site_b = build_vb_config({
@@ -1456,7 +1478,8 @@ def test_parking_counting_and_slots_native_and_contracts(tmp_path, monkeypatch):
 
     monkeypatch.setenv("APPMGR_APPDATA_DIR", str(tmp_path / "appdata"))
     # 1) parking_counting_v1 over native libvb_algo_c line_cross + rollover + persistence.
-    day_box = {"d": "2026-12-23"}
+    import datetime as _dt
+    day_box = {"d": _dt.date.fromtimestamp(1700000000).isoformat()}
     state_dir = "custom-park"
     lc_an = json.dumps([{"name": "line_cross", "config": {
         "lines": [{"id": "gate", "a": [0.0, 0.5], "b": [1.0, 0.5]}],

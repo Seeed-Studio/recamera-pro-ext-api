@@ -165,14 +165,13 @@ class VisionGenericApp(App):
         extra_roots = [os.environ.get("APPMGR_MODELS_DIR", "/userdata/local/models")]
 
         if preloaded_path:
-            if has_vb_ov:
-                resolve_safe_model_path(cfg_mp, profile=profile, app_dir=app_dir, extra_roots=extra_roots)
-                if os.path.basename(cfg_mp) != os.path.basename(preloaded_path):
-                    raise ConfigError(f"configured model {cfg_mp!r} does not match preloaded model {preloaded_path!r}")
-            if flat_mp:
-                resolve_safe_model_path(flat_mp, profile=profile, app_dir=app_dir, extra_roots=extra_roots)
-                if os.path.basename(flat_mp) != os.path.basename(preloaded_path):
-                    raise ConfigError(f"model_path {flat_mp!r} conflicts with preloaded model {preloaded_path!r}")
+            real_preloaded = os.path.realpath(preloaded_path)
+            for label, raw in (
+                (("vb_config_json backend.model_path", cfg_mp),) if has_vb_ov else ()
+            ) + ((("model_path", flat_mp),) if flat_mp else ()):
+                resolved = resolve_safe_model_path(raw, profile=profile, app_dir=app_dir, extra_roots=extra_roots)
+                if resolved != real_preloaded:
+                    raise ConfigError(f"{label} {raw!r} conflicts with preloaded model {preloaded_path!r}")
             selected_path = preloaded_path
             logical_name = os.path.basename(cfg_mp if has_vb_ov else preloaded_path)
             manifest_classes = self._declared_model_classes()
@@ -203,7 +202,7 @@ class VisionGenericApp(App):
             else:
                 raw_model = ""
                 selected_path = resolve_safe_model_path("", profile=profile, app_dir=app_dir, extra_roots=extra_roots)
-            logical_name = os.path.basename(raw_model or PROFILE_DEFAULT_MODEL.get(profile, ""))
+            logical_name = os.path.basename((cfg_mp if has_vb_ov else raw_model) or PROFILE_DEFAULT_MODEL.get(profile, ""))
             classes, catalog_sha = resolve_catalog_model_classes(
                 selected_path, logical_name=logical_name, labels_override=explicit_labels, app_dir=app_dir,
             )

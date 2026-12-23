@@ -294,8 +294,9 @@ class ParkingCountingV1Profile(OutputProfile):
             cross_seq = self._seq.next()
             occ_seq = self._seq.next()
             next_occ = max(0, min(self.occupancy + (1 if direction == "in" else -1), self.capacity * HARD_MAX_FACTOR))
-            next_in = self.in_today + (1 if direction == "in" else 0)
-            next_out = self.out_today + (0 if direction == "in" else 1)
+            is_current_day = ev_day == self.day
+            next_in = self.in_today + (1 if is_current_day and direction == "in" else 0)
+            next_out = self.out_today + (1 if is_current_day and direction == "out" else 0)
             dur_exc: _PostCommitDurabilityError | None = None
             try:
                 self._commit_occupancy_values(next_occ, next_in, next_out, self.day)
@@ -357,7 +358,7 @@ class ParkingCountingV1Profile(OutputProfile):
                     )
                 self._pending.append((ctx.wall_ms, ev_day, dict(ev)))
             emitted.extend(self._drain_pending_locked())
-            if (roll_msg := self._rollover_locked(ctx.wall_ms)) is not None:
+            if (roll_msg := self._rollover_locked(now_ms())) is not None:
                 emitted.append((self.topic_occupancy, roll_msg))
         return emitted
 

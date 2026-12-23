@@ -654,6 +654,30 @@ def test_multimodel_selection_and_fail_closed_security(tmp_path, monkeypatch):
         "streams": [{"stream_id": "cam-0", "url": "recamera://frame.sock", "options": {"analyzers": []}}],
         "app": {"module": "x:Y", "options": {"labels": {"0": "person"}, "output": {"profile": "edge_security_v1"}}},
     }
+    # R6-M2: preloaded branch rejects distinct canonical files that share the same basename.
+    from kit.app import ModelRegistry, _ModelHandle
+    other_dir = models_dir / "other"
+    other_dir.mkdir()
+    dup_person = other_dir / "yolov8n_zoo_int8.rv1126b.rknn"
+    dup_person.write_bytes(b"fake-person-other")
+    a_dup = VisionGenericApp()
+    a_dup._manifest = {"models": []}
+    a_dup._bind_class_names([], str(app_dir))
+    reg_dup = ModelRegistry()
+    reg_dup._register("model", _ModelHandle("model", str(models_dir / "yolov8n_zoo_int8.rv1126b.rknn"), a_dup, SimpleNamespace(infer=lambda x: [], release=lambda: None)), ("first",))
+    a_dup.models = reg_dup
+    with pytest.raises(ConfigError, match="conflicts with preloaded model"):
+        a_dup.setup({"model_path": "models/other/yolov8n_zoo_int8.rv1126b.rknn", "vb_config_json": json.dumps(vb_ov)})
+    # R6-m1: symlink alias pointing to the same canonical target passes validation cleanly.
+    alias_person = models_dir / "alias.rknn"
+    alias_person.symlink_to(models_dir / "yolov8n_zoo_int8.rv1126b.rknn")
+    loads.clear()
+    a_alias = _new_app()
+    a_alias.setup({"model_path": "models/alias.rknn", "vb_config_json": json.dumps(vb_ov)})
+    try:
+        assert len(loads) == 1
+    finally:
+        a_alias.finish()
     # R5-m1: equivalent canonical paths (./models/... vs models/...) are accepted without false conflict.
     loads.clear()
     a_eq = _new_app()
