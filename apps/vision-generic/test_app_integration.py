@@ -450,13 +450,26 @@ def test_multimodel_selection_and_fail_closed_portable(tmp_path, monkeypatch):
         _new_app().setup({"profile": "parking_counting_v1", "state_dir": "../escape", "analyzers_json": lc_an})
     assert loads == []
 
-    # R2-M2: state_dir pointing to existing regular file config.json fails BEFORE _load_model.
-    cfg_file = tmp_path / "appdata" / "vision-generic" / "config.json"
-    cfg_file.parent.mkdir(parents=True, exist_ok=True)
-    cfg_file.write_text("{}", encoding="utf-8")
+    # R2-M2 + R3-M2: state_dir="config.json" rejected even when config.json does NOT exist yet!
     loads.clear()
-    with pytest.raises(ConfigError, match="state dir"):
+    with pytest.raises(ConfigError, match="reserved appdata"):
         _new_app().setup({"profile": "parking_counting_v1", "state_dir": "config.json", "analyzers_json": lc_an})
+    assert loads == []
+    # R3-M3: invalid preview_token fails BEFORE _load_model.
+    loads.clear()
+    with pytest.raises(ConfigError, match="preview_token"):
+        _new_app().setup({"profile": "edge_security_v1", "preview_port": 8123, "preview_token": "bad;token"})
+    assert loads == []
+    # R3-M1: public start(model_path=...) routes --model through setup() validation BEFORE _load_model runs!
+    loads.clear()
+    a_start = _new_app()
+    with pytest.raises(ConfigError, match="capacity"):
+        a_start.start(
+            model_path="models/yolov8n_zoo_int8.rv1126b.rknn",
+            app_dir=str(app_dir),
+            manifest={"id": "vision-generic", "models": []},
+            config={"profile": "edge_security_v1", "capacity": "bad"},
+        )
     assert loads == []
 
     # R2-m1: KeyboardInterrupt during _load_model closes native pipeline unconditionally.

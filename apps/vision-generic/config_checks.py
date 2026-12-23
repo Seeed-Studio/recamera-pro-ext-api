@@ -69,19 +69,42 @@ def validate_topic_root(value: Any) -> str:
     return root
 
 
-def opt_str(mapping: Mapping[str, Any], key: str, default: str = "", *, allow_empty: bool = True) -> str:
+_RESERVED_APPDATA_NAMES = frozenset(("config.json", "config.json.tmp", "manifest.json", "state.json"))
+
+
+def has_vb_config_override(mapping: Mapping[str, Any]) -> bool:
+    """Return True iff vb_config_json was explicitly supplied (rejecting non-str/dict types)."""
+    if "vb_config_json" not in mapping or mapping["vb_config_json"] is None:
+        return False
+    val = mapping["vb_config_json"]
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, dict):
+        return True
+    raise ConfigError(f"vb_config_json: must be a JSON string or object, got {type(val).__name__}")
+
+
+def validate_preview_token(token: str) -> str:
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E or ch in ';",\\' for ch in token):
+        raise ConfigError("preview_token must contain printable non-delimiter ASCII characters")
+    return token
+
+
+def opt_str(
+    mapping: Mapping[str, Any], key: str, default: str = "", *, allow_empty: bool = True, strip: bool = True
+) -> str:
     """Validate optional string field strictly without coercing non-strings via str()."""
     val = mapping.get(key)
     if val is None:
         return default
     if not isinstance(val, str):
         raise ConfigError(f"{key}: must be a string, got {type(val).__name__}")
-    stripped = val.strip()
-    if not stripped:
+    out = val.strip() if strip else val
+    if not (out.strip() if not strip else out):
         if key in mapping and not allow_empty:
             raise ConfigError(f"{key}: must be a non-empty string")
-        return default
-    return stripped
+        return out if (not strip and val != "") else default
+    return out
 
 
 def check_num(val: Any, name: str, lo: float, hi: float | None = None) -> float:
@@ -204,6 +227,9 @@ def resolve_safe_state_dir(
     if not cleaned:
         target = os.path.join(real_base, "parking-state", site_id, stream_id)
     else:
+        rel_parts = [p for p in cleaned.split("/") if p and p != "."]
+        if rel_parts and rel_parts[0] in _RESERVED_APPDATA_NAMES:
+            raise ConfigError(f"state_dir collides with reserved appdata path: {raw_dir!r}")
         root_cand = cleaned if os.path.isabs(cleaned) else os.path.join(real_base, cleaned)
         real_cand = os.path.realpath(root_cand)
         try:
@@ -211,6 +237,9 @@ def resolve_safe_state_dir(
                 raise ConfigError(f"state_dir escapes appdata root: {raw_dir!r}")
         except ValueError as exc:
             raise ConfigError(f"state_dir escapes appdata root: {raw_dir!r}") from exc
+        rel_to_base = os.path.relpath(real_cand, real_base)
+        if rel_to_base.split(os.sep, 1)[0] in _RESERVED_APPDATA_NAMES:
+            raise ConfigError(f"state_dir collides with reserved appdata path: {raw_dir!r}")
         target = os.path.join(real_cand, site_id, stream_id)
     real_target = os.path.realpath(target)
     try:

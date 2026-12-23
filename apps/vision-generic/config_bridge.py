@@ -13,6 +13,7 @@ from config_checks import (
     ConfigError,
     check_int,
     check_num,
+    has_vb_config_override,
     is_valid_topic_segment,
     opt_str,
     parse_classes,
@@ -21,6 +22,7 @@ from config_checks import (
     resolve_catalog_model_classes,
     resolve_safe_model_path,
     resolve_safe_state_dir,
+    validate_preview_token,
     validate_topic_root,
     verify_model_sha256,
     verify_profile_model_compatibility,
@@ -139,7 +141,8 @@ def _validate_app(out: dict[str, Any]) -> None:
     out_opts["publish_hz"] = check_num(out_opts.get("publish_hz", 1.0), "output.publish_hz", 0.1, 60.0)
     p_port = check_int(out_opts.get("preview_port", 0), "output.preview_port", 0, 65535)
     p_bind = opt_str(out_opts, "preview_bind", "127.0.0.1", allow_empty=False)
-    p_token = opt_str(out_opts, "preview_token", "")
+    p_token = validate_preview_token(opt_str(out_opts, "preview_token", "", strip=False))
+    out_opts["preview_advertise_host"] = opt_str(out_opts, "preview_advertise_host", "")
     if p_port > 0 and p_bind not in ("127.0.0.1", "::1", "localhost") and not p_token:
         raise ConfigError("non-loopback preview_bind requires preview_token")
     out_opts.update({"preview_port": p_port, "preview_bind": p_bind, "preview_token": p_token})
@@ -180,6 +183,9 @@ def validate_vb_config(cfg: Any) -> dict[str, Any]:
     mqtt["topic_root"] = validate_topic_root(mqtt.get("topic_root"))
     mqtt["port"] = check_int(mqtt.get("port", 1883), "mqtt.port", 1, 65535)
     mqtt["host"] = opt_str(mqtt, "host", "")
+    mqtt["username"] = opt_str(mqtt, "username", "", strip=False)
+    mqtt["password"] = opt_str(mqtt, "password", "", strip=False)
+    mqtt["keepalive_s"] = check_int(mqtt.get("keepalive_s", 30), "mqtt.keepalive_s", 1, 65535)
     mqtt["status_interval_s"] = check_num(mqtt.get("status_interval_s", 30.0), "mqtt.status_interval_s", 1.0, 3600.0)
     _validate_stream(out)
     _validate_app(out)
@@ -188,8 +194,8 @@ def validate_vb_config(cfg: Any) -> dict[str, Any]:
 
 def build_vb_config(flat: Mapping[str, Any], *, model_path: str = "", input_size: int = 640) -> dict[str, Any]:
     """Build and validate normalized vb.config/1 from flat form inputs or vb_config_json."""
-    if (raw_ov := flat.get("vb_config_json", "")) and (not isinstance(raw_ov, str) or raw_ov.strip()):
-        return validate_vb_config(parse_json_field(raw_ov, "vb_config_json", dict))
+    if has_vb_config_override(flat):
+        return validate_vb_config(parse_json_field(flat["vb_config_json"], "vb_config_json", dict))
     profile = opt_str(flat, "profile", "esk_hub_v1", allow_empty=False)
     if profile not in ALL_PROFILES:
         raise ConfigError(f"unknown profile {profile!r}")
@@ -207,6 +213,13 @@ def build_vb_config(flat: Mapping[str, Any], *, model_path: str = "", input_size
     default_model = PROFILE_DEFAULT_MODEL.get(profile, "models/yolov8n_zoo_int8.rv1126b.rknn")
     flat_mp = opt_str(flat, "model_path", "")
     flat_sha = opt_str(flat, "model_sha256", "").lower()
+    raw_trk = flat.get("tracker_enabled")
+    if raw_trk is None:
+        tracker_enabled = profile != "fire_smoke_v1"
+    elif isinstance(raw_trk, bool):
+        tracker_enabled = raw_trk
+    else:
+        raise ConfigError(f"tracker_enabled: must be a boolean, got {type(raw_trk).__name__}")
     return validate_vb_config({
         "schema": VB_SCHEMA, "device_id": device_id,
         "backend": {
@@ -217,7 +230,7 @@ def build_vb_config(flat: Mapping[str, Any], *, model_path: str = "", input_size
             "score_threshold": conf, "nms_threshold": iou,
         },
         "tracker": {
-            "enabled": bool(flat.get("tracker_enabled", profile != "fire_smoke_v1")),
+            "enabled": tracker_enabled,
             "iou_threshold": check_num(flat.get("track_iou", 0.2), "track_iou", 0.0, 1.0),
             "max_lost_s": check_num(flat.get("track_max_lost", 0.75), "track_max_lost", 0.0),
             "min_hits": 1, "class_aware": True, "anchor": "center",
@@ -226,8 +239,8 @@ def build_vb_config(flat: Mapping[str, Any], *, model_path: str = "", input_size
         "mqtt": {
             "host": opt_str(flat, "mqtt_host", ""),
             "port": check_int(flat.get("mqtt_port", 1883), "mqtt.port", 1, 65535),
-            "username": opt_str(flat, "mqtt_username", ""),
-            "password": opt_str(flat, "mqtt_password", ""),
+            "username": opt_str(flat, "mqtt_username", "", strip=False),
+            "password": opt_str(flat, "mqtt_password", "", strip=False),
             "topic_root": topic_root,
             "status_interval_s": check_num(flat.get("status_interval", 30), "status_interval", 1.0, 3600.0),
         },
@@ -241,7 +254,7 @@ def build_vb_config(flat: Mapping[str, Any], *, model_path: str = "", input_size
                 "profile": profile, "publish_hz": check_num(flat.get("publish_hz", 1.0), "publish_hz", 0.1, 60.0),
                 "preview_port": check_int(flat.get("preview_port", 0), "preview_port", 0, 65535),
                 "preview_bind": opt_str(flat, "preview_bind", "127.0.0.1", allow_empty=False),
-                "preview_token": opt_str(flat, "preview_token", ""),
+                "preview_token": opt_str(flat, "preview_token", "", strip=False),
                 "preview_advertise_host": opt_str(flat, "preview_advertise_host", ""),
                 "site_id": site_id,
                 "capacity": check_int(flat.get("capacity", 50), "capacity", 0, 100000),

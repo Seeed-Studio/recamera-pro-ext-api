@@ -16,7 +16,7 @@ from config_bridge import (
     verify_model_sha256,
     verify_profile_model_compatibility,
 )
-from config_checks import opt_str, parse_json_field
+from config_checks import has_vb_config_override, opt_str, parse_json_field
 from decoder import LetterboxGeom, decode_outputs, label_for
 from preview_server import FrameStore, cap_osd_payload, start_preview_server
 from profiles import build_profile
@@ -73,6 +73,7 @@ class VisionGenericApp(App):
         self._selected_model_logical: str = ""
         self._resolved_model_path: str = ""
         self._model_handle: Any = None
+        self._cli_model_path: str = ""
         self._app_dir: str | None = None
         self._cfg_lock = threading.Lock()
         self._conf_override: float | None = None
@@ -80,6 +81,14 @@ class VisionGenericApp(App):
         self._last_frame_mono: float | None = None
         self._hb_stop = threading.Event()
         self._hb_thread: threading.Thread | None = None
+
+    def start(self, model_path: str | None = None, **kwargs: Any):
+        """Route explicit Kit --model overrides through setup() validation before NPU load."""
+        self._cli_model_path = model_path or ""
+        try:
+            return super().start(None, **kwargs)
+        finally:
+            self._cli_model_path = ""
 
     def _bind_class_names(self, decls: list[dict], app_dir: str | None) -> None:
         self._app_dir = app_dir
@@ -136,10 +145,9 @@ class VisionGenericApp(App):
         *,
         preloaded_path: str = "",
     ) -> tuple[str, str, list[str], str]:
-        """Unified validation for catalog, custom, and Kit-preloaded models before NPU/pipeline load."""
+        """Unified validation for catalog, custom, CLI --model, and preloaded models before NPU/pipeline load."""
         profile = vb_config["app"]["options"]["output"]["profile"]
-        raw_ov = init_flat.get("vb_config_json", "")
-        has_vb_ov = bool(raw_ov) and (not isinstance(raw_ov, str) or bool(raw_ov.strip()))
+        has_vb_ov = has_vb_config_override(init_flat)
         flat_mp = opt_str(init_flat, "model_path", "")
         cfg_mp = str(vb_config["backend"]["model_path"])
         if has_vb_ov and flat_mp and flat_mp != cfg_mp:
@@ -156,8 +164,17 @@ class VisionGenericApp(App):
         else:
             raw_lbl_dict = parse_json_field(init_flat.get("labels_json", ""), "labels_json", dict)
         explicit_labels = raw_lbl_dict if raw_lbl_dict else None
+        extra_roots = [os.environ.get("APPMGR_MODELS_DIR", "/userdata/local/models")]
 
         if preloaded_path:
+            if has_vb_ov:
+                resolve_safe_model_path(cfg_mp, profile=profile, app_dir=app_dir, extra_roots=extra_roots)
+                if os.path.basename(cfg_mp) != os.path.basename(preloaded_path):
+                    raise ConfigError(f"configured model {cfg_mp!r} does not match preloaded model {preloaded_path!r}")
+            if flat_mp:
+                resolve_safe_model_path(flat_mp, profile=profile, app_dir=app_dir, extra_roots=extra_roots)
+                if os.path.basename(flat_mp) != os.path.basename(preloaded_path):
+                    raise ConfigError(f"model_path {flat_mp!r} conflicts with preloaded model {preloaded_path!r}")
             selected_path = preloaded_path
             logical_name = os.path.basename(cfg_mp if has_vb_ov else preloaded_path)
             manifest_classes = self._declared_model_classes()
@@ -168,9 +185,13 @@ class VisionGenericApp(App):
                     selected_path, logical_name=logical_name, labels_override=explicit_labels, app_dir=app_dir,
                 )
         else:
-            raw_model = cfg_mp if has_vb_ov else flat_mp
+            cli_mp = self._cli_model_path.strip()
+            if cli_mp and flat_mp and cli_mp != flat_mp:
+                raise ConfigError(f"--model {cli_mp!r} conflicts with model_path {flat_mp!r}")
+            if cli_mp and has_vb_ov and os.path.basename(cli_mp) != os.path.basename(cfg_mp):
+                raise ConfigError(f"--model {cli_mp!r} conflicts with vb_config_json backend.model_path {cfg_mp!r}")
+            raw_model = cli_mp or (cfg_mp if has_vb_ov else flat_mp)
             logical_name = os.path.basename(raw_model or PROFILE_DEFAULT_MODEL.get(profile, ""))
-            extra_roots = [os.environ.get("APPMGR_MODELS_DIR", "/userdata/local/models")]
             selected_path = resolve_safe_model_path(raw_model, profile=profile, app_dir=app_dir, extra_roots=extra_roots)
             classes, catalog_sha = resolve_catalog_model_classes(
                 selected_path, logical_name=logical_name, labels_override=explicit_labels, app_dir=app_dir,
@@ -458,8 +479,14 @@ class VisionGenericApp(App):
             events=list(res.get("events", [])), states=dict(res.get("states", {})),
             health=self.health(), frame_rgb=frame.data if self.model_frame == "hw" else None,
         )
-        self._profile.emit_frame(ctx)
-        self._profile.publish_status_if_due()
+        try:
+            self._profile.emit_frame(ctx)
+        except OSError as exc:
+            LOG.error("profile emit failed (pending transitions retained): %s", exc)
+        try:
+            self._profile.publish_status_if_due()
+        except OSError as exc:
+            LOG.error("profile status failed: %s", exc)
         self._emit_osd(osd, float(frame.pts), t0)
 
     def _run_heartbeat(self) -> None:

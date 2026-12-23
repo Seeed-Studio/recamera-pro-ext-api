@@ -1231,14 +1231,15 @@ def test_parking_state_ordering_recovery_and_rollover_portable(tmp_path, monkeyp
     cli.simulate_connect()
     assert prof.mqtt.flush(timeout=1.0)
     seqs = [json.loads(p[1])["seq"] for p in cli.published]
-    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs) and seqs == [0, 1, 2]
+    # Event 1 (retained across disk-full error!) + Event 2 + reconnect boot = [0,1,2,3,4], occ=4.
+    assert seqs == [0, 1, 2, 3, 4] and prof.occupancy == 4
 
     # m1: midnight rollover fires on heartbeat even with no frames arriving.
     day_box["d"] = "2026-12-24"
     prof.publish_status_if_due()
     assert prof.mqtt.flush(timeout=1.0)
     roll = json.loads(cli.published[-1][1])
-    assert roll["reason"] == "daily_rollover" and roll["in_today"] == 0 and roll["occupancy"] == 3
+    assert roll["reason"] == "daily_rollover" and roll["in_today"] == 0 and roll["occupancy"] == 4
     prof.shutdown()
 
     # M9 + M10: corrupt seq.json / list JSON / partial occupancy / wrong site_id fail closed.
@@ -1256,10 +1257,16 @@ def test_parking_state_ordering_recovery_and_rollover_portable(tmp_path, monkeyp
         build_profile("parking_counting_v1", vb_config=pc_cfg)
     occ_file.write_text(json.dumps({"site_id": "lot-a", "camera_id": "gate-1", "occupancy": 5, "in_today": 1, "out_today": 0, "day": "2026-12-24"}), encoding="utf-8")
 
-    # R2-B1: occupancy.json without seq.json fails closed instead of resetting seq to 0.
+    # R2-B1 + R3-B1: occupancy.json without seq.json fails closed for BOTH counting AND slots profiles.
     seq_file.unlink()
     with pytest.raises(ConfigError, match="without seq.json"):
         build_profile("parking_counting_v1", vb_config=pc_cfg)
+    ps_same_cfg = build_vb_config({
+        "profile": "parking_slots_v1", "site_id": "lot-a", "stream_id": "gate-1",
+        "analyzers_json": json.dumps([{"name": "slot_coverage", "config": {"slots": [{"id": "s1", "polygon": [[0.1, 0.2], [0.5, 0.2], [0.5, 0.8], [0.1, 0.8]]}]}}]),
+    })
+    with pytest.raises(ConfigError, match="without seq.json"):
+        build_profile("parking_slots_v1", vb_config=ps_same_cfg)
     seq_file.write_text(json.dumps({"site_id": "lot-a", "camera_id": "gate-1", "reserved": 64}), encoding="utf-8")
 
     # R2-M5: failed seq.json write on midnight rollover leaves day/in_today intact so next heartbeat retries.
@@ -1304,6 +1311,23 @@ def test_parking_state_ordering_recovery_and_rollover_portable(tmp_path, monkeyp
         ]))
     assert prof_r.occupancy == occ_before and prof_r.in_today == 0
     monkeypatch.setattr(parking_mod, "_atomic_write_json", orig_write)
+    # R3-M6: dir fsync failure after os.replace reconciles memory with visible disk state (no double count).
+    orig_fsync_dir = parking_mod._fsync_dir
+    def _boom_dir_fsync(directory):
+        raise OSError(5, "EIO dir fsync")
+    occ_pre_eio = prof_r.occupancy
+    monkeypatch.setattr(parking_mod, "_fsync_dir", _boom_dir_fsync)
+    with pytest.raises(OSError, match="EIO dir fsync"):
+        prof_r.emit_frame(_ctx(seq=100, t=15.1, events=[
+            {"type": "line_cross", "track_id": 6, "fields": {"direction": "backward", "class_id": 2, "score": 0.9}},
+        ]))
+    assert prof_r.occupancy == occ_pre_eio + 1
+    assert json.loads((prof_r._state_dir / "occupancy.json").read_text(encoding="utf-8"))["occupancy"] == occ_pre_eio + 1
+    # Pending event 99 was committed/popped (never double-counted); event 100 stays safely queued for retry.
+    assert len(prof_r._pending) == 1 and prof_r._pending[0][1]["track_id"] == 6
+    monkeypatch.setattr(parking_mod, "_fsync_dir", orig_fsync_dir)
+    prof_r.publish_status_if_due()
+    assert prof_r.occupancy == occ_pre_eio + 2 and len(prof_r._pending) == 0
     prof_r.shutdown()
 
     # Different site_id with same stream_id gets isolated directory & starts fresh at initial_occupancy.
@@ -1354,9 +1378,21 @@ def test_parking_state_ordering_recovery_and_rollover_portable(tmp_path, monkeyp
         prof_sl.emit_frame(_ctx(seq=2, t=12.0, events=[]))
     assert prof_sl._stream_ok is False and prof_sl._saved_states is not None
     monkeypatch.setattr(parking_mod, "_atomic_write_json", orig_write)
+    # R3-M5 + R3-m1: native slot_change lost during failed seq write is retained in _pending_updates
+    # and emitted on next event-free frame; recovery reports restored slot ID in changed[].
     rec = prof_sl.emit_frame(_ctx(seq=2, t=12.0, events=[]))
     assert len(rec) == 1 and rec[0][1]["stream_ok"] is True and rec[0][1]["occupied"] == 1
+    assert rec[0][1]["changed"] == ["s1"]
     assert rec[0][1]["slots"][0]["state"] == "occupied" and rec[0][1]["slots"][0]["cover"] == 0.8
+    prof_sl._seq._seq = prof_sl._seq._reserved
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", _fail_slot_seq)
+    with pytest.raises(OSError, match="slot seq disk full"):
+        prof_sl.emit_frame(_ctx(seq=3, t=12.1, events=[
+            {"type": "slot_change", "fields": {"slot_id": "s1", "state": "free", "coverage": 0.0}},
+        ]))
+    monkeypatch.setattr(parking_mod, "_atomic_write_json", orig_write)
+    retried = prof_sl.emit_frame(_ctx(seq=4, t=12.2, events=[]))
+    assert len(retried) == 1 and retried[0][1]["free"] == 1 and retried[0][1]["changed"] == ["s1"]
     prof_sl.shutdown()
 
 

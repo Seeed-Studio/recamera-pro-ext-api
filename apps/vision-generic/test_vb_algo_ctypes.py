@@ -19,12 +19,6 @@ from vb_algo_ctypes import VbAlgoError, VbPipeline, load_library
 def _resolve_fixtures_dir() -> Path | None:
     if env_dir := os.environ.get("VB_FIXTURES_DIR"):
         return Path(env_dir)
-    for candidate in (
-        Path(__file__).resolve().parents[3] / "retail-vision" / "contracts" / "fixtures" / "vb" / "analyzers",
-        Path("/home/harvest/project/retail-vision/contracts/fixtures/vb/analyzers"),
-    ):
-        if candidate.is_dir():
-            return candidate
     return None
 
 

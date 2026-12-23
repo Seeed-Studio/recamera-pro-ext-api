@@ -227,6 +227,23 @@ def test_edge_security_and_parking_config_and_compatibility():
     }
     with pytest.raises(ConfigError, match="capacity"):
         build_vb_config({"vb_config_json": json.dumps(bad_cap_ov)})
+    # R3-M3: preview_token syntax and mqtt.keepalive_s checked in shared config validation.
+    with pytest.raises(ConfigError, match="preview_token"):
+        build_vb_config({"preview_port": 8123, "preview_token": "bad;token"})
+    bad_ka_ov = json.loads(json.dumps(bad_cap_ov))
+    bad_ka_ov["app"]["options"]["output"]["capacity"] = 10
+    bad_ka_ov["mqtt"]["keepalive_s"] = "bad"
+    with pytest.raises(ConfigError, match="keepalive_s"):
+        build_vb_config({"vb_config_json": json.dumps(bad_ka_ov)})
+    # R3-M4: false-valued vb_config_json and non-bool tracker_enabled fail closed.
+    for bad_ov in (False, 0, [], {}):
+        with pytest.raises(ConfigError):
+            build_vb_config({"vb_config_json": bad_ov})
+    with pytest.raises(ConfigError, match="tracker_enabled"):
+        build_vb_config({"tracker_enabled": "false"})
+    # R3-M7: MQTT credentials preserve leading/trailing whitespace verbatim.
+    cred_cfg = build_vb_config({"mqtt_username": " user ", "mqtt_password": " abc "})
+    assert cred_cfg["mqtt"]["username"] == " user " and cred_cfg["mqtt"]["password"] == " abc "
 
     # Fail-closed parking validations.
     for bad_cfg in (
@@ -318,6 +335,6 @@ def test_resolve_safe_model_path_and_catalog_lookup(tmp_path):
     esc_link = appdata / "vision-generic" / "esc-state"
     esc_link.parent.mkdir(parents=True, exist_ok=True)
     esc_link.symlink_to(tmp_path)
-    for bad_state in ("../outside", "/tmp/evil-state", "a\\b", "a\x00b", "esc-state"):
+    for bad_state in ("../outside", "/tmp/evil-state", "a\\b", "a\x00b", "esc-state", "config.json", "config.json/sub"):
         with pytest.raises(ConfigError):
             resolve_safe_state_dir(bad_state, app_id="vision-generic", site_id="lot-a", stream_id="cam-0", appdata_dir=str(appdata))
