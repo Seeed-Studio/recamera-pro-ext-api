@@ -66,7 +66,7 @@ N_GREY = 2                      # camera warm-up placeholders, both paths skip
 N_REAL = 22                     # real frames offered by the fake source
 DT = 0.2                        # seconds between frames
 
-DET_MODEL = "models/yolov8n_face_rawhead_fp16.rknn"
+DET_MODEL = "models/yunet_face_640_fp16.rknn"
 
 GRID = 20                       # single FPN level: 20x20 @ stride 32
 REG_MAX = 16
@@ -738,7 +738,7 @@ class FacemeshNewShapeTests(_Base):
         try:
             self.assertEqual(len(app.models), 2)
             self.assertEqual(os.path.basename(app.models.det.path),
-                             "yolov8n_face_rawhead_fp16.rknn")
+                             "yunet_face_640_fp16.rknn")
             self.assertEqual(os.path.basename(app.models.lmk.path),
                              "face_landmark_fp16.rknn")
             self.assertTrue(os.path.isabs(app.models.lmk.path))

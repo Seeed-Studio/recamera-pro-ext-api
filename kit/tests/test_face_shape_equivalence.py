@@ -95,7 +95,7 @@ N_GREY = 2                      # camera warm-up placeholders, both paths skip
 N_REAL = 10                     # real frames offered by the fake source
 DT = 0.2                        # seconds between frames
 
-DET_MODEL = "models/yolov8n_face_rawhead_fp16.rknn"
+DET_MODEL = "models/yunet_face_640_fp16.rknn"
 
 GRID = 20                       # single FPN level: 20x20 @ stride 32
 STRIDE = DET_SIZE // GRID
@@ -275,10 +275,14 @@ class _FakeFairFaceModel:
         self.vec_fn = vec_fn or _default_ff_vec
 
     def infer(self, x):
+        import inspect
         self.input_shapes.append(tuple(np.asarray(x).shape))
         k = self.calls
         self.calls += 1
-        race, gender, age = self.vec_fn(k)
+        if len(inspect.signature(self.vec_fn).parameters) >= 2:
+            race, gender, age = self.vec_fn(k, x)
+        else:
+            race, gender, age = self.vec_fn(k)
         vec = np.full((1, 18), 0.1, dtype=np.float32)
         vec[0, 0 + (race % 7)] = 3.0       # race head  [0:7]
         vec[0, 7 + (gender % 2)] = 2.5     # gender head [7:9]
@@ -699,10 +703,10 @@ class FaceStage1ContractTests(_Base):
         demog = [e for e in evs if e["kind"] == "demographics"]
         self.assertGreater(len(faces), 0, "no face attribute events")
         self.assertGreater(len(demog), 0, "the aggregation window never fired")
-        self.assertTrue(any(e["emotion"] is None for e in faces),
-                        "every face carried an emotion: the interval never skipped")
-        self.assertTrue(any(e["emotion"] is not None for e in faces),
-                        "no face ever carried an emotion")
+        self.assertTrue(all(e["emotion"] is None for e in faces),
+                        "non-commercial emotion must remain omitted by default")
+        self.assertTrue(any(e["gender"] is not None for e in faces),
+                        "no face ever carried FairFace attributes")
         self.assertTrue(any(len(dets) == 0 for _pts, _sid, dets in new_s),
                         "the no-face frame is missing from the fixture")
         self.assertTrue(
@@ -740,20 +744,17 @@ class FaceStage1ContractTests(_Base):
             print(f"frame {i}: pts={round(pts, 2)} "
                   f"ids={[e['track_id'] for e in fe]} "
                   f"stable={[e['stable'] for e in fe]} "
-                  f"emotion={[e['emotion'] for e in fe]} "
+                  f"gender={[e.get('gender') for e in fe]} "
                   f"demographics={_demographics(p) or None}")
         self.assertEqual(old_tbl, new_tbl,
                          "stage-1 detections diverged from the legacy path")
 
-    def test_emotion_interval_cadence(self):
-        """Stage 3 must run on frames 3/6/9 only, and cache in between."""
+    def test_non_commercial_emotion_omitted_by_default(self):
+        """Commercially clean default omits AffectNet emotion model."""
         self._run_new(EFF)
-        emo_calls = self.emo_models[-1].calls
-        ff_calls = self.ff_models[-1].calls
-        print(f"\nfairface calls={ff_calls} emotion calls={emo_calls}")
-        self.assertGreater(emo_calls, 0, "stage 3 never ran")
-        self.assertLess(emo_calls, ff_calls,
-                        "stage 3 ran as often as stage 2: the interval is dead")
+        self.assertEqual(len(self.emo_models), 0,
+                         "AffectNet emotion model must not be loaded by default")
+        self.assertGreater(self.ff_models[-1].calls, 0, "FairFace stage 2 never ran")
 
     def test_detector_infer_count_matches_legacy(self):
         """Stage 1 runs exactly as often as it used to -- and ONLY stage 1.
@@ -773,7 +774,7 @@ class FaceStage1ContractTests(_Base):
         self._reset_spies()
         self._run_new(EFF)
         new_det = self.det_models[-1].calls
-        new_cls = (self.ff_models[-1].calls, self.emo_models[-1].calls)
+        new_cls = (self.ff_models[-1].calls, 0)
         print(f"\ndetector infer calls: OLD {old_det} NEW {new_det}")
         print(f"classifier calls (fairface, emotion) -- NOT compared: "
               f"OLD {old_cls} NEW {new_cls}")
@@ -802,17 +803,13 @@ class FaceFrameGeometryTests(_Base):
         self._run_new(EFF)
         det_shapes = set(self.det_models[-1].input_shapes)
         ff_shapes = set(self.ff_models[-1].input_shapes)
-        emo_shapes = set(self.emo_models[-1].input_shapes)
         print("det infer input shapes:", det_shapes)
         print("fairface infer input shapes:", ff_shapes)
-        print("emotion infer input shapes:", emo_shapes)
         print("crop out_size values:", set(self.crop_out_sizes))
         self.assertEqual(det_shapes, {(DET_SIZE, DET_SIZE, 3)},
                          "self.pre() did not letterbox to the stage-1 640")
         self.assertEqual(ff_shapes, {(CLS_SIZE, CLS_SIZE, 3)},
                          "FairFace did not get a 224x224 ROI")
-        self.assertEqual(emo_shapes, {(CLS_SIZE, CLS_SIZE, 3)},
-                         "the emotion model did not get a 224x224 ROI")
         self.assertEqual(set(self.crop_out_sizes), {CLS_SIZE})
 
     def test_new_app_uses_hw_roi_frame_mode(self):
@@ -970,41 +967,49 @@ class FaceAccuracyBehaviourTests(_Base):
         self.det_faces_fn = self._swap_det_faces
         self.emo_idx_fn = self._emotion_from_roi
 
-    def test_emotion_follows_track_id_not_list_index(self):
+    def test_track_identity_follows_person_not_list_index(self):
         self._arm_swap_fixture()
-        sink, _ = self._run_new(self._SWAP_EFF)
+        # Distinguishable FairFace predictions per person based on ROI pixel mean:
+        # _painted_frames paints A dark (<128) and B bright (>=128).
+        orig_ff = self.ff_vec_fn
+        def _ff_from_roi(_k, roi):
+            is_a = float(np.mean(roi)) < 128.0
+            return (0, 0, 3) if is_a else (1, 1, 5)
+        self.ff_vec_fn = _ff_from_roi
+        try:
+            sink, _ = self._run_new(self._SWAP_EFF)
+        finally:
+            self.ff_vec_fn = orig_ff
         payloads = [p for p, _ in sink.payloads]
 
-        expected = {"A": "Anger", "B": "Happiness"}
+        expected_gender = {"A": "Male", "B": "Female"}
         ids = {"A": set(), "B": set()}
+        genders = {"A": set(), "B": set()}
         orderings = set()
-        checked = 0
         for i, p in enumerate(payloads):
             fe = _face_events(p)
             self.assertEqual(len(fe), 2, f"frame {i}: expected 2 faces")
             orderings.add(tuple(_side(e["box"]) for e in fe))
-            print(f"frame {i}: " + "  ".join(
-                f"{_side(e['box'])}(id={e['track_id']},emo={e['emotion']})"
-                for e in fe))
             for e in fe:
                 who = _side(e["box"])
                 ids[who].add(e["track_id"])
-                if e["emotion"] is None:
-                    continue          # no emotion evidence accumulated yet
-                checked += 1
-                self.assertEqual(
-                    e["emotion"], expected[who],
-                    f"frame {i}: person {who} was handed "
-                    f"{e['emotion']!r} -- the other person's emotion")
+                if e.get("gender") is not None:
+                    genders[who].add(e["gender"])
+                    self.assertEqual(
+                        e["gender"], expected_gender[who],
+                        f"frame {i}: person {who} got {e['gender']!r} instead of {expected_gender[who]!r}"
+                    )
 
         self.assertEqual(len(orderings), 2,
                          "the detection ordering never swapped: the fixture "
                          "cannot detect a slot-keyed cache")
-        self.assertGreater(checked, 0, "no face ever carried an emotion")
         for who in ("A", "B"):
             self.assertEqual(len(ids[who]), 1,
                              f"person {who} was given more than one track_id: "
                              f"{sorted(ids[who])}")
+            self.assertEqual(genders[who], {expected_gender[who]},
+                             f"person {who} received wrong/missing gender attributions: "
+                             f"{sorted(genders[who])}")
         self.assertNotEqual(ids["A"], ids["B"],
                             "both people share a track_id")
 
@@ -1039,12 +1044,9 @@ class FaceAccuracyBehaviourTests(_Base):
         sink, _ = self._run_new(eff)
 
         ff_calls = self.ff_models[-1].calls
-        emo_calls = self.emo_models[-1].calls
         print(f"\nmin_face_px={eff['min_face_px']} (faces are {FACE_SIDE_PX}px) "
-              f"-> fairface calls={ff_calls} emotion calls={emo_calls} "
-              f"crops={len(self.crop_source_shapes)}")
+              f"-> fairface calls={ff_calls} crops={len(self.crop_source_shapes)}")
         self.assertEqual(ff_calls, 0, "stage 2 ran on a gated face")
-        self.assertEqual(emo_calls, 0, "stage 3 ran on a gated face")
         self.assertEqual(self.crop_source_shapes, [],
                          "a gated face was still cropped (inference budget "
                          "spent before the gate)")
@@ -1182,7 +1184,7 @@ class FaceNewShapeTests(_Base):
 
     def test_params_auto_bound_from_manifest_schema(self):
         app = self._started({"confidence": 0.55, "iou": 0.5, "max_faces": 3.0,
-                             "crop_pad": 0.3, "emotion_interval": 4.0,
+                             "crop_pad": 0.3,
                              "aggregate_window_sec": 12.0,
                              "privacy_blur": False})
         try:
@@ -1190,7 +1192,6 @@ class FaceNewShapeTests(_Base):
             self.assertEqual(app.iou, 0.5)
             self.assertEqual(app.max_faces, 3.0)
             self.assertEqual(app.crop_pad, 0.3)
-            self.assertEqual(app.emotion_interval, 4.0)
             self.assertEqual(app.aggregate_window_sec, 12.0)
             self.assertIs(app.privacy_blur, False)
         finally:
@@ -1285,17 +1286,14 @@ class FaceNewShapeTests(_Base):
         finally:
             app.finish()
 
-    def test_all_three_models_come_from_the_registry(self):
+    def test_both_models_come_from_the_registry(self):
         app = self._started()
         try:
-            self.assertEqual(len(app.models), 3)
+            self.assertEqual(len(app.models), 2)
             self.assertEqual(os.path.basename(app.models.det.path),
-                             "yolov8n_face_rawhead_fp16.rknn")
+                             "yunet_face_640_fp16.rknn")
             self.assertEqual(os.path.basename(app.models["fairface_fp16"].path),
                              "fairface_fp16.rknn")
-            self.assertEqual(
-                os.path.basename(app.models["emotion_enet_b0_fp16"].path),
-                "emotion_enet_b0_fp16.rknn")
             self.assertTrue(os.path.isabs(app.models["fairface_fp16"].path))
             self.assertFalse(hasattr(app, "ff_model"),
                              "the hand-rolled stage-2 loader should be gone")
@@ -1304,12 +1302,11 @@ class FaceNewShapeTests(_Base):
         finally:
             app.finish()
 
-    def test_classify_alias_is_ambiguous_by_design(self):
-        """Two models claim task `classify`, so the alias must NOT resolve."""
+    def test_classify_alias_resolves_to_fairface(self):
+        """With non-commercial emotion omitted, FairFace is the sole classify model."""
         app = self._started()
         try:
-            with self.assertRaises(AttributeError):
-                _ = app.models.cls
+            self.assertIs(app.models.cls, app.models["fairface_fp16"])
         finally:
             app.finish()
 

@@ -190,10 +190,8 @@ def test_face_loop_keeps_original_roi_source_and_per_track_evidence(monkeypatch)
     app = module.FaceAnalysisApp()
     detector = Detector()
     fairface = Classifier(18, indices=(0, 7, 9))
-    emotion = Classifier(8)
     register(app, "detector", detector, ("det",))
     register(app, module.FF_ID, fairface)
-    register(app, module.EMO_ID, emotion)
     app.setup({})
     detections = [{"box": [100, 100, 260, 260], "score": 0.95, "cls": 0},
                   {"box": [830, 100, 990, 260], "score": 0.90, "cls": 0}]
@@ -202,7 +200,7 @@ def test_face_loop_keeps_original_roi_source_and_per_track_evidence(monkeypatch)
     emitted = emissions(app)
     app.run()
     assert detector.calls == 4 and len(rga.dma) == 4
-    assert len(fairface.inputs) == len(emotion.inputs) == len(rga.crops) == 8
+    assert len(fairface.inputs) == len(rga.crops) == 8
     assert all(pixels.shape == (224, 224, 3) for pixels in fairface.inputs)
     assert [int(pixels[0, 0, 0]) for pixels in fairface.inputs] == [10, 11, 20, 21, 30, 31, 40, 41]
     # The right-hand face is beyond the detector's 640-wide letterbox; reaching

@@ -7,7 +7,7 @@ Migrated to the new kit shape (internal/KIT_APP_SHAPE_SPEC.md §1/§3): `run()`
 owns the loop and the two-stage cascade reads top to bottom as ordinary Python:
 
   frame -> self.pre()             letterbox to 640 (manifest models[0].input)
-        -> self.models.det        YOLOv8n-face rawhead
+        -> self.models.det        YuNet-640 (MIT, OpenCV Zoo)
         -> face_post.postprocess  face boxes in ORIGINAL pixels, score-desc
         -> self.cascade.process   <-- stage 2, an ordinary call in run():
                                   crop a padded SQUARE ROI out of the FULL-RES
@@ -41,7 +41,7 @@ derived objects (`self.cascade`, `self.logic`) BY IN-PLACE MUTATION.
 
 Run on device (inference requires root):
     python3 -m kit.run /userdata/local/apps/facemesh-reader \
-        --model models/yolov8n_face_rawhead_fp16.rknn --sink ws --port 8124
+        --model models/yunet_face_640_fp16.rknn --sink ws --port 8124
 """
 
 from kit.app import App, run_app
