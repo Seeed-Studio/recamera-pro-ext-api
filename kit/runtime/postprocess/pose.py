@@ -8,7 +8,7 @@ in-graph concat/decode (see models/convert/export_pose.py):
     per FPN stride s in {8, 16, 32}:
         box branch  [1, 64, H, W]   -> DFL(reg_max=16) -> l,t,r,b distances
         cls branch  [1,  1, H, W]   -> person score (single class)
-        kpt branch  [1, 51, H, W]   -> 17 keypoints, each (x, y, conf)
+        kpt branch  [1, 3*K, H, W]  -> K keypoints (default 17), each (x, y, conf)
 
 Keypoint decode (ultralytics convention, anchors = grid + 0.5, so
 anchors - 0.5 is the integer grid index):
@@ -17,7 +17,7 @@ anchors - 0.5 is the integer grid index):
     kc = sigmoid(raw_conf)
 
 Output: list of dicts
-    {box:[x1,y1,x2,y2], score:float, keypoints:[[x,y,conf] * 17]}
+    {box:[x1,y1,x2,y2], score:float, keypoints:[[x,y,conf] * K]}
 with boxes AND keypoints mapped back to the ORIGINAL image via LetterboxInfo.
 """
 from __future__ import annotations
@@ -101,18 +101,21 @@ def _decode_pose(outputs: Sequence[np.ndarray], conf_thres: float,
 
 
 def postprocess(outputs, info, conf_thres: float = 0.4, iou_thres: float = 0.45,
-                input_size: int = 640, kpt_thres: float = 0.5):
+                input_size: int = 640, kpt_thres: float = 0.5,
+                n_kpt: int = N_KPT):
     """
     outputs : list of raw RKNN output tensors (9 branches).
     info    : preprocess.LetterboxInfo (scale + padding for un-letterboxing).
     Returns list of person dicts sorted by score descending:
-        {box:[x1,y1,x2,y2], score, keypoints:[[x,y,conf]*17]}
+        {box:[x1,y1,x2,y2], score, keypoints:[[x,y,conf]*n_kpt]}
+    `n_kpt` is the model's keypoint count (17 for COCO, 33 for BlazePose).
     Boxes and keypoints are in ORIGINAL-image pixel coordinates. Keypoints
     below `kpt_thres` keep their coordinates but the caller should treat their
     confidence as the visibility gate.
     """
     outputs = [np.asarray(o) for o in outputs]
-    xyxy, scores, kpts = _decode_pose(outputs, conf_thres, input_size)
+    xyxy, scores, kpts = _decode_pose(outputs, conf_thres, input_size,
+                                      n_kpt=n_kpt)
 
     # single-class (person) NMS
     keep = nms(xyxy, scores, iou_thres)
