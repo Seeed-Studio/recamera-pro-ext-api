@@ -1,0 +1,24 @@
+Rehab Posture Analysis
+Licensed under the Apache License 2.0.
+
+Bundled models
+--------------
+models/mediapipe_pose_detector_rv1126b_fp16.rknn
+models/mediapipe_pose_landmark_full_rv1126b_fp16.rknn
+
+Converted to RKNN (FP16, RV1126B) from the MediaPipe Pose Landmarker (Full) bundle, without retraining. The
+segmentation and 3D world-landmark outputs were removed.
+
+  Source   https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task
+           last modified 2023-04-28, 9398198 bytes
+  SHA-256  4eaa5eb7a98365221087693fcc286334cf0858e2eb6e15b506aa4a7ecdcec4ad  pose_landmarker_full.task
+           04f5a96483f8ce5913f8730ad2aa0c4c999c80a4b75653bc0e4712de18e104b2  pose_detector.tflite
+           82be6d591b9dad7d29fe21dc9fd892bf8b9602c458fb05209283de8282a0c488  pose_landmarks_detector.tflite
+  License  Apache License 2.0, Copyright Google LLC
+  Card     https://storage.googleapis.com/mediapipe-assets/Model%20Card%20BlazePose%20GHUM%203D.pdf
+
+pose_blazepose.py reimplements the decoding and crop geometry of the MediaPipe pose graphs
+(https://github.com/google-ai-edge/mediapipe, Apache License 2.0).
+
+The app follows one person. The model card lists several people in the image, people more than about 4 m away and
+a hidden head as out of scope, and states that it is not intended for human life-critical decisions.
