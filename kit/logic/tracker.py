@@ -100,7 +100,6 @@ class Tracker:
         self.cfg = (config or TrackerConfig()).clamp()
         self._tracks: Dict[int, Track] = {}
         self._next_id: int = 1
-        self._last_t: float = -1.0
         # Ids created / removed during the most recent update() call. Lets an app
         # do appearance-based entry/exit counting (new id = entry, removed id =
         # exit) faithfully -- removal fires only after the lost budget, so brief
@@ -217,8 +216,6 @@ class Tracker:
         Returns the list of currently-VISIBLE tracks (lost_frames == 0), each
         carrying a stable `track_id`, velocity and current/previous foot point.
         """
-        dt = (t - self._last_t) if self._last_t >= 0 else 0.0
-        self._last_t = t
         fw = float(frame_w) if frame_w else 1.0
         fh = float(frame_h) if frame_h else 1.0
 
@@ -240,7 +237,9 @@ class Tracker:
         for tid, di in matches:
             tr = self._tracks[tid]
             ncx, ncy, nw, nh, sc = norm[di]
-            self._update_velocity(tr, ncx, ncy, dt)
+            # The displacement is measured from the last detection, so after
+            # missed frames it spans more than one frame interval.
+            self._update_velocity(tr, ncx, ncy, t - tr.last_seen)
             tr.prev_foot = tr.foot
             tr.cx, tr.cy, tr.w, tr.h = ncx, ncy, nw, nh
             tr.foot = _foot(ncx, ncy, nh)
