@@ -90,20 +90,18 @@ def decode_detections(boxes: np.ndarray, logits: np.ndarray, frame_w: int, frame
 def refine_with_heatmap(xy: np.ndarray, heatmap: np.ndarray) -> np.ndarray:
     """Move each point (in [0, 1]) to the local heatmap centroid when the heatmap is confident."""
     size = heatmap.shape[0]
-    out = xy.copy()
-    reach = HEATMAP_KERNEL // 2
-    for i, (x, y) in enumerate(xy):
-        if not (0 <= x < 1 and 0 <= y < 1):
-            continue
-        col, row = int(x * size), int(y * size)
-        r0, c0 = max(0, row - reach), max(0, col - reach)
-        window = _sigmoid(heatmap[r0:row + reach + 1, c0:col + reach + 1, i])
-        if window.max() < HEATMAP_MIN_CONF:
-            continue
-        total = window.sum()
-        out[i] = ((window.sum(0) * np.arange(c0, c0 + window.shape[1])).sum() / total / size,
-                  (window.sum(1) * np.arange(r0, r0 + window.shape[0])).sum() / total / size)
-    return out
+    reach = np.arange(HEATMAP_KERNEL) - HEATMAP_KERNEL // 2
+    inside = ((xy >= 0) & (xy < 1)).all(1)
+    cells = np.where(inside[:, None], xy * size, 0).astype(np.int64)
+    cols, rows = cells[:, :1] + reach, cells[:, 1:] + reach                      # (points, kernel)
+    in_map = ((rows >= 0) & (rows < size))[:, :, None] & ((cols >= 0) & (cols < size))[:, None, :]
+    window = heatmap[np.clip(rows, 0, size - 1)[:, :, None], np.clip(cols, 0, size - 1)[:, None, :],
+                     np.arange(len(xy))[:, None, None]]
+    weight = _sigmoid(window) * in_map
+    confident = inside & (weight.max((1, 2)) >= HEATMAP_MIN_CONF)
+    total = np.maximum(weight.sum((1, 2)), 1e-9)
+    centroid = np.stack([(weight.sum(1) * cols).sum(1), (weight.sum(2) * rows).sum(1)], 1) / total[:, None] / size
+    return np.where(confident[:, None], centroid, xy).astype(xy.dtype)
 
 
 def _by_shape(outputs: Sequence[np.ndarray], size: int) -> np.ndarray:

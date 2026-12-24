@@ -9,55 +9,61 @@ import math
 from typing import Mapping
 
 try:
-    from kit.geometry import GeometryBuilder, MAX_LABEL_CHARS
+    from kit.geometry import MAX_LABEL_CHARS
 except ImportError:
     MAX_LABEL_CHARS = 128
 
-    class GeometryBuilder:
-        """Standalone builder for the same bounded primitives emitted below."""
-        def __init__(self):
-            self._items = []
 
-        def _add(self, kind, points, **kwargs):
-            item = {"type": kind, "points": [[float(x), float(y)] for x, y in points]}
-            style = dict(kwargs.pop("style", {}) or {})
-            for key in ("color", "line_width", "point_radius", "fill", "fill_color", "opacity"):
-                if key in kwargs:
-                    style[key] = kwargs.pop(key)
-            for key, value in style.items():
-                if key in ("color", "fill_color"):
-                    style[key] = value.lower()
-                elif key != "fill":
-                    style[key] = float(value)
-            item.update(kwargs)
-            if style:
-                item["style"] = style
-            self._items.append(item)
-            return self
+class Shapes:
+    """Collects drawing primitives as plain dicts.
 
-        def point(self, x, y, **kwargs):
-            return self._add("point", [(x, y)], **kwargs)
+    kit validates every primitive when the frame is emitted. Its own builder would validate each one two more
+    times while drawing, which costs about 20 ms per frame on RV1126B.
+    """
 
-        def line(self, a, b, **kwargs):
-            return self._add("line", [a, b], **kwargs)
+    def __init__(self):
+        self._items = []
 
-        def polyline(self, points, **kwargs):
-            return self._add("polyline", points, **kwargs)
+    def _add(self, kind, points, **kwargs):
+        item = {"type": kind, "points": [[float(x), float(y)] for x, y in points]}
+        style = dict(kwargs.pop("style", {}) or {})
+        for key in ("color", "line_width", "point_radius", "fill", "fill_color", "opacity"):
+            if key in kwargs:
+                style[key] = kwargs.pop(key)
+        for key, value in style.items():
+            if key in ("color", "fill_color"):
+                style[key] = value.lower()
+            elif key != "fill":
+                style[key] = float(value)
+        item.update(kwargs)
+        if style:
+            item["style"] = style
+        self._items.append(item)
+        return self
 
-        def polygon(self, points, **kwargs):
-            return self._add("polygon", points, **kwargs)
+    def point(self, x, y, **kwargs):
+        return self._add("point", [(x, y)], **kwargs)
 
-        def build(self):
-            return list(self._items)
+    def line(self, a, b, **kwargs):
+        return self._add("line", [a, b], **kwargs)
 
-        def __len__(self):
-            return len(self._items)
+    def polyline(self, points, **kwargs):
+        return self._add("polyline", points, **kwargs)
 
-        def __iter__(self):
-            return iter(self._items)
+    def polygon(self, points, **kwargs):
+        return self._add("polygon", points, **kwargs)
 
-        def __getitem__(self, index):
-            return self._items[index]
+    def build(self):
+        return list(self._items)
+
+    def __len__(self):
+        return len(self._items)
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __getitem__(self, index):
+        return self._items[index]
 
 
 CYAN, GREEN, RED = "#00e5ff", "#00e676", "#ff1744"
@@ -82,19 +88,16 @@ def _fmt(value):
 
 
 class RehabGeometryRenderer:
-    # BlazePose-33 connections including face, hands and foot triangles.
-    SKELETON_EDGES = [
-        (edge, GREEN if min(edge) >= 23 else CYAN)
-        for edge in (
-            (11, 12), (23, 24), (11, 23), (12, 24),
-            (11, 13), (13, 15), (12, 14), (14, 16),
-            (23, 25), (25, 27), (24, 26), (26, 28),
-            (27, 29), (29, 31), (27, 31), (28, 30), (30, 32), (28, 32),
-            (0, 1), (1, 2), (2, 3), (3, 7), (0, 4), (4, 5), (5, 6), (6, 8), (9, 10),
-            (15, 17), (15, 19), (15, 21), (17, 19),
-            (16, 18), (16, 20), (16, 22), (18, 20),
-        )
-    ]
+    # One polyline per body part: the App Center validates every primitive again on its single process, so the
+    # number of primitives limits the frame rate on reCamera Pro.
+    LIMBS = {
+        "shoulders": (11, 12), "hips": (23, 24), "trunk-l": (11, 23), "trunk-r": (12, 24),
+        "arm-l": (11, 13, 15), "arm-r": (12, 14, 16), "leg-l": (23, 25, 27), "leg-r": (24, 26, 28),
+        "foot-l": (27, 29, 31, 27), "foot-r": (28, 30, 32, 28),
+        "face": (7, 3, 2, 1, 0, 4, 5, 6, 8), "mouth": (9, 10),
+        "hand-l": (21, 15, 17, 19, 15), "hand-r": (22, 16, 18, 20, 16),
+    }
+    JOINTS = (11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28)
     COCO_TO_BLAZE = dict(enumerate((0, 2, 5, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28)))
     MAX_PRIMITIVES = 128
 
@@ -130,27 +133,51 @@ class RehabGeometryRenderer:
         return points
 
     @staticmethod
-    def _warning_edges(comps):
-        edges = set()
-        if comps.get("shoulder_shrug") is True:
-            edges.add((11, 12))
-        if any(comps.get(k) is True for k in
-               ("trunk_lean", "lateral_trunk_lean", "excessive_trunk_lean",
-                "backward_trunk_lean", "trunk_recline")):
-            edges.update(((11, 23), (12, 24)))
-        # Tracker flags are aggregate: mark both legs rather than inventing laterality.
-        if any(comps.get(key) is True for key in
-               ("knee_valgus", "incomplete_extension", "asymmetric_loading")):
-            edges.update(((23, 25), (25, 27), (24, 26), (26, 28)))
-        if comps.get("elbow_flare") is True:
-            edges.update(((11, 13), (13, 15), (12, 14), (14, 16)))
-        if comps.get("heel_lift") is True:
-            edges.update(((27, 29), (29, 31), (27, 31), (28, 30), (30, 32), (28, 32)))
-        return edges
+    def _warning_limbs(comps):
+        def active(*names):
+            return any(comps.get(name) is True for name in names)
+
+        limbs = set()
+        if active("shoulder_shrug"):
+            limbs.add("shoulders")
+        if active("trunk_lean", "lateral_trunk_lean", "excessive_trunk_lean", "backward_trunk_lean", "trunk_recline"):
+            limbs.update(("trunk-l", "trunk-r"))
+        # Tracker flags are aggregate: mark both sides rather than inventing laterality.
+        if active("knee_valgus", "incomplete_extension", "asymmetric_loading"):
+            limbs.update(("leg-l", "leg-r"))
+        if active("elbow_flare"):
+            limbs.update(("arm-l", "arm-r"))
+        if active("heel_lift"):
+            limbs.update(("foot-l", "foot-r"))
+        return limbs
+
+    def _skeleton(self, g, points, warning_limbs):
+        def color(index, warning):
+            if warning:
+                return RED
+            return GREEN if index >= 23 else CYAN
+
+        warning_points = {i for name in warning_limbs for i in self.LIMBS[name]}
+        for name, chain in self.LIMBS.items():
+            warning = name in warning_limbs
+            style = {"color": color(min(chain), warning), "line_width": 6 if warning else 3}
+            runs = [[]]
+            for index in chain:   # a hidden point splits the limb
+                if index in points:
+                    runs[-1].append(points[index])
+                else:
+                    runs.append([])
+            for part, run in enumerate(run for run in runs if len(run) > 1):
+                g.polyline(run, id=f"limb-{name}" + (f"-{part}" if part else ""), **style)
+        for index in self.JOINTS:
+            if index in points:
+                warning = index in warning_points
+                g.point(*points[index], id=f"kpt-{index}", point_radius=5 if warning else 3.5,
+                        color=color(index, warning))
 
     def render(self, analysis_result, frame_size=(1280, 720),
                exercise_name="Shoulder Abduction", exercise_result=None):
-        g = GeometryBuilder()
+        g = Shapes()
         try:
             w, h = float(frame_size[0]), float(frame_size[1])
         except (TypeError, ValueError, IndexError, OverflowError):
@@ -161,18 +188,7 @@ class RehabGeometryRenderer:
         comps = _value(ex, "compensations", {}) if ex is not None else analysis_result.get("compensations", {})
         comps = comps if isinstance(comps, Mapping) else {}
         points = self._points(analysis_result, w, h)
-        warning_edges = self._warning_edges(comps)
-        warning_points = {i for edge in warning_edges for i in edge}
-        for index, (edge, color) in enumerate(self.SKELETON_EDGES):
-            a, b = edge
-            if a in points and b in points:
-                warning = edge in warning_edges
-                g.line(points[a], points[b], id=f"limb-{index}",
-                       color=RED if warning else color, line_width=6 if warning else 3)
-        for index, (x, y) in sorted(points.items()):
-            warning = index in warning_points
-            g.point(x, y, id=f"kpt-{index}", color=RED if warning else GREEN if index >= 23 else CYAN,
-                    point_radius=5 if warning else 3.5)
+        self._skeleton(g, points, self._warning_limbs(comps))
         self._arcs(g, points, w, h, str(exercise_name).lower(), ex)
         self._panel(g, w, h, analysis_result, exercise_name, ex, comps)
         return g
@@ -222,8 +238,6 @@ class RehabGeometryRenderer:
                 target_text = f"{comparator}{target:g}°"
             label = f"{side} {current:.0f}° / target {target_text}"
             g.point(min(w, x + radius + 4), y, id=prefix + "-label",
-                    label=label, color="#ffffff", point_radius=.5)
-            g.point(min(w, x + radius + 4), y, id="rom-arc-label",
                     label=label, color="#ffffff", point_radius=.5)
 
     def _panel(self, g, w, h, result, name, ex, comps):

@@ -427,12 +427,12 @@ def test_renderer_out_of_bounds_filtering():
     from renderer import RehabGeometryRenderer
     renderer = RehabGeometryRenderer()
     analysis = {
-        "valid_points": {
-            0: (100.0, 100.0),
-            1: (-50.0, 100.0),   # x < 0
-            2: (1500.0, 100.0),  # x > w
-            3: (100.0, -20.0),   # y < 0
-            4: (100.0, 900.0),   # y > h
+        "valid_points": {   # COCO indices
+            5: (100.0, 100.0),
+            6: (-50.0, 100.0),   # x < 0
+            7: (1500.0, 100.0),  # x > w
+            8: (100.0, -20.0),   # y < 0
+            9: (100.0, 900.0),   # y > h
         },
         "compensations": {},
         "angles": {},
@@ -443,7 +443,7 @@ def test_renderer_out_of_bounds_filtering():
     limb_ids = [p["id"] for p in primitives if p["id"].startswith("limb-")]
     assert len(limb_ids) == 0
     kpt_ids = [p["id"] for p in primitives if p["id"].startswith("kpt-")]
-    assert kpt_ids == ["kpt-0"]
+    assert kpt_ids == ["kpt-11"]
 
 
 def test_renderer_long_exercise_name_truncation():

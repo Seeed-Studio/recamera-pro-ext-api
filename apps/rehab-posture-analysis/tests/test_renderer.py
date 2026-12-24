@@ -22,7 +22,7 @@ class RendererContractTests(unittest.TestCase):
 
     def test_legacy_analyzer_points_are_coco_mapped(self):
         out = self.r.render_json({"valid_points": {5: (200, 100), 6: (240, 100), 11: (210, 260), 12: (230, 260)}, "compensations": {}}, (640, 480))
-        self.assertTrue(any(p["id"] == "limb-0" for p in out))
+        self.assertTrue(any(p["id"] == "limb-shoulders" for p in out))
 
     def test_compensation_warning_and_rom(self):
         out = self.r.render_json({"topology": "blazepose33", "render_points": self.points, "compensations": {"knee_valgus": True}, "metrics": {"knee_angle_deg": 92}}, (640, 480), "squat")
@@ -90,14 +90,29 @@ class RendererContractTests(unittest.TestCase):
         out = self.r.render_json({"topology": "blazepose33", "render_points": self.points,
                                   "compensations": {"elbow_flare": True}}, (640, 480), "squat")
         warned = [p for p in out if p.get("id", "").startswith("limb-") and p.get("style", {}).get("color", "").lower() == "#ff1744"]
-        self.assertTrue(warned); self.assertTrue(all(p["id"] in ("limb-4", "limb-5", "limb-6", "limb-7") for p in warned))
+        self.assertTrue(warned); self.assertTrue(all(p["id"] in ("limb-arm-l", "limb-arm-r") for p in warned))
 
     def test_asymmetric_loading_warns_legs_only(self):
         out = self.r.render_json({"topology": "blazepose33", "render_points": self.points,
                                   "compensations": {"asymmetric_loading": True}}, (640, 480), "squat")
         warned = {p["id"] for p in out if p.get("id", "").startswith("limb-") and
                   p.get("style", {}).get("color", "").lower() == "#ff1744"}
-        self.assertEqual(warned, {"limb-8", "limb-9", "limb-10", "limb-11"})
+        self.assertEqual(warned, {"limb-leg-l", "limb-leg-r"})
+
+    def test_other_warnings_keep_their_limbs(self):
+        for flag, limbs in (("knee_valgus", {"leg-l", "leg-r"}), ("heel_lift", {"foot-l", "foot-r"}),
+                            ("trunk_lean", {"trunk-l", "trunk-r"}), ("shoulder_shrug", {"shoulders"})):
+            out = self.r.render_json({"topology": "blazepose33", "render_points": self.points,
+                                      "compensations": {flag: True}}, (640, 480), "squat")
+            self.assertEqual({p["id"] for p in out if p["id"].startswith("limb-") and
+                              p["style"]["color"].lower() == "#ff1744"}, {f"limb-{name}" for name in limbs})
+
+    def test_hidden_joint_splits_the_limb(self):
+        points = {i: p for i, p in self.points.items() if i != 13}
+        ids = {p["id"] for p in self.r.render_json({"topology": "blazepose33", "render_points": points,
+                                                    "compensations": {}}, (640, 480), "squat")}
+        self.assertNotIn("limb-arm-l", ids)
+        self.assertIn("limb-arm-r", ids)
 
     def test_phase_and_grade_boundaries_and_unknown(self):
         expected = {"initial": "READY", "abducting": "FLEXING", "flexing": "FLEXING",
