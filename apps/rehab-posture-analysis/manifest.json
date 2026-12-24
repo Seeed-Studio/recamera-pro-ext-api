@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 3,
+    "sequence": 4,
     "channel": "stable"
   },
   "compatibility": {
@@ -35,8 +35,8 @@
       "kind": "rknn",
       "source": "bundled",
       "file": "models/mediapipe_pose_landmark_full_rv1126b_fp16.rknn",
-      "sha256": "fd4784e1835fa52b923cda2dcd628df7cfb79d8181316ed5eaf84657415e68d9",
-      "size": 6557254,
+      "sha256": "eca5fde9e933d7dd543b120ec96ca1cd92fbf19e39be459e1413e3b8a3889e18",
+      "size": 6833645,
       "mount": "models/mediapipe_pose_landmark_full_rv1126b_fp16.rknn",
       "required": true,
       "share_scope": "content"
@@ -122,15 +122,15 @@
   "id": "rehab-posture-analysis",
   "name": "Rehab Posture Analysis",
   "name_zh": "复健姿态分析",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "image": "/appcenter/apps/rehab-posture-analysis.png",
   "icon": {
     "path": "icon.png",
     "media_type": "image/png"
   },
   "type": "self-hosted",
-  "description": "Counts repetitions and measures joint angles for shoulder abduction, bicep curl, seated knee extension and squat, follows one person, and draws the skeleton and a metrics panel over the live view. Movement hints are given for all exercises except squat, which is counted only.",
-  "description_zh": "对肩外展、屈肘弯举、坐姿伸膝和深蹲计次并测量关节角度，一次跟踪一个人，在实时画面上叠加骨架和数据面板。除深蹲只计次数外，其余动作提供动作提示。",
+  "description": "Counts repetitions and measures joint angles for shoulder abduction, bicep curl, seated knee extension and squat, gives movement hints, follows one person, and draws the skeleton and a metrics panel over the live view.",
+  "description_zh": "对肩外展、屈肘弯举、坐姿伸膝和深蹲计次、测量关节角度并给出动作提示，一次跟踪一个人，在实时画面上叠加骨架和数据面板。",
   "author": "Seeed reCamera Pro",
   "entry": "app.py",
   "package": {
@@ -264,7 +264,7 @@
         "from": "events[kind=rehab].status",
         "type": "string",
         "event_kind": "rehab",
-        "description": "NORMAL, COMPENSATION DETECTED, COUNTING (reps only, no form check), UNKNOWN or INVALID"
+        "description": "NORMAL, COMPENSATION DETECTED, COUNTING (reps only), UNKNOWN or INVALID"
       },
       {
         "name": "rehab_valid",
@@ -368,13 +368,13 @@
             ],
             "option_labels": [
               "Shoulder Abduction",
-              "Squat / Sit-to-Stand (reps only)",
+              "Squat / Sit-to-Stand",
               "Bicep Curl",
               "Seated Knee Extension"
             ],
             "option_labels_zh": [
               "肩外展抬升",
-              "深蹲与坐立（只计次数）",
+              "深蹲与坐立",
               "屈肘肌力评测",
               "坐姿伸膝评测"
             ],

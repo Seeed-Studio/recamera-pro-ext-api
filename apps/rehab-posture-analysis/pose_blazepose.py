@@ -127,7 +127,10 @@ class BlazePose:
         self._last: Optional[Crop] = None   # where the person was last seen
 
     def people(self, frame: Any, same_person: bool) -> List[dict]:
-        """Return the followed person as a 0/1-item list of {box, score, keypoints}.
+        """Return the followed person as a 0/1-item list of {box, score, keypoints, world}.
+
+        `keypoints` are [x, y, confidence] in frame pixels. `world` are [x, y, z] in metres from the hip centre,
+        along the camera axes: x right, y down, z away from the camera.
 
         `same_person`: a count is in progress, so after a loss accept only somebody standing where the
         person was last seen. Otherwise take the person who looks largest.
@@ -137,12 +140,13 @@ class BlazePose:
         self._crop = None
         if crop is None:
             return []
-        points, presence, next_crop = self._landmarks(rgb, crop)
+        points, world, presence, next_crop = self._landmarks(rgb, crop)
         if presence < self.min_presence:
             return []
         self._crop = self._last = next_crop
         low, high = points[:, :2].min(0), points[:, :2].max(0)
-        return [{"box": [*low.tolist(), *high.tolist()], "score": presence, "keypoints": points.tolist()}]
+        return [{"box": [*low.tolist(), *high.tolist()], "score": presence, "keypoints": points.tolist(),
+                 "world": world.tolist()}]
 
     def _search(self, rgb: np.ndarray, near: Optional[Crop]) -> Optional[Crop]:
         h, w = rgb.shape[:2]
@@ -171,4 +175,6 @@ class BlazePose:
         xy = refine_with_heatmap(raw[:, :2] / LANDMARK_SIZE, heatmap) * LANDMARK_SIZE
         xy = xy @ matrix[:, :2].T + matrix[:, 2]
         points = np.column_stack([xy, _sigmoid(raw[:, 3])])
-        return points[:N_LANDMARKS], presence, _crop_from_points(xy[HIP_CENTER], xy[BODY_CIRCLE])
+        world = _by_shape(outputs, 39 * 3).reshape(39, 3).astype(np.float32)
+        world[:, :2] = world[:, :2] @ np.float32([[cos, sin], [-sin, cos]])   # undo the crop rotation
+        return points[:N_LANDMARKS], world[:N_LANDMARKS], presence, _crop_from_points(xy[HIP_CENTER], xy[BODY_CIRCLE])

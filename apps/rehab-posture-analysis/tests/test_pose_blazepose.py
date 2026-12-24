@@ -46,7 +46,8 @@ def landmark_outputs(presence=0.99, radius=80.0):
     raw[:, 3] = 5
     raw[0, :2] = (128, 30)
     raw[bp.BODY_CIRCLE, :2] = (128, 128 - radius)
-    return [raw.reshape(1, 195), np.array([[presence]], np.float32), np.full((1, 64, 64, 39), -20, np.float32)]
+    return [raw.reshape(1, 195), np.array([[presence]], np.float32), np.full((1, 64, 64, 39), -20, np.float32),
+            np.tile(np.float32([0.1, 0.2, 0.3]), 39)[None]]
 
 
 class Models:
