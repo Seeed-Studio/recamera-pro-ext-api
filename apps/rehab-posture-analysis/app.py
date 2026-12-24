@@ -370,7 +370,7 @@ class RehabPostureAnalysisApp(App):
         self._init_tracker()
 
     def _select_tracked_subject(self, results: Sequence[Mapping[str, Any]], t: float, w: int, h: int) -> Any:
-        """Follow a single tracked subject across frames; reset exercise state on subject change."""
+        """Return the followed person of this frame; reset exercise state on subject change."""
         dets = []
         valid_results = []
         for r in results or ():
@@ -403,7 +403,7 @@ class RehabPostureAnalysisApp(App):
         idx = getattr(chosen, "det_index", -1)
         if idx is None or idx < 0 or idx >= len(valid_results):
             return None
-        return valid_results[idx].get("keypoints")
+        return valid_results[idx]
 
     def _build_event(self, res: Mapping[str, Any]) -> dict[str, Any]:
         """Per-frame `rehab` event for the MQTT / HTTP / WebSocket outputs."""

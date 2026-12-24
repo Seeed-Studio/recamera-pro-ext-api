@@ -7,7 +7,7 @@ models/mediapipe_pose_detector_rv1126b_fp16.rknn
 models/mediapipe_pose_landmark_full_rv1126b_fp16.rknn
 
 Converted to RKNN (FP16, RV1126B) from the MediaPipe Pose Landmarker (Full) bundle, without retraining. The
-segmentation and 3D world-landmark outputs were removed.
+segmentation output was removed.
 
   Source   https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task
            last modified 2023-04-28, 9398198 bytes

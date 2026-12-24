@@ -183,6 +183,8 @@ class RehabGeometryRenderer:
         # Knee extension and shoulder abduction publish their configurable targets in result.metrics.
         if "curl" in exercise:
             triples, target, comparator = ((11, 13, 15), (12, 14, 16)), 75., "<"
+        elif "squat" in exercise and metrics.get("view_deg") is not None:
+            return  # the knee angle was measured in 3D; the image angle would contradict it
         elif "squat" in exercise:
             triples, target, comparator = ((23, 25, 27), (24, 26, 28)), 100., "≤"
         elif "extension" in exercise:
@@ -249,10 +251,8 @@ class RehabGeometryRenderer:
             comp_label, comp_color = "Comps: UNKNOWN / INCOMPLETE", AMBER
         else:
             comp_label, comp_color = "Comps: NONE (NORMAL)", GREEN
-        if status == "COUNTING":
-            score_label, score_color = "Score: --", SLATE
-        elif score is None:
-            score_label = "Score: -- (INVALID)" if status == "INVALID" else "Score: -- (UNKNOWN)"
+        if score is None:
+            score_label = f"Score: -- ({status})" if status in ("INVALID", "UNKNOWN") else "Score: --"
             score_color = SLATE
         else:
             grade = "A" if score >= 90 else "B" if score >= 80 else "C" if score >= 70 else "D"
