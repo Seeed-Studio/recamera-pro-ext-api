@@ -15,7 +15,6 @@ import time
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
 from kit.app import App, run_app
-from kit.geometry import GeometryBuilder
 from kit.logic.tracker import Tracker, TrackerConfig
 
 try:
@@ -165,7 +164,7 @@ class RehabPostureAnalysisApp(App):
             dict containing:
                 - 'analysis': Complete kinematics analysis output
                 - 'exercise_result': ExerciseResult from tracker
-                - 'geometry': kit.geometry.GeometryBuilder ready for emit
+                - 'geometry': drawing primitives ready for emit
                 - 'status': "NORMAL" | "COMPENSATION DETECTED" | "INVALID" | "UNKNOWN"
                 - 'reps': Repetition count
                 - 'phase': Movement phase
@@ -176,10 +175,10 @@ class RehabPostureAnalysisApp(App):
         """
         processing_started = time.monotonic()
         exercise_res = self.tracker.update(pose_dict)
-        analysis = self.analyzer.analyze(pose_dict)
+        joints = PoseJoints.from_pose(pose_dict, min_conf=self.min_conf)
+        analysis = self.analyzer.analyze(joints)
         # Publish an explicit canonical BlazePose-33 render map. The analyzer's
         # valid_points remains COCO-17 for compatibility with existing callers.
-        joints = PoseJoints.from_pose(pose_dict, min_conf=self.min_conf)
         render_points: dict[int, tuple[float, float]] = {}
         for name, idx in BLAZEPOSE_33_INDICES.items():
             point = joints.get_2d(name, min_conf=self.min_conf)

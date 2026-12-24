@@ -5,8 +5,9 @@
 Counts exercise repetitions, measures joint angles and draws the skeleton with a metrics panel over the live view. It
 follows one person with MediaPipe Pose (33 points) on the reCamera Pro NPU. Video stays on the device.
 
-**Status: not run on a device yet.** Checked with the RV1126B simulator of rknn-toolkit2 2.3.2 and by replaying video
-through the app on a host.
+**Status: tested on a reCamera Pro with injected video, not with the real camera.** Video files were fed into the
+firmware's frame interface (`frame.sock`, 1280x720 NV12, 25-30 fps). The app ran at 15-18 fps. Image quality, exposure,
+field of view and the capture rate of the camera are untested. A 30-minute run and a full reboot are still to be tested.
 
 | Exercise | Counted when | Movement hints |
 |---|---|---|
@@ -53,7 +54,7 @@ copies are identical. Changes made here are carried back to that repository.
 
 对运动计次、测量关节角度，并在实时画面上叠加骨架和数据面板。使用 MediaPipe Pose（33 点）在 reCamera Pro 的 NPU 上跟踪一个人，视频不离开设备。
 
-**尚未在真机运行。** 目前只用 rknn-toolkit2 2.3.2 的 RV1126B 仿真器核对过模型，并在主机上用视频回放过整个应用。
+**已在 reCamera Pro 真机上用注入视频流测试，未经过真实相机。** 视频文件从固件取帧接口（`frame.sock`，1280×720 NV12，25–30 帧/秒）送入，应用实测 15–18 帧/秒。相机的画质、曝光、视角和取流帧率未测，连续 30 分钟运行和整机重启待测。
 
 | 动作 | 计次条件 | 动作提示 |
 |---|---|---|
