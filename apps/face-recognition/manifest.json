@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 1,
+    "sequence": 2,
     "channel": "stable"
   },
   "compatibility": {
@@ -169,7 +169,7 @@
   "id": "face-recognition",
   "name": "Face Recognition",
   "name_zh": "人脸识别",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "image": "/appcenter/apps/face-recognition.png",
   "type": "self-hosted",
   "scene": "Access & Attendance",

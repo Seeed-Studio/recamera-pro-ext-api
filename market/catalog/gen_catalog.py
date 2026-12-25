@@ -368,6 +368,9 @@ def build_catalog(dist_dir: str, base_url: str, models_dir: str = DEFAULT_MODELS
             "id": app_id,
             "name": man.get("name", app_id),
             "version": man.get("version"),
+            **({"release_sequence": man["release"]["sequence"]}
+               if man.get("manifest_version") == 2 and isinstance(man.get("release"), dict)
+               and "sequence" in man["release"] else {}),
             "description": man.get("description", ""),
             # Gallery presentation + i18n, passed through RAW from the manifest
             # (RENDER_DECLARATION_SPEC §5 P0-1/P0-2). The catalog is what the

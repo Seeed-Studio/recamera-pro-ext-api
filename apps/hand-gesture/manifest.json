@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 18,
+    "sequence": 19,
     "channel": "stable"
   },
   "compatibility": {
@@ -127,7 +127,7 @@
   "id": "hand-gesture",
   "name": "Hand Gesture",
   "name_zh": "手势识别",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "icon": {
     "path": "icon.png",
     "media_type": "image/png"

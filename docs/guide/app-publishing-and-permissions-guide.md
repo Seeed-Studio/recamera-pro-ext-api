@@ -166,34 +166,38 @@ wheel 或已知固件运行时提供，并检查 scheduled NPU 应用的 RKNN ar
 
 ---
 
-## 二、源码应用上架发布机制（CI 自动识别）
+## 二、源码应用的版本检查与手动发布
 
-本地测试完成后，提交代码并合入 `main` 分支。**CI 会自动判断是否需要发版，以及发哪个应用**。
+### 1. 提交前检查版本
 
-### 1. 什么时候会自动发版？
-当且仅当满足以下条件时，CI 会自动发版：
-1. **改动了 `apps/<app_id>/` 目录**；
-2. **且在 `apps/<app_id>/manifest.json` 中递增了 `version` 版本号**（例如从 `1.0.0` 递增到 `1.0.1`）。
+已有应用的打包内容发生变化时，请同时递增 `manifest.json` 的 `version` 和
+`release.sequence`。例如，将 `0.3.0` 和序号 `6` 更新为 `0.3.1` 和 `7`。
+商店按版本生成包名，设备用序号拒绝降级和同序号的不同内容。只调整内存限额、
+图标或应用目录内随包分发的文档也会改变包内容。
 
-> **多应用同时发布支持**：如果一次提交同时修改了多个应用且均递增了版本号，CI 会自动识别并**逐个打包、逐个增量发布到云端商店**。
+推送到 main 或向 main 提交 PR 时，CI 按应用 ID 比较两端参与打包的 Git 文件，
+忽略打包器排除的文件。提交前可以在仓库根目录检查工作区。
 
-### 2. 什么时候绝对不会触发发版？
-1. **底层或文档提交**：修改了 `sdk/`、`kit/`、`docs/`、根目录配置等非 `apps/` 目录时，**CI 完全不触发，执行次数为 0**。
-2. **日常代码修改但未改版本号**：如果只修改了代码逻辑但未修改 `version`，CI 会自动对比线上已发布版本并**直接跳过发版（Skip）**。
+```bash
+uv run python market/packaging/check_app_versions.py --base HEAD --worktree
+```
 
-### 3. 备用方式：手动精准发布（打 Tag 或网页点击）
-- **打 Tag 发布**：
-  ```bash
-  # 格式：release/<app_id>-v<version>
-  git tag release/yolo-detector-v1.0.1
-  git push origin release/yolo-detector-v1.0.1
-  ```
-- **网页一键发布**：
-  进入仓库 [Actions 页面](https://github.com/Seeed-Studio/recamera-pro-ext-api/actions/workflows/publish-app.yml)，选择 **Publish App to CDN Store** -> 点击 **Run workflow** -> 输入应用名即可运行。
+### 2. 手动发布
 
-### 4. 发布结果验证
-- **查看日志**：进入 [GitHub Actions 列表](https://github.com/Seeed-Studio/recamera-pro-ext-api/actions) 查看实时流水线进度。
-- **设备生效**：流水线成功后（约 20 秒），设备端打开或刷新「应用中心」即可看到并安装最新版本。
+1. 在 [Publish App to CDN Store](https://github.com/Seeed-Studio/recamera-pro-ext-api/actions/workflows/publish-app.yml) 选择 **Run workflow** 和包含修复的分支。推送代码只运行检查，不会自动上架。
+2. 在 `app_id` 填写源码目录名，`package_url` 留空。多个应用用英文逗号分开，按输入顺序逐个发布。留空会扫描最近一次提交中变更的应用，并与线上版本比较。
+3. 确认每个应用的安装包、图标和目录上传校验成功，并等到 CDN 显示新条目。批量发布逐项生效，后续失败不撤回前面已发布的更新。
+
+### 3. 恢复目录与包不一致的应用
+
+如果发布日志提示某个包与目录 SHA-256 不符，先恢复与原签名一致的原始文件，
+或优先发布该应用的更高版本。比如客群分析的旧包损坏时，可在 `app_id` 填写
+`face-analysis,inference-rv1126b`，先修复客群分析，再发布工作流推理引擎。
+请勿覆盖同名版本文件或只修改目录中的哈希。
+
+升级时仅省去将被替换的旧包。其他应用仍按原目录校验，新包仍需通过清单、
+文件清单、签名和目录差异检查。新版目录还记录 `release_sequence`，发布器会拒绝
+重复或回退的序号。旧目录缺少该字段时，首次升级前需核对历史发布序号。
 
 ---
 

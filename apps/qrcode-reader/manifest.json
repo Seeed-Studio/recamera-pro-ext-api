@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 12,
+    "sequence": 13,
     "channel": "stable"
   },
   "compatibility": {
@@ -141,7 +141,7 @@
   },
   "id": "qrcode-reader",
   "name": "QR Code Reader",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "image": "/appcenter/apps/qrcode-reader.png",
   "icon": {
     "path": "icon.png",

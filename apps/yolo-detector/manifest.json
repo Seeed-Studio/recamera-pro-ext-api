@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 4,
+    "sequence": 5,
     "channel": "stable"
   },
   "compatibility": {
@@ -110,7 +110,7 @@
   },
   "id": "yolo-detector",
   "name": "YOLO Detector",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "image": "/appcenter/apps/yolo-detector.png",
   "icon": {
     "path": "icon.png",

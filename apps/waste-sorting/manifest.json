@@ -1,9 +1,9 @@
 {
   "id": "waste-sorting",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "manifest_version": 2,
   "release": {
-    "sequence": 2,
+    "sequence": 3,
     "channel": "stable"
   },
   "name": "Waste Sorting",
@@ -214,6 +214,11 @@
       }
     ],
     "imports": []
+  },
+  "x-asset-bundle": {
+    "url": "https://sensecraft-statics.seeed.cc/solution-app/recamera_pro/packages/waste-sorting-0.1.2-arm64.tar.gz",
+    "sha256": "586bb2ea8c29aab306ffab3172e17c296821111b28efd9ba30b0d1396570345a",
+    "size": 5791686
   },
   "artifacts": [
     {

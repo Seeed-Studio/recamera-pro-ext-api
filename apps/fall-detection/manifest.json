@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 6,
+    "sequence": 7,
     "channel": "stable"
   },
   "compatibility": {
@@ -133,7 +133,7 @@
   "id": "fall-detection",
   "name": "Fall Detection",
   "name_zh": "跌倒检测",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "image": "/appcenter/apps/fall-detection.png",
   "icon": {
     "path": "icon.png",

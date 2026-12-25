@@ -11,8 +11,8 @@ the other entries:
 
   1. fetch the live catalog; save its raw bytes as <staging>/catalog.prev.json
      (rollback copy);
-  2. assemble a clean staging dist containing ONLY the packages the live catalog
-     lists (local packaging/dist copy when its sha256 matches, else downloaded
+  2. assemble a clean staging dist containing all retained live packages
+     (local packaging/dist copy when its sha256 matches, else downloaded
      from the live URL and sha256-checked), with .sig files written from the
      catalog's own signatures;
   3. inspect the new package without executing anything (safe member list,
@@ -112,7 +112,7 @@ def http_download(url: str, dest: str) -> None:
 
 
 def ossutil(*args: str) -> None:
-    p = subprocess.run(["ossutil", *args], stdout=subprocess.PIPE,
+    p = subprocess.run(["ossutil", *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT)
     if p.returncode != 0:
         tail = p.stdout.decode("utf-8", "replace").strip().splitlines()[-3:]
@@ -140,8 +140,12 @@ def assemble_staging(live: dict, dist_dir: str, pkg_dir: str, downloader=None) -
             src = "local"
         else:
             downloader(p["url"], dest)
-            if sha256_file(dest) != p["sha256"]:
-                raise PublishError(f"{fname}: downloaded bytes do not match live sha256")
+            actual = sha256_file(dest)
+            if actual != p["sha256"]:
+                raise PublishError(
+                    f"{fname}: downloaded bytes do not match live sha256 "
+                    f"(expected {p['sha256']}, got {actual}). Restore the original "
+                    f"package or publish a newer version of {app['id']} first.")
             src = "downloaded"
         if not p.get("signature"):
             raise PublishError(f"live entry {app['id']} has no signature")
@@ -276,9 +280,12 @@ def _semver_core(v: str):
 
 def classify(live: dict, app_id: str, version: str, sha: str):
     """Return ("noop"|"add"|"upgrade", old_entry_or_None). Raise on refusal."""
-    old = next((a for a in live.get("apps", []) if a["id"] == app_id), None)
-    if old is None:
+    matches = [a for a in live.get("apps", []) if a["id"] == app_id]
+    if not matches:
         return "add", None
+    if len(matches) > 1:
+        raise PublishError(f"{app_id}: duplicate app ID in live catalog")
+    old = matches[0]
     if old["version"] == version:
         if old["package"]["sha256"] == sha:
             return "noop", old
@@ -346,6 +353,10 @@ def regenerate(live: dict, pkg_dir: str, icons_dir: str, empty_dir: str, app_id:
     # its published form while still checking regenerated metadata for drift.
     previous = {entry["id"]: entry for entry in live["apps"]}
     for index, entry in enumerate(cat["apps"]):
+        # Older catalogs omitted the device's anti-rollback sequence. Add it
+        # only when publishing that app, leaving unrelated entries untouched.
+        if entry["id"] != app_id and "release_sequence" not in previous.get(entry["id"], {}):
+            entry.pop("release_sequence", None)
         if entry["id"] == app_id or entry != previous.get(entry["id"]):
             cat["apps"][index] = gen_catalog.with_firmware_notice(entry)
     # Runtime bundles are not apps and are not re-uploaded here: carry the live
@@ -392,7 +403,14 @@ def check_diff(live: dict, new: dict, app_id: str) -> dict:
 # --------------------------------------------------------------------------- upload
 
 def upload_verified(local: str, oss_url: str) -> None:
-    ossutil("cp", "-f", local, oss_url)
+    immutable = oss_url.startswith(OSS_BASE + "/packages/")
+    if immutable:
+        # ossutil 1.x prompts on an existing object without -f. Closed stdin
+        # declines replacement. Read back even a skipped copy so an identical
+        # retry can resume, but a conflicting orphan never reaches the catalog.
+        ossutil("cp", local, oss_url)
+    else:
+        ossutil("cp", "-f", local, oss_url)
     fd, tmp = tempfile.mkstemp()
     os.close(fd)
     try:
@@ -401,6 +419,9 @@ def upload_verified(local: str, oss_url: str) -> None:
     finally:
         os.unlink(tmp)
     if want != got:
+        if immutable:
+            raise PublishError(f"{oss_url}: immutable package mismatch, expected {want}, "
+                               f"found {got}. Check the stored object and bump the version.")
         raise PublishError(f"verify FAIL {oss_url}: want {want} got {got}")
     log(f"  verify OK  {oss_url}  {got[:16]}…")
 
@@ -468,14 +489,24 @@ def run(args) -> int:
         return 0
 
     log("\n[2] assemble staging from live catalog")
-    assemble_staging(live, args.dist, pkg_dir)
+    retained = live
+    if action == "upgrade":
+        sequence = info["manifest"]["release"]["sequence"]
+        if "release_sequence" in old:
+            previous = old["release_sequence"]
+            if type(previous) is not int or previous < 1 or sequence <= previous:
+                raise PublishError(f"{app_id}: release.sequence {sequence} must be greater "
+                                   f"than live {previous!r}")
+        # Only the strictly newer replacement is being signed and installed.
+        # Never depend on the availability of the package it supersedes.
+        retained = {**live, "apps": [a for a in live["apps"] if a["id"] != app_id]}
+        log(f"  upgrade: replacing {old['package']['filename']}")
+    assemble_staging(retained, args.dist, pkg_dir)
     stage_existing_icons(live, icons_dir)
-    if old is not None:
-        for p in (old["package"]["filename"], old["package"]["filename"] + ".sig"):
-            os.unlink(os.path.join(pkg_dir, p))
-        log(f"  upgrade: removed {old['package']['filename']} from staging")
     canonical = f"{app_id}-{version}-arm64.tar.gz"
     staged_pkg = os.path.join(pkg_dir, canonical)
+    if os.path.exists(staged_pkg):
+        raise PublishError(f"{canonical}: filename already used by another live app")
     shutil.copyfile(src, staged_pkg)
     if sha256_file(staged_pkg) != sha:
         raise PublishError("staging copy sha256 mismatch")

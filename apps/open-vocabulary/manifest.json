@@ -120,11 +120,11 @@
   "id": "open-vocabulary",
   "name": "Open Vocabulary Detection",
   "name_zh": "开放词汇目标检测",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "type": "self-hosted",
   "entry": "app.py",
   "release": {
-    "sequence": 8,
+    "sequence": 9,
     "channel": "dev"
   },
   "author": "reCamera Pro Demo",

@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 5,
+    "sequence": 6,
     "channel": "stable"
   },
   "compatibility": {
@@ -111,7 +111,7 @@
   "id": "retail-vision",
   "name": "Retail People Counting",
   "name_zh": "零售人流分析",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "image": "/appcenter/apps/retail-vision.png",
   "icon": {
     "path": "icon.png",

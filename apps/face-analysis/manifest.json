@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 6,
+    "sequence": 7,
     "channel": "stable"
   },
   "compatibility": {
@@ -17,6 +17,11 @@
     "isolation": "per-release",
     "wheels": [],
     "imports": []
+  },
+  "x-asset-bundle": {
+    "url": "https://sensecraft-statics.seeed.cc/solution-app/recamera_pro/packages/face-analysis-0.3.0-arm64.tar.gz",
+    "sha256": "15a0df09e0bb9ddba39bfaea38a3032df171ac15034e5c623e92e64fd315b2da",
+    "size": 40052785
   },
   "artifacts": [
     {
@@ -122,7 +127,7 @@
   "id": "face-analysis",
   "name": "Face Analysis",
   "name_zh": "客群分析",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "image": "/appcenter/apps/face-analysis.png",
   "icon": {
     "path": "icon.png",

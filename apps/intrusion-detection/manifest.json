@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 1,
+    "sequence": 2,
     "channel": "stable"
   },
   "compatibility": {
@@ -115,7 +115,7 @@
   "id": "intrusion-detection",
   "name": "Intrusion Detection",
   "name_zh": "入侵检测",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "image": "/appcenter/apps/intrusion-detection.png",
   "icon": {
     "path": "icon.png",

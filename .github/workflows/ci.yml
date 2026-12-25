@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -28,6 +30,12 @@ jobs:
 
       - name: Install Dependencies
         run: uv sync
+
+      - name: Require new versions for changed app packages
+        if: github.event_name == 'pull_request' || github.event.before != '0000000000000000000000000000000000000000'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: uv run --frozen python market/packaging/check_app_versions.py --base "$BASE_SHA" --head HEAD
 
       - name: Run Apps and Manifest Tests
         run: uv run pytest apps/ services/ tools/ market/appmgr/tests/ market/packaging/

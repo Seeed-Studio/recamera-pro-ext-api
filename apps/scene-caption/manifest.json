@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 9,
+    "sequence": 10,
     "channel": "stable"
   },
   "compatibility": {
@@ -103,7 +103,7 @@
   "id": "scene-caption",
   "name": "Scene Caption",
   "name_zh": "VLM 画面描述",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "type": "self-hosted",
   "entry": "app.py",
   "author": "reCamera",

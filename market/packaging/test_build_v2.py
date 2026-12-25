@@ -88,6 +88,19 @@ def tar_payload(package):
     return members, contents
 
 
+def test_profile_only_resources_check_all_npu_backends():
+    resources = {"profiles": [
+        {"when": {"backend": "cpu"}, "claims": []},
+        {"when": {"backend": "rk"}, "claims": [
+            {"name": "npu.rknn", "mode": "scheduled", "required": True}]},
+    ]}
+    manifest = manifest_v2(resources=resources)
+    with pytest.raises(ValueError, match="bundled RKNN"):
+        build_mod.validate_runtime_payload(manifest, None)
+    manifest["artifacts"] = [{"file": "voice.rknn", "kind": "rknn", "source": "bundled"}]
+    build_mod.validate_runtime_payload(manifest, None)
+
+
 def test_v2_build_embeds_one_canonical_release_lock_and_bom(tmp_path):
     source = make_source(str(tmp_path / "app"), manifest_v2(icon={
         "path": "icon.png", "media_type": "image/png",

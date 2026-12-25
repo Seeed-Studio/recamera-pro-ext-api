@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 6,
+    "sequence": 7,
     "channel": "stable"
   },
   "compatibility": {
@@ -17,6 +17,11 @@
     "isolation": "per-release",
     "wheels": [],
     "imports": []
+  },
+  "x-asset-bundle": {
+    "url": "https://sensecraft-statics.seeed.cc/solution-app/recamera_pro/packages/facemesh-reader-0.2.0-arm64.tar.gz",
+    "sha256": "ba9d7738544ad6e17049ac3ff3f485e2114368c101fa08da4fcf4d81e3090560",
+    "size": 1676722
   },
   "artifacts": [
     {
@@ -122,7 +127,7 @@
   "id": "facemesh-reader",
   "name": "Facemesh Reader",
   "name_zh": "面部疲劳检测",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "image": "/appcenter/apps/facemesh-reader.png",
   "icon": {
     "path": "icon.png",
