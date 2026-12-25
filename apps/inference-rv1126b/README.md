@@ -16,7 +16,7 @@ uv run --frozen python market/packaging/fetch_assets.py apps/inference-rv1126b
 uv run --frozen python market/packaging/build.py apps/inference-rv1126b --out dist/workflow
 ```
 
-输出 `dist/workflow/inference-rv1126b-0.3.11-arm64.tar.gz`。可以在不签名、不上传的
+输出 `dist/workflow/inference-rv1126b-0.3.12-arm64.tar.gz`。可以在不签名、不上传的
 情况下验证最终包：
 
 ```sh
@@ -24,7 +24,7 @@ uv run --frozen python - <<'PYTHON'
 import sys
 sys.path.insert(0, "market/packaging")
 from publish_app import inspect_package
-info = inspect_package("dist/workflow/inference-rv1126b-0.3.11-arm64.tar.gz")
+info = inspect_package("dist/workflow/inference-rv1126b-0.3.12-arm64.tar.gz")
 print(info["id"], info["version"], info["members"])
 PYTHON
 ```
@@ -48,8 +48,8 @@ NumPy、OpenCV、Kit、RKNN 和调度服务仍由固件提供。引擎 wheel 版
 对应 `engine-source.lock.json` 固定的提交；应用版本与引擎 wheel 版本独立。
 
 GitHub Actions 发布时选择 `app_id=inference-rv1126b`，执行与其他应用相同的标准流程。
-签名和上架仍使用项目原有发布步骤。修复版本为 `0.3.11`、release sequence 为 `16`，
-避免覆盖已经发布且内容不可变的 `0.3.10`。
+签名和上架仍使用项目原有发布步骤。应用版本 `0.3.12` 的 `release.sequence` 为 `17`。
+更新已发布的应用时，请同时递增版本号和发布序号。
 
 ## 更新引擎资产
 
