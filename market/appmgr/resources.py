@@ -28,6 +28,7 @@ from . import paths
 DEFAULT_START_MAX_TEMP_C = 100.0
 DEFAULT_RUNTIME_HARD_TEMP_C = 110.0
 DEFAULT_THERMAL_RESTART_GAP_C = 10.0
+DEFAULT_SYSTEM_MEMORY_HEADROOM_MB = 96
 
 
 class ResourceError(RuntimeError):
@@ -678,7 +679,10 @@ class ResourceManager:
                        "prove sufficient live memory",
             )
         memory_headroom = _env_capacity(
-            "APPMGR_SYSTEM_MEMORY_HEADROOM_MB", 256, allow_zero=True)
+            "APPMGR_SYSTEM_MEMORY_HEADROOM_MB",
+            DEFAULT_SYSTEM_MEMORY_HEADROOM_MB,
+            allow_zero=True,
+        )
         if (requested_memory
                 and available_memory < requested_memory + memory_headroom):
             raise ResourceBusy(
@@ -824,7 +828,10 @@ class ResourceManager:
                 "start_max_temp_c": max_start_temp,
                 "runtime_hard_temp_c": runtime_hard_temp,
                 "system_memory_headroom_mb": _env_capacity(
-                    "APPMGR_SYSTEM_MEMORY_HEADROOM_MB", 256, allow_zero=True),
+                    "APPMGR_SYSTEM_MEMORY_HEADROOM_MB",
+                    DEFAULT_SYSTEM_MEMORY_HEADROOM_MB,
+                    allow_zero=True,
+                ),
                 "storage_headroom_mb": _env_capacity(
                     "APPMGR_STORAGE_HEADROOM_MB", 128, allow_zero=True),
                 "managed_memory_cap_mb": _env_capacity(

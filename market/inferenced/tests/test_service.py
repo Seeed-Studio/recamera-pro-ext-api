@@ -249,7 +249,7 @@ def test_two_models_are_resident_and_inferred_through_one_backend(tmp_path):
         )
         status = running.service.status()
         assert len(status["models"]) == 2
-        assert status["memory_reserved_mb"] == 66
+        assert status["memory_reserved_mb"] == 34
         assert len(running.backend.loaded) == 2
         a.release()
         b.release()
@@ -558,7 +558,7 @@ def test_relative_model_path_is_canonicalized_before_crossing_process(tmp_path,
 
 
 def test_memory_admission_fails_before_loading_second_model(tmp_path):
-    running = RunningService(tmp_path, memory_mb=50)
+    running = RunningService(tmp_path, memory_mb=30)
     first, first_sha = model(tmp_path, "first.rknn", b"first")
     second, second_sha = model(tmp_path, "second.rknn", b"second")
     try:
@@ -617,7 +617,7 @@ def test_client_digest_and_resource_claims_cannot_change_platform_policy(tmp_pat
         status = running.service.status()["models"]
         assert len(status) == 1
         assert status[0]["sha256"] == actual
-        assert status[0]["memory_mb"] == 33
+        assert status[0]["memory_mb"] == 17
         assert status[0]["priority"] == 50
         assert status[0]["max_fps"] == 0.0
         session.release()

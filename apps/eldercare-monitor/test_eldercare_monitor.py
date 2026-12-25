@@ -350,7 +350,7 @@ def test_manifest_passes_the_production_v2_validator():
     from appmgr import manifest as manifest_contract
     assert manifest_contract.validate_manifest(MANIFEST) == 2
     assert MANIFEST["resources"]["limits"] == {
-        "memory_mb": 768, "cpu_percent": 400, "storage_mb": 256,
+        "memory_mb": 512, "cpu_percent": 400, "storage_mb": 256,
         "shutdown_grace_sec": 15}
     claims = {c["name"]: c["mode"] for c in MANIFEST["resources"]["claims"]}
     assert claims == {"camera.frames": "shared", "audio.capture": "shared",

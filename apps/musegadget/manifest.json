@@ -198,7 +198,7 @@
       }
     ],
     "limits": {
-      "memory_mb": 256,
+      "memory_mb": 128,
       "cpu_percent": 100,
       "storage_mb": 128,
       "shutdown_grace_sec": 5

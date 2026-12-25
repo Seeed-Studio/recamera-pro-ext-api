@@ -273,7 +273,7 @@ def test_many_outputs_use_shared_io_up_to_63_then_fall_back(launch, memfd, outpu
 
 def test_shared_io_estimate_budget_rejection_only_disables_optimization(launch, memfd):
     backend = SharedBackend(memfd, estimate=40 * 1024 * 1024)
-    running, _backend, connect = launch(backend, memory_mb=64)
+    running, _backend, connect = launch(backend, memory_mb=48)
     session = connect()
     assert session.io_transport == "tensor-v1"
     assert backend.channels == []
@@ -284,7 +284,7 @@ def test_shared_io_estimate_budget_rejection_only_disables_optimization(launch, 
 def test_actual_shared_allocation_budget_rejection_rolls_back_and_falls_back(launch, memfd):
     # Sparse memfds consume virtual address space here, not 40 MiB of RAM.
     backend = SharedBackend(memfd, estimate=90, allocation=20 * 1024 * 1024)
-    running, _backend, connect = launch(backend, memory_mb=64)
+    running, _backend, connect = launch(backend, memory_mb=48)
     session = connect()
     assert session.io_transport == "tensor-v1"
     assert len(backend.closed_channels) == 1
@@ -296,7 +296,7 @@ def test_actual_shared_allocation_budget_rejection_rolls_back_and_falls_back(lau
 def test_application_shared_budget_is_enforced_before_allocation(launch, memfd, tmp_path):
     class SmallApplication(_TestAuthorizer):
         def authorize(self, **claims):
-            return replace(super().authorize(**claims), memory_limit_mb=34)
+            return replace(super().authorize(**claims), memory_limit_mb=18)
 
     backend = SharedBackend(memfd, estimate=2 * 1024 * 1024)
     _running, _backend, connect = launch(

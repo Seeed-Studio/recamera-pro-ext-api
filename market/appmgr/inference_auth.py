@@ -30,7 +30,7 @@ REGISTRY_SCHEMA_VERSION = 1
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_AUTHORIZATION_BYTES = 256 * 1024
 MAX_AUTHORIZED_MODELS = 64
-MAX_APP_NPU_MEMORY_MB = 768
+MAX_APP_NPU_MEMORY_MB = 1024
 PLATFORM_MODEL_PRIORITY = 50
 PLATFORM_MODEL_MAX_FPS = 0.0
 _IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
@@ -46,9 +46,9 @@ def estimate_model_memory_mb(size_bytes: int) -> int:
     if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes <= 0:
         raise InferenceAuthorizationError("model size must be a positive integer")
     # RKNN contexts need weights plus driver/runtime workspaces.  File size is
-    # not a perfect peak-RSS oracle, so reserve two copies plus a fixed 32 MiB
+    # not a perfect peak-RSS oracle, so reserve 1.5x weights plus a 16 MiB base
     # workspace and let the board-wide daemon budget remain the final limit.
-    return max(32, int(math.ceil(size_bytes / (1024 * 1024) * 2.0 + 32.0)))
+    return max(16, int(math.ceil(size_bytes / (1024 * 1024) * 1.5 + 16.0)))
 
 
 def _hash_fd(fd: int) -> tuple[str, int]:

@@ -375,7 +375,7 @@ dimension uncapped. The managed camera-frame default is four shared subscribers,
 matching the frame proxy's advertised and enforced lower-layer limit. Immediately before reserving, appmgr re-reads
 `MemAvailable`, app-data free space, and the highest valid thermal-zone
 temperature; it applies only the new generation's declared envelope, keeps
-256 MiB system-memory and 128 MiB storage headroom by default, and defers starts
+96 MiB system-memory and 128 MiB storage headroom by default, and defers starts
 at 100 C or above. While an app is
 running, the reconciler applies a separate 110 C hard thermal fence: it stops
 and releases the exact generation, leaves the desired state running, and only

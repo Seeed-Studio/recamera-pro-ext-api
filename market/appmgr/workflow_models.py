@@ -302,11 +302,11 @@ class Manager:
                     raise ModelConflict("model_limit_reached")
                 if shutil.disk_usage(asset).free < size + 128 * 1024 * 1024:
                     raise ModelConflict("insufficient_storage")
-                from .inference_auth import estimate_model_memory_mb
+                from .inference_auth import MAX_APP_NPU_MEMORY_MB, estimate_model_memory_mb
                 installed = contract.read_json(Path(paths.app_dir(task["app_id"])) / "manifest.json")
                 reserved = sum(estimate_model_memory_mb(a["size"]) for a in installed.get("artifacts", []) if a.get("kind") == "rknn")
                 reserved += sum(estimate_model_memory_mb(m["size"]) for m in items) + estimate_model_memory_mb(size)
-                limit = min(768, installed.get("resources", {}).get("limits", {}).get("memory_mb", 768))
+                limit = min(MAX_APP_NPU_MEMORY_MB, installed.get("resources", {}).get("limits", {}).get("memory_mb", MAX_APP_NPU_MEMORY_MB))
                 if reserved > limit:
                     raise ModelConflict("model_memory_limit")
                 contract.private_directory(destination)
