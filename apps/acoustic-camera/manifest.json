@@ -1,0 +1,125 @@
+{
+  "manifest_version": 2,
+  "id": "acoustic-camera",
+  "name": "Acoustic Camera",
+  "name_zh": "声学相机",
+  "version": "0.1.0",
+  "type": "self-hosted",
+  "entry": "app.py",
+  "author": "reCamera Pro Demo",
+  "release": {
+    "sequence": 1,
+    "channel": "stable"
+  },
+  "compatibility": {
+    "platform_profile": "rv1126b-linux-gnu-cp311-rknn232-v1",
+    "arch": "aarch64",
+    "python": "==3.11.*",
+    "kit_api": ">=0.2,<1",
+    "sdk_abi": ">=1.3,<2"
+  },
+  "python": {
+    "runtime_profile": "recamera-ai-cp311-v1",
+    "isolation": "per-release",
+    "wheels": [],
+    "imports": []
+  },
+  "artifacts": [],
+  "config_schema": {
+    "groups": [
+      {
+        "key": "console",
+        "title": "Console",
+        "title_zh": "控制台",
+        "items": [
+          {
+            "key": "ui_port",
+            "type": "integer",
+            "apply": "restart",
+            "title": "Web console port",
+            "title_zh": "Web 控制台端口",
+            "default": 8093,
+            "min": 1024,
+            "max": 65535
+          }
+        ]
+      }
+    ]
+  },
+  "resources": {
+    "claims": [
+      {
+        "name": "result.publish",
+        "mode": "brokered",
+        "required": false
+      }
+    ],
+    "limits": {
+      "memory_mb": 192,
+      "cpu_percent": 200,
+      "storage_mb": 64,
+      "shutdown_grace_sec": 10
+    }
+  },
+  "permissions": {
+    "sdk": [
+      "result.publish"
+    ],
+    "filesystem": {
+      "read": [
+        "app",
+        "appdata"
+      ],
+      "write": [
+        "appdata",
+        "tmp"
+      ]
+    },
+    "network": {
+      "listen": [
+        "acousticcamera.http"
+      ],
+      "outbound": [
+        "go2rtc.local",
+        "rtsp.local"
+      ]
+    }
+  },
+  "health": {
+    "protocol": "kit-health-v1",
+    "startup_timeout_sec": 90,
+    "stabilization_sec": 3,
+    "liveness_interval_sec": 10,
+    "liveness_failures": 3,
+    "restart": {
+      "policy": "on-failure",
+      "max_attempts": 3,
+      "window_sec": 300,
+      "backoff_sec": [1, 5, 15]
+    }
+  },
+  "instances": {
+    "max": 1,
+    "config_scope": "app",
+    "data_scope": "app",
+    "endpoint_mode": "allocated"
+  },
+  "capabilities": [],
+  "icon": {
+    "path": "icon.png",
+    "media_type": "image/png"
+  },
+  "image": "/appcenter/apps/acoustic-camera.png",
+  "description": "Locate sound sources with the Seeed Studio 16 Mic Array (XU316, 96 kHz v0.0.3 firmware) on reCamera Pro. 96 kHz wideband MUSIC compares phase across 16 microphones to find the strongest direction in a selectable 0.5-40 kHz band, reads its frequency and level, and overlays the heatmap on live video (go2rtc main / FFmpeg RTSP preview). Sound map works without video. Requires one 16 Mic Array connected over USB 2.0 High Speed; the 48 kHz firmware is incompatible. Bilingual EN/中文 web UI on port 8093. Trusted LAN only: no login or transport encryption. Source repository: https://github.com/respeaker/16micarray_acoustic_camera",
+  "description_zh": "在 reCamera Pro 上用 Seeed Studio 16 Mic Array（XU316，96 kHz v0.0.3 固件）定位声源。96 kHz 宽带 MUSIC 比较 16 路麦克风的相位关系，在可选的 0.5-40 kHz 频段内找出最强方向，读取其频率与电平，并把热力图叠加到实时视频（go2rtc 主码流 / FFmpeg RTSP 预览）。声场图无需视频即可工作。需通过 USB 2.0 High Speed 连接一块 16 Mic Array；48 kHz 固件不兼容。端口 8093 提供中英双语 Web 界面。仅限可信局域网：无登录与传输加密。源码仓库：https://github.com/respeaker/16micarray_acoustic_camera",
+  "scene": "Interaction & Control",
+  "scene_zh": "交互控制",
+  "webui": {
+    "port": 8093,
+    "scheme": "http",
+    "path": "/"
+  },
+  "package": {
+    "exclude": []
+  }
+}
