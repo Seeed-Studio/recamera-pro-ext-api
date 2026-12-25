@@ -107,7 +107,7 @@ More runnable examples are available in [`examples/`](examples/).
 
 | Directory | Purpose |
 |-----------|---------|
-| [`docs/api/`](docs/api/) | Specifications and architecture: [`spec.md`](docs/api/spec.md) covers socket paths, protobuf schemas, and ABI versions; [`architecture.md`](docs/api/architecture.md) describes system layers and data flow. |
+| [`docs/api/`](docs/api/) | Specifications and architecture: [`spec.md`](docs/api/spec.md) covers socket paths, protobuf schemas, and ABI versions; [`architecture.md`](docs/api/architecture.md) describes system layers and data flow; [`web-api.md`](docs/api/web-api.md) documents the official web backend (`entry.cgi`) HTTP API. |
 | [`docs/guide/`](docs/guide/) | [Developer guide](docs/guide/README.md) and topic guides covering control API, result publishing, GPIO, PCM audio, frontend extensions, FFmpeg / GStreamer integration, App Center publishing, deployment and operations, Kit design, adapter paths, and voice applications. See [`overlay-customization.md`](docs/guide/overlay-customization.md) for custom AI overlays and [`overlay-customization-handoff.md`](docs/guide/overlay-customization-handoff.md) for deployment handoff. |
 | [`sdk/`](sdk/) | Device-side SDK: `librecamera_ext.so.1`, the `recamera_ext` Python package (ctypes wrapper), and C/C++ headers. |
 | [`kit/`](kit/) | Reusable Python inference toolkit: L0 adapters, runtime preprocessing and postprocessing, logic modules, and `app.py`. |
