@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 11,
+    "sequence": 12,
     "channel": "stable"
   },
   "compatibility": {
@@ -203,7 +203,7 @@
       }
     ],
     "limits": {
-      "memory_mb": 768,
+      "memory_mb": 512,
       "cpu_percent": 400,
       "storage_mb": 256,
       "shutdown_grace_sec": 15
@@ -261,7 +261,7 @@
   "id": "eldercare-monitor",
   "name": "Elder Care Monitor",
   "name_zh": "居家养老监控",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "image": "/appcenter/apps/eldercare-monitor.png",
   "icon": {
     "path": "icon.png",

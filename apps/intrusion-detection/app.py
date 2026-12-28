@@ -65,7 +65,7 @@ from esk.publisher import Publisher
 from esk.tracker import IoUTracker
 from esk.zoo_head import PERSON_CLASS_NAME, PersonDetector
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.1.1"
 
 # The only decode path this firmware offers from userspace. Kept as a named
 # constant rather than a literal so `health.fallback_active` compares against

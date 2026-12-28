@@ -54,7 +54,9 @@ for f in "$DIST"/*.tar.gz; do
     echo "package  $b  ($(sha256 "$f"))"
     echo "  -> $OSS_BASE/packages/$b"
     if [ "$DO_IT" = 1 ]; then
-        ossutil cp -f "$f" "$OSS_BASE/packages/$b" >/dev/null
+        # Decline replacement of versioned objects. Read-back below permits
+        # identical retries and refuses different bytes before catalog upload.
+        ossutil cp "$f" "$OSS_BASE/packages/$b" </dev/null >/dev/null
         verify_back "$f" "$OSS_BASE/packages/$b"
     fi
 done

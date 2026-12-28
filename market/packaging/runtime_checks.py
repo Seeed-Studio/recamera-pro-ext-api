@@ -53,8 +53,13 @@ def validate_runtime_payload(manifest: dict, open_wheel) -> None:
                 "python.imports not provided by bundled wheels or firmware: "
                 + ", ".join(missing))
 
-    scheduled = any(claim["name"] == "npu.rknn" and claim["mode"] in ("scheduled", "brokered")
-                    for claim in manifest["resources"]["claims"])
+    # A single package must work for every selectable resource profile.
+    resources = manifest["resources"]
+    scheduled = any(
+        claim["name"] == "npu.rknn" and claim["mode"] in ("scheduled", "brokered")
+        for group in (resources, *resources.get("profiles", ()))
+        for claim in group.get("claims", ())
+    )
     if scheduled:
         models = {a["file"] for a in manifest["artifacts"]
                   if a["kind"] == "rknn" and a["source"] == "bundled"}

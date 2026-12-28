@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 3,
+    "sequence": 4,
     "channel": "stable"
   },
   "compatibility": {
@@ -239,7 +239,7 @@
       }
     ],
     "limits": {
-      "memory_mb": 768,
+      "memory_mb": 384,
       "cpu_percent": 400,
       "storage_mb": 256,
       "shutdown_grace_sec": 15
@@ -295,7 +295,7 @@
   "id": "voice-transcribe",
   "name": "Voice Transcribe",
   "name_zh": "语音转录",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "image": "/appcenter/apps/voice-transcribe.png",
   "icon": {
     "path": "icon.png",
