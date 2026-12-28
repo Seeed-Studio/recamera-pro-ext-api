@@ -215,3 +215,41 @@ def test_cloud_login_required_is_not_native_web_logout_and_mutations_reject_fore
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=2)
+
+
+def test_cloud_workflow_only_admits_selected_models_after_download(service, monkeypatch):
+    manager, _ = service
+    app = models.workflow_start.APP_ID
+    active = models.workflow_download.ACTIVE_ID
+    monkeypatch.setattr(models.config, "effective_values", lambda *args: {"workflow_id": active})
+    directory = Path(paths.app_dir(app))
+    directory.mkdir()
+    (directory / "manifest.json").write_text(json.dumps(MANIFEST))
+
+    def save(identifier, model):
+        steps = [{"type": "model", "model_id": model}] if model else []
+        doc = {"id": identifier, "config": json.dumps({"specification": {"steps": steps}})}
+        contract.atomic_json(Path(paths.appdata_dir(app)) / "workflows" /
+                             (hashlib.sha256(identifier.encode()).hexdigest()+".json"), doc)
+
+    save("old-editor", "stale/1")
+    assert manager.dependency(app, MANIFEST)["retryable"] is False
+    save(active, "$inputs.unknown")
+    assert manager.dependency(app, MANIFEST)["error"] == "workflow_model_inputs_invalid"
+    save(active, "../bad")
+    assert manager.dependency(app, MANIFEST)["retryable"] is False
+    save(active, "selected/2")
+    manager._discover_installed()
+    assert manager._jobs(app) == []
+    assert manager.dependency(app, MANIFEST)["retryable"]
+    task, = manager._jobs(app)
+    assert task["state"] == "queued" and task["model_id"] == "selected/2"
+    manager._save(task, state="awaiting_login")
+    assert manager.dependency(app, MANIFEST)["retryable"]
+    manager._save(task, state="failed")
+    assert manager.dependency(app, MANIFEST) == {
+        "available": False, "socket": "workflow-models", "retryable": False,
+        "error": "workflow_models_unavailable"}
+    assert len(manager._jobs(app)) == 1
+    save(active, None)
+    assert manager.dependency(app, MANIFEST) is None

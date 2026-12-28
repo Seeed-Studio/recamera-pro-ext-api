@@ -3,16 +3,16 @@
   "id": "inference-rv1126b",
   "name": "Inference RV1126B",
   "name_zh": "工作流推理引擎",
-  "version": "0.3.12",
+  "version": "0.3.13",
   "type": "self-hosted",
-  "description": "Low-code visual inference workflow application based on Roboflow Workflows. Integrates a visual workflow builder, hardware-accelerated RKNN neural network execution, and live video stream ingestion from the RV1126B camera.",
+  "description": "Download a Roboflow Workflow at startup and run it on camera or RTSP video on the RV1126B. Supports local RKNN inference and live results in App Center.",
   "icon": {
     "path": "icon.jpg",
     "media_type": "image/jpeg"
   },
   "entry": "app.py",
   "release": {
-    "sequence": 17,
+    "sequence": 18,
     "channel": "stable"
   },
   "compatibility": {
@@ -931,83 +931,62 @@
     }
   ],
   "config_schema": {
-    "revision": 4,
+    "revision": 5,
     "groups": [
-      {
-        "key": "access",
-        "title": "Service access",
-        "title_zh": "服务访问",
-        "items": [
-          {
-            "key": "host",
-            "type": "select",
-            "title": "Listen address",
-            "title_zh": "监听地址",
-            "default": "0.0.0.0",
-            "options": [
-              "127.0.0.1",
-              "0.0.0.0"
-            ],
-            "option_labels": [
-              "Device only",
-              "Local network"
-            ],
-            "option_labels_zh": [
-              "仅设备本机",
-              "局域网访问"
-            ],
-            "apply": "restart",
-            "help": "Local network access is required to open the online canvas from another device.",
-            "help_zh": "默认允许局域网访问，以便在浏览器中打开在线画布。"
-          },
-          {
-            "key": "port",
-            "type": "integer",
-            "title": "HTTP port",
-            "title_zh": "HTTP 端口",
-            "default": 9001,
-            "min": 1024,
-            "max": 65535,
-            "step": 1,
-            "apply": "restart",
-            "help": "Use a port that is not used by another application.",
-            "help_zh": "请选择未被其他应用占用的端口。"
-          },
-          {
-            "key": "api_token",
-            "type": "password",
-            "title": "Access token",
-            "title_zh": "访问口令",
-            "default": "",
-            "apply": "restart",
-            "help": "Generated and saved on first start if empty. Used for direct Workflow page and API access; Edit Workflow signs in automatically.",
-            "help_zh": "留空时首次启动会自动生成并保存，可在此查看或修改。直接访问 Workflow 页面或 API 时使用；从编辑工作流入口进入会自动认证。"
-          },
-          {
-            "key": "roboflow_api_key",
-            "type": "password",
-            "title": "Roboflow API key (optional)",
-            "title_zh": "Roboflow API Key（可选）",
-            "default": "",
-            "apply": "restart",
-            "help": "Optional authorization for cloud Workflows and restricted Roboflow models. Open pretrained models do not need it.",
-            "help_zh": "获取云端工作流或需要授权的 Roboflow 模型时使用；开放预训练模型无需填写。"
-          }
-        ]
-      },
       {
         "key": "workflow",
         "title": "Workflow deployment",
         "title_zh": "工作流部署",
         "items": [
           {
-            "key": "workflow_id",
-            "type": "string",
-            "title": "Workflow",
-            "title_zh": "工作流",
+            "key": "roboflow_api_key",
+            "type": "password",
+            "title": "Roboflow API key (required)",
+            "title_zh": "Roboflow API Key（必填）",
             "default": "",
             "apply": "restart",
-            "help_zh": "选择后，应用启动即运行该流程；留空仅启动工作流编辑服务。"
+            "help": "Use a private API key with read access to the selected Roboflow workspace.",
+            "help_zh": "请填写有权读取目标工作空间的 Roboflow 私有 API Key。"
+          },
+          {
+            "key": "roboflow_workspace",
+            "type": "string",
+            "title": "Workspace ID (required)",
+            "title_zh": "工作空间 ID（必填）",
+            "default": "",
+            "apply": "restart",
+            "help": "Enter the workspace slug from the Roboflow API path /{workspace}/workflows/{workflow_id}.",
+            "help_zh": "填写 Roboflow API 路径 /{workspace}/workflows/{workflow_id} 中的 workspace。"
+          },
+          {
+            "key": "roboflow_workflow_id",
+            "type": "string",
+            "title": "Workflow ID (required)",
+            "title_zh": "工作流 ID（必填）",
+            "default": "",
+            "apply": "restart",
+            "help": "Enter the Workflow ID after /workflows/ in the Roboflow API path, without the URL or query string.",
+            "help_zh": "填写 Roboflow API 路径中 /workflows/ 后的工作流 ID，无需填写完整网址或查询参数。"
+          },
+          {
+            "key": "roboflow_workflow_version",
+            "type": "string",
+            "title": "Published version ID",
+            "title_zh": "已发布版本 ID",
+            "default": "",
+            "apply": "restart",
+            "help": "Leave blank for the latest published version. Clear this field before enabling draft mode.",
+            "help_zh": "留空使用最新发布版。使用草稿时请将此项留空。"
+          },
+          {
+            "key": "roboflow_draft",
+            "type": "boolean",
+            "title": "Use draft",
+            "title_zh": "使用草稿",
+            "default": false,
+            "apply": "restart",
+            "help": "Download the current draft instead of a published version. A version ID cannot be specified.",
+            "help_zh": "开启后下载当前草稿，不能同时指定已发布版本 ID。"
           },
           {
             "key": "workflow_parameters",
@@ -1058,6 +1037,60 @@
             "step": 0.1,
             "apply": "restart",
             "help_zh": "同时受服务最高处理帧率限制；实际速度取决于流程。"
+          }
+        ],
+        "description": "Each start downloads the selected Workflow. The device must be online. Use a Workflow with exactly one image input and compatible models.",
+        "description_zh": "每次启动都会联网下载指定工作流。请使用只有一个图像输入且模型与设备兼容的工作流。"
+      },
+      {
+        "key": "access",
+        "title": "Service access",
+        "title_zh": "服务访问",
+        "items": [
+          {
+            "key": "host",
+            "type": "select",
+            "title": "Listen address",
+            "title_zh": "监听地址",
+            "default": "0.0.0.0",
+            "options": [
+              "127.0.0.1",
+              "0.0.0.0"
+            ],
+            "option_labels": [
+              "Device only",
+              "Local network"
+            ],
+            "option_labels_zh": [
+              "仅设备本机",
+              "局域网访问"
+            ],
+            "apply": "restart",
+            "help": "Choose Device only to restrict the inference API to this device.",
+            "help_zh": "选择「仅设备本机」可限制推理 API 仅供本机访问。"
+          },
+          {
+            "key": "port",
+            "type": "integer",
+            "title": "HTTP port",
+            "title_zh": "HTTP 端口",
+            "default": 9001,
+            "min": 1024,
+            "max": 65535,
+            "step": 1,
+            "apply": "restart",
+            "help": "Use a port that is not used by another application.",
+            "help_zh": "请选择未被其他应用占用的端口。"
+          },
+          {
+            "key": "api_token",
+            "type": "password",
+            "title": "Access token",
+            "title_zh": "访问口令",
+            "default": "",
+            "apply": "restart",
+            "help": "Protects the local inference API. If empty, a token is generated on first LAN startup. Use a different value from the Roboflow API key.",
+            "help_zh": "用于保护本机推理 API。启用局域网访问时，留空会自动生成并保存。请勿与 Roboflow API Key 共用。"
           }
         ]
       },
@@ -1225,7 +1258,7 @@
   },
   "scene": "Automation",
   "scene_zh": "自动化",
-  "description_zh": "基于 Roboflow Workflows 的低代码视觉推理工作流应用。支持可视化流程编排器（Builder）、硬件加速的 RKNN 神经网络推理及 RV1126B 实时摄像机视频流输入。",
+  "description_zh": "启动时从 Roboflow 工作空间下载工作流，在 RV1126B 上处理摄像头或 RTSP 视频流。支持本地 RKNN 推理，可在应用中心查看实时结果。",
   "image": "/appcenter/apps/inference-rv1126b.png",
   "x-asset-bundle": {
     "url": "https://sensecraft-statics.seeed.cc/solution-app/recamera_pro/packages/inference-rv1126b-0.3.9-arm64.tar.gz",
