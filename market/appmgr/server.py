@@ -76,7 +76,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 from . import workflow_models, workflow_download, workflow_start
 
-from . import (acousticslab, assets, builtin, browser_overlay as appbrowseroverlay,
+from . import (acousticslab, app_proxy, assets, builtin, browser_overlay as appbrowseroverlay,
                capabilities as appcapabilities,
                config as appconfig,
                coordinator as appcoordinator, gateway as resultgateway,
@@ -3696,9 +3696,18 @@ def do_v1_apps() -> dict:
                 status = "stopping"
             elif operation_type in ("start", "restart"):
                 status = "starting"
+        webui = manifest.get("webui") if isinstance(manifest, dict) else None
+        webui_proxy_url = (
+            f"/api/app-center/v1/apps/{app_id}/proxy/"
+            if isinstance(webui, dict) and isinstance(webui.get("port"), int)
+            and webui.get("proxy", True) is not False
+            and (webui.get("scheme") or "http") == "http"
+            else None
+        )
         item.update({
             "status": status,
             "manifest": manifest,
+            **({"webui_proxy_url": webui_proxy_url} if webui_proxy_url else {}),
             "runtime": {
                 "status": status,
                 "desired_state": raw.get("desired_state"),
@@ -4317,6 +4326,43 @@ def do_v1_app_webui_launch(app_id: str, host_header) -> str:
     return url
 
 
+def do_v1_app_action(app_id: str, action_id: str, params: dict | None = None) -> dict:
+    """Invoke a manifest-declared action against a running app's loopback API."""
+    _require_installed(app_id)
+    if supervisor.is_running(app_id) is None:
+        raise BusyError(f"app is not running: {app_id}")
+    manifest = _read_manifest(app_id) or {}
+    return app_proxy.invoke_declared_action(
+        app_id,
+        manifest,
+        action_id,
+        params or {},
+        token_reader=_read_webui_token,
+    )
+
+
+def do_v1_app_proxy(app_id: str, *, method: str, subpath: str, query: str = "",
+                    headers=None, body: bytes = b"", prefix: str = "",
+                    forwarded_proto: str = "http"):
+    """Reverse proxy an HTTP request to a running app's loopback webui."""
+    _require_installed(app_id)
+    if supervisor.is_running(app_id) is None:
+        raise BusyError(f"app is not running: {app_id}")
+    manifest = _read_manifest(app_id) or {}
+    return app_proxy.proxy_http(
+        app_id,
+        manifest,
+        method=method,
+        subpath=subpath,
+        query=query,
+        headers=headers,
+        body=body,
+        prefix=prefix,
+        forwarded_proto=forwarded_proto,
+        token_reader=_read_webui_token,
+    )
+
+
 def do_v1_lifecycle(app_id: str, action: str) -> dict:
     # Firmware system apps are backed by services rather than
     # /userdata/local/apps/<id>, so only self-hosted applications participate
@@ -4669,6 +4715,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "max_request_bytes": int(
                     paths.MAX_PKG_BYTES + appuploads.MAX_MULTIPART_OVERHEAD),
             })
+        elif isinstance(exc, app_proxy.AppProxyError):
+            return self._send(exc.status, {"code": exc.code, "error": str(exc)})
         elif isinstance(exc, (installer.FirmwareInstallError,
                               installer.CompatibilityInstallError)):
             return self._send(400, {"code": exc.code, "error": str(exc), **exc.details})
@@ -4732,7 +4780,79 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):     # silence default stderr logging
         pass
 
+    def _match_app_proxy(self, raw_path: str):
+        m = re.fullmatch(
+            r"(/api/app-center/v1/apps/([a-z0-9-]{1,64})/proxy)(/.*)?",
+            raw_path,
+        )
+        if m:
+            return m.group(2), m.group(1), m.group(3) or "/"
+        m2 = re.fullmatch(r"(/apps/([a-z0-9-]{1,64}))(/.*)?", raw_path)
+        if m2:
+            return m2.group(2), m2.group(1), m2.group(3) or "/"
+        return None
+
+    def _handle_app_proxy(self, method: str) -> bool:
+        parsed = urlparse(self.path)
+        matched = self._match_app_proxy(parsed.path)
+        if not matched:
+            return False
+        app_id, prefix, subpath = matched
+        if method in ("POST", "PUT", "PATCH", "DELETE") and not self._guard_mutation_origin():
+            return True
+        try:
+            body = b""
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            if length > 0:
+                if length > app_proxy.MAX_PROXY_REQUEST_BYTES:
+                    return self._send(413, {"code": "request_too_large", "error": "request body exceeds proxy limit"})
+                body = self._read_raw_body(app_proxy.MAX_PROXY_REQUEST_BYTES)
+            status, resp_headers, payload = do_v1_app_proxy(
+                app_id,
+                method=method,
+                subpath=subpath,
+                query=parsed.query,
+                headers=dict(self.headers.items()),
+                body=body,
+                prefix=prefix,
+                forwarded_proto=self.headers.get("X-Forwarded-Proto", "http"),
+            )
+            self.send_response(status)
+            has_cache = False
+            for hname, hval in resp_headers:
+                if hname.lower() == "cache-control":
+                    has_cache = True
+                self.send_header(hname, hval)
+            if not has_cache:
+                self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if method != "HEAD" and payload:
+                self.wfile.write(payload)
+            return True
+        except Exception as exc:
+            self._v1_error(exc)
+            return True
+
+    def do_HEAD(self):
+        if self._handle_app_proxy("HEAD"):
+            return
+        self._send(404, {"error": "not found"})
+
+    def do_PATCH(self):
+        if self._handle_app_proxy("PATCH"):
+            return
+        self._send(404, {"error": "not found"})
+
+    def do_OPTIONS(self):
+        if self._handle_app_proxy("OPTIONS"):
+            return
+        self._send(404, {"error": "not found"})
+
     def do_GET(self):
+        if self._handle_app_proxy("GET"):
+            return
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
         preview_match = re.fullmatch(r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/workflows/preview", path)
@@ -5041,9 +5161,23 @@ class _Handler(BaseHTTPRequestHandler):
         return bytes(buf)
 
     def do_POST(self):
+        if self._handle_app_proxy("POST"):
+            return
         if not self._guard_mutation_origin():
             return
         path = urlparse(self.path).path.rstrip("/")
+        action_match = re.fullmatch(
+            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/actions/([a-z][a-z0-9_-]{0,63})",
+            path,
+        )
+        if action_match:
+            try:
+                app_id, action_id = action_match.groups()
+                body = self._body_json_v1(cap=256 * 1024) if int(self.headers.get("Content-Length", 0) or 0) else {}
+                params = body.get("params") if isinstance(body, dict) and "params" in body else body
+                return self._send(200, do_v1_app_action(app_id, action_id, params))
+            except Exception as exc:
+                return self._v1_error(exc)
         removal = re.fullmatch(r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/workflow-models/remove", path)
         if removal:
             try:
@@ -5314,6 +5448,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(500, {"error": repr(e)})
 
     def do_PUT(self):
+        if self._handle_app_proxy("PUT"):
+            return
         if not self._guard_mutation_origin():
             return
         path = urlparse(self.path).path.rstrip("/")
@@ -5374,6 +5510,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._v1_error(exc)
 
     def do_DELETE(self):
+        if self._handle_app_proxy("DELETE"):
+            return
         if not self._guard_mutation_origin():
             return
         parsed = urlparse(self.path)

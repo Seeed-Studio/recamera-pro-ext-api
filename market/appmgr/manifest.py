@@ -88,9 +88,13 @@ SUPPORTED_PLATFORM_FEATURES: tuple[str, ...] = (
     "compatibility.features.v1",
     "store.catalog.v1",
     "store.multi_release.v1",
+    "store.browser_relay.v1",
     "app.rollback.v1",
     "app.diagnostics.v1",
     "app.purge_data.v1",
+    "app.proxy_webui.v1",
+    "app.bridge.v1",
+    "app.actions.v1",
     "ui.overlay.v1",
     "render.override.v1",
     "record_trigger.v1",
@@ -107,6 +111,7 @@ _V2_ALLOWED = _V2_REQUIRED | frozenset((
     "name_zh", "description", "description_zh", "author", "image", "icon", "scene",
     "scene_zh", "tags", "models", "needs_model", "postproc", "render",
     "output", "record_trigger", "ha_entities", "package", "ui", "webui",
+    "actions",
 ))
 
 _CONFIG_TYPES = frozenset((
@@ -1219,8 +1224,8 @@ def _validate_render_references(output_value: Any, render_value: Any) -> None:
 
 def _validate_webui(value: Any) -> None:
     """Optional browser UI entry point: the App Center renders an Open link
-    (scheme://device-host:port/path) when present. The app owns the listener
-    and any authentication behind it; this is presentation metadata only.
+    (scheme://device-host:port/path) or embeds the app through appmgr's
+    authenticated loopback proxy when present.
 
     The optional ``token`` block declares that the UI accepts a one-time
     credential in the URL fragment: appmgr's launch endpoint reads the
@@ -1228,11 +1233,15 @@ def _validate_webui(value: Any) -> None:
     ``scheme://host:port/path#/?<fragment_param>=<token>``. The token never
     passes through list payloads or page JS."""
     obj = _expect_object(value, "webui")
-    _closed(obj, frozenset(("port", "scheme", "path", "token")), "webui")
+    _closed(obj, frozenset(("port", "scheme", "path", "token", "mode", "proxy")), "webui")
     _required(obj, frozenset(("port",)), "webui")
     _positive_int(obj["port"], "webui.port", maximum=65535)
     if obj.get("scheme", "http") not in ("http", "https"):
         _fail("webui.scheme", "must be http or https")
+    if "mode" in obj and obj["mode"] not in ("external", "embedded", "both"):
+        _fail("webui.mode", "must be external, embedded, or both")
+    if "proxy" in obj and not isinstance(obj["proxy"], bool):
+        _fail("webui.proxy", "must be a boolean")
     path = obj.get("path", "/")
     if (not isinstance(path, str) or not path.startswith("/")
             or path.startswith("//")):
@@ -1255,6 +1264,83 @@ def _validate_webui(value: Any) -> None:
             or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", tobj["fragment_param"])
             is None):
         _fail("webui.token.fragment_param", "must match [A-Za-z0-9_-]{1,64}")
+
+
+_ACTION_ID_RE = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+_ACTION_METHODS = frozenset(("GET", "POST", "PUT", "DELETE"))
+_ACTION_PARAM_TYPES = frozenset(("string", "integer", "number", "boolean", "enum", "select"))
+MAX_DECLARED_ACTIONS = 32
+
+
+def _validate_actions(value: Any, *, has_webui: bool) -> None:
+    """Validate optional manifest-declared interactive app actions."""
+    items = _expect_list(value, "actions")
+    if len(items) > MAX_DECLARED_ACTIONS:
+        _fail("actions", f"must contain at most {MAX_DECLARED_ACTIONS} actions")
+    if items and not has_webui:
+        _fail("actions", "requires a webui.port declaration")
+    seen_ids: set[str] = set()
+    allowed = frozenset((
+        "id", "title", "title_zh", "description", "description_zh",
+        "method", "path", "confirm", "confirm_message", "confirm_message_zh",
+        "params",
+    ))
+    for idx, raw in enumerate(items):
+        ap = f"actions[{idx}]"
+        obj = _expect_object(raw, ap)
+        _closed(obj, allowed, ap)
+        _required(obj, frozenset(("id", "title", "path")), ap)
+        action_id = _string(obj["id"], ap + ".id", max_len=64)
+        if not _ACTION_ID_RE.fullmatch(action_id):
+            _fail(ap + ".id", "must match [a-z][a-z0-9_-]{0,63}")
+        if action_id in seen_ids:
+            _fail(ap + ".id", f"duplicate action id {action_id!r}")
+        seen_ids.add(action_id)
+        _string(obj["title"], ap + ".title", max_len=128)
+        for opt_str, cap in (
+            ("title_zh", 128), ("description", 512), ("description_zh", 512),
+            ("confirm_message", 512), ("confirm_message_zh", 512),
+        ):
+            if opt_str in obj:
+                _string(obj[opt_str], ap + "." + opt_str, min_len=0, max_len=cap)
+        method = obj.get("method", "POST")
+        if method not in _ACTION_METHODS:
+            _fail(ap + ".method", "must be GET, POST, PUT, or DELETE")
+        action_path = _string(obj["path"], ap + ".path", max_len=256)
+        if (not action_path.startswith("/") or action_path.startswith("//")
+                or "#" in action_path or "?" in action_path
+                or ".." in action_path.split("/")
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in action_path)):
+            _fail(ap + ".path", "must be a clean absolute path starting with /")
+        if "confirm" in obj and not isinstance(obj["confirm"], bool):
+            _fail(ap + ".confirm", "must be a boolean")
+        if "params" in obj:
+            params = _expect_list(obj["params"], ap + ".params")
+            if len(params) > 32:
+                _fail(ap + ".params", "must contain at most 32 parameters")
+            seen_keys: set[str] = set()
+            param_allowed = frozenset((
+                "key", "type", "title", "title_zh", "help", "help_zh",
+                "default", "min", "max", "step", "options",
+                "option_labels", "option_labels_zh", "required",
+            ))
+            for pi, raw_param in enumerate(params):
+                pp = f"{ap}.params[{pi}]"
+                param = _expect_object(raw_param, pp)
+                _closed(param, param_allowed, pp)
+                _required(param, frozenset(("key", "type")), pp)
+                pkey = _string(param["key"], pp + ".key", max_len=64)
+                if not _CONFIG_KEY_RE.fullmatch(pkey):
+                    _fail(pp + ".key", "must match [a-z][a-z0-9_]{0,63}")
+                if pkey in seen_keys:
+                    _fail(pp + ".key", f"duplicate param key {pkey!r}")
+                seen_keys.add(pkey)
+                if param["type"] not in _ACTION_PARAM_TYPES:
+                    _fail(pp + ".type", "unsupported action param type")
+                if "required" in param and not isinstance(param["required"], bool):
+                    _fail(pp + ".required", "must be a boolean")
+                if param["type"] in ("enum", "select"):
+                    _enum_option_values(param.get("options"), pp + ".options")
 
 
 def _validate_release(value: Any) -> None:
@@ -1765,6 +1851,8 @@ def validate_manifest(manifest: Any, *, allow_v1: bool = True) -> int:
         _validate_package(obj["package"])
     if "webui" in obj:
         _validate_webui(obj["webui"])
+    if "actions" in obj:
+        _validate_actions(obj["actions"], has_webui="webui" in obj)
     if "output" in obj:
         _validate_output_contract(obj["output"])
     if "record_trigger" in obj:
