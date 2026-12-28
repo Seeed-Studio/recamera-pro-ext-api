@@ -74,7 +74,7 @@ from contextlib import contextmanager
 from typing import Optional
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
-from . import workflow_models
+from . import workflow_models, workflow_download, workflow_start
 
 from . import (acousticslab, assets, builtin, browser_overlay as appbrowseroverlay,
                config as appconfig,
@@ -660,6 +660,22 @@ def _is_loopback_authority(host: str) -> bool:
         return False
 
 
+_workflow_startup = workflow_start.Startup()
+
+
+def _application_dependency(app_id, manifest):
+    pending = _workflow_startup.probe(app_id, manifest)
+    if pending:
+        return pending
+    try:
+        return workflow_models.manager.dependency(app_id, manifest)
+    except (OSError, ValueError, TypeError, RecursionError):
+        if not workflow_start.enabled(manifest, app_id):
+            raise
+        return {"available": False, "socket": "workflow-models", "retryable": False,
+                "error": "workflow_model_inputs_invalid"}
+
+
 def _coordinator() -> appcoordinator.AppCoordinator:
     """Return a coordinator bound to the currently selected test/device layout."""
     global _coordinator_instance, _coordinator_layout
@@ -671,7 +687,7 @@ def _coordinator() -> appcoordinator.AppCoordinator:
             resource_manager=appresources.ResourceManager(layout[1]),
             result_gateway_sock=layout[2], inference_service_sock=layout[3],
             inference_registry=inference_auth.InferenceAuthorizationRegistry(
-                layout[4]), application_dependency_probe=workflow_models.manager.dependency)
+                layout[4]), application_dependency_probe=_application_dependency)
         _coordinator_layout = layout
     return _coordinator_instance
 
@@ -727,6 +743,49 @@ def _managed_launch(app_id: str, operation: str, manifest: dict):
     return launch
 
 
+def _workflow_result(app_id, manifest, result, *, locked=False):
+    """Finish a user start without holding the mutation gate during cloud I/O.
+
+    The normal reconciler deliberately yields to queued operations. Resume the
+    exact admission attempt ourselves before reporting the operation outcome.
+    Upgrade/rollback transactions must retain their existing exclusive gate.
+    """
+    if not workflow_start.enabled(manifest, app_id):
+        return result
+    if (result.get("observed_state") == "waiting_dependency"
+            and "workflow_download:downloading" in (result.get("reason") or "")):
+        _workflow_startup.wait(result)
+
+        def resume():
+            record = state.get_app(app_id) or {}
+            if (record.get("desired_state") != "running" or
+                    any(record.get(k) != result.get(k) for k in ("instance_id", "generation"))):
+                raise supervisor.SupervisorError("Workflow start cancelled")
+            if record.get("observed_state") not in ("waiting_dependency", "waiting_resource"):
+                return appcoordinator.AppCoordinator._result(app_id, record, record.get("pid"))
+            current = _read_manifest(app_id) or {}
+            if not workflow_start.enabled(current, app_id) or current.get("version") != manifest.get("version"):
+                raise supervisor.SupervisorError("Workflow application changed during startup")
+            mode = record.get("launch_mode", "managed")
+            launch = (_legacy_launch(app_id, "reconcile_wait") if mode == "legacy" else
+                      _managed_launch(app_id, "reconcile_wait", current))
+            resumed = _coordinator().start(app_id, manifest=current, operation="reconcile_wait",
+                                           launch_mode=mode, launch=launch)
+            _refresh_result_manifest(app_id, current, resumed)
+            return resumed
+
+        if locked:
+            result = resume()
+        else:
+            with busy_gate(wait_timeout=paths.V1_LIFECYCLE_BUSY_TIMEOUT_SEC):
+                result = resume()
+    if result.get("observed_state") in ("waiting_resource", "waiting_dependency"):
+        return {**result, "started": False, "pending": True}
+    if not result.get("pid") or result.get("observed_state") not in ("ready", "running"):
+        raise supervisor.SupervisorError(result.get("reason") or "Workflow did not reach READY")
+    return {**result, "started": True}
+
+
 def _activate_workflow_models(app_id):
     """Refresh exact NPU grants through normal lifecycle, respecting a user stop."""
     if _queued_mutation_pending():
@@ -740,17 +799,19 @@ def _activate_workflow_models(app_id):
         manifest = _read_manifest(app_id) or {}
         if not workflow_ui.supported(manifest):
             return True
-        if workflow_models.manager.dependency(app_id, manifest):
-            return False
         if not record.get("pid"):
             # The normal reconciler resumes the user's waiting start request.
             return True
+        if workflow_models.manager.dependency(app_id, manifest):
+            return False
         snapshot = workflow_models.manager.snapshot(manifest, app_id)
         if all(m["status"] in {"ready", "bundled", "validation_failed"} for m in snapshot["models"]):
             return True
         result = _coordinator().restart(
             app_id, manifest=manifest, launch=_managed_launch(app_id, "models_ready", manifest))
         _refresh_result_manifest(app_id, manifest, result)
+        if not result.get("pid"):
+            return False
         _audit("workflow_models_activated", id=app_id, pid=result.get("pid"))
         return True
 
@@ -1419,7 +1480,8 @@ def do_list() -> dict:
                            if isinstance(man.get("render"), dict)
                            else man.get("render")),
                 "installed": True,
-                "running": pid is not None,
+                "running": pid is not None and not (
+                    workflow_start.enabled(man, name) and observed_state == "starting"),
                 "pid": pid,
                 # ★Crash visibility★: last recorded process exit, e.g.
                 # {"code": -11, "signal": "SIGSEGV", "at": 1765..., "pid": 4009}.
@@ -1692,6 +1754,7 @@ def _rollback_upgrade(app_id: str, restore_active: bool,
             managed = _coordinator().start(
                 app_id, manifest=man, operation="upgrade_rollback",
                 launch=_managed_launch(app_id, "upgrade_rollback", man))
+            managed = _workflow_result(app_id, man, managed, locked=True)
             if managed.get("pid") is None:
                 raise supervisor.SupervisorError(
                     "rollback app is not runnable: %s" % managed.get("reason"))
@@ -1899,6 +1962,7 @@ def do_install(pkg_path: str, signature: str = None, *,
                                 launch=_managed_launch(
                                     app_id, "upgrade_publish_rollback",
                                     old_manifest))
+                            result = _workflow_result(app_id, old_manifest, result, locked=True)
                             if result.get("pid") is None:
                                 raise supervisor.SupervisorError(
                                     "previous app is not runnable: %s" %
@@ -1948,6 +2012,12 @@ def do_install(pkg_path: str, signature: str = None, *,
                 # never leave its partial quarantine rewrite attached to the
                 # retained/new code generation.
                 appconfig.revalidate_user_config(manifest, app_id)
+                if (workflow_start.enabled(manifest, app_id)
+                        and workflow_start.config_error(appconfig.effective_values(manifest, app_id))):
+                    # An editor-only installation has no deployable workload.
+                    # Leave the upgrade stopped until its owner configures it.
+                    desired_after = state.DESIRED_STOPPED
+                    restart_previous = False
                 state.reset_for_installed_release(
                     app_id, manifest.get("version"), desired=desired_after,
                     launch_mode=launch_mode,
@@ -1964,6 +2034,7 @@ def do_install(pkg_path: str, signature: str = None, *,
                             launch=_managed_launch(
                                 app_id, "upgrade_restart", manifest),
                             reset_restart_history=True)
+                        managed = _workflow_result(app_id, manifest, managed, locked=True)
                         if managed.get("pid") is None:
                             raise supervisor.SupervisorError(
                                 "upgraded app is not runnable: %s" %
@@ -2255,6 +2326,7 @@ def _coordinated_legacy_start(app_id: str, operation: str, proof=None, *,
         launch=_legacy_launch(app_id, operation, proof),
         launch_mode="legacy",
         reset_restart_history=reset_restart_history)
+    result = _workflow_result(app_id, manifest, result, locked=True)
     if result.get("pid") is None:
         raise supervisor.SupervisorError(
             "%s could not start %s: %s" %
@@ -2362,7 +2434,7 @@ def do_start(app_id: str, *, _busy_timeout: float = 0.0) -> dict:
                desired=result.get("desired_state"),
                observed=result.get("observed_state"),
                reason=result.get("reason"))
-        return result
+    return _workflow_result(app_id, manifest, result)
 
 
 def do_restart(app_id: str, *, _busy_timeout: float = 0.0) -> dict:
@@ -2414,7 +2486,7 @@ def do_restart(app_id: str, *, _busy_timeout: float = 0.0) -> dict:
                generation=result.get("generation"),
                observed=result.get("observed_state"),
                reason=result.get("reason"))
-        return result
+    return _workflow_result(app_id, manifest, result)
 
 
 def do_switch(app_id: str) -> dict:
@@ -2864,7 +2936,7 @@ def do_get_config(app_id: str) -> dict:
         raise ValueError(f"invalid app id {app_id!r}")
     if not os.path.isdir(paths.app_dir(app_id)):
         raise ValueError(f"app not installed: {app_id}")
-    man = _read_manifest(app_id) or {}
+    man = workflow_start.config_manifest(_read_manifest(app_id) or {}, app_id)
     payload = workflow_ui.decorate_config(man, app_id, appconfig.get_config(man, app_id))
     return _decorate_dynamic_options(app_id, payload)
 
@@ -2933,6 +3005,10 @@ def _config_delta(manifest: dict, app_id: str, clean: dict):
             desired_overlay[key] = requested
     desired_effective = appconfig.effective_values_from_overlay(
         manifest, desired_overlay)
+    if workflow_start.enabled(manifest, app_id):
+        error = workflow_start.config_error(desired_effective)
+        if error:
+            raise ValueError("workflow_download:" + error)
     persist = {}
     changed = []
     for key, requested in clean.items():
@@ -2984,14 +3060,19 @@ def do_set_config(app_id: str, incoming: dict, *,
         raise ValueError(f"invalid app id {app_id!r}")
     if not os.path.isdir(paths.app_dir(app_id)):
         raise ValueError(f"app not installed: {app_id}")
+    workflow_restart = None
     with busy_gate(wait_timeout=_busy_timeout):
         # Read and validate under the same mutation fence as the effective-value
         # comparison. An install/rollback must not swap the schema between
         # validation and persistence.
-        man = _read_manifest(app_id) or {}
+        man = workflow_start.config_manifest(_read_manifest(app_id) or {}, app_id)
+        is_workflow = workflow_start.enabled(man, app_id)
         clean, errors = appconfig.validate_config(man, incoming)
         if errors:
             raise ValueError("; ".join(errors))
+        if is_workflow:
+            clean = {k: v.strip() if k.startswith("roboflow_") and isinstance(v, str) else v
+                     for k, v in clean.items()}
         persist, changed_keys = _config_delta(man, app_id, clean)
         mode = _apply_mode(man, changed_keys) if changed_keys else "none"
         # Persist first (survives even if a restart hiccups), then apply.
@@ -3014,32 +3095,39 @@ def do_set_config(app_id: str, incoming: dict, *,
                 rec = state.get_app(app_id)
                 if rec and rec.get("launch_mode") == "managed":
                     try:
-                        _coordinator().restart(
+                        result = _coordinator().restart(
                             app_id, manifest=man,
                             launch=_managed_launch(app_id, "config_restart", man))
                     except Exception:
                         _invalidate_result_if_inactive(app_id)
                         raise
-                    restarted = True
+                    if is_workflow:
+                        workflow_restart = result
+                    else:
+                        restarted = True
                 elif state.get_active() == app_id:
                     _stop_external(app_id)
                     proof = _prepare_external_start("config_restart", app_id)
                     _coordinated_legacy_start(
                         app_id, "config_restart", proof)
                     restarted = True
-        _audit("config", id=app_id, keys=sorted(changed_keys),
-               submitted_keys=sorted(clean.keys()), applied=mode,
-               restarted=restarted, reloaded=reloaded,
-               noop=not changed_keys)
         # Config writes can restart into a new generation; refresh from the
         # installed manifest/state once here rather than consulting it for each
         # result.  Live-only output/template changes retain the same identity.
         if changed_keys:
             _refresh_result_manifest(app_id, man)
-        return {"id": app_id, "saved": bool(persist), "applied": mode,
-                "restarted": restarted, "reloaded": reloaded,
-                "noop": not changed_keys, "changed_keys": sorted(changed_keys),
-                "config": clean}
+    if workflow_restart is not None:
+        restarted = _workflow_result(app_id, man, workflow_restart)["started"]
+    _audit("config", id=app_id, keys=sorted(changed_keys),
+           submitted_keys=sorted(clean.keys()), applied=mode,
+           restarted=restarted, reloaded=reloaded,
+           noop=not changed_keys)
+    if is_workflow:
+        clean.pop("roboflow_api_key", None)
+    return {"id": app_id, "saved": bool(persist), "applied": mode,
+            "restarted": restarted, "reloaded": reloaded,
+            "noop": not changed_keys, "changed_keys": sorted(changed_keys),
+            "config": clean}
 
 
 def _read_first_line(path: str) -> str:
@@ -3247,6 +3335,9 @@ def do_set_mqtt(incoming: dict) -> dict:
                     _invalidate_result_if_inactive(app_id)
                     raise
                 _refresh_result_manifest(app_id, manifest, restarted_result)
+                if (workflow_start.enabled(manifest, app_id)
+                        and not _workflow_result(app_id, manifest, restarted_result, locked=True)["started"]):
+                    continue
                 restarted_apps.append(app_id)
             elif app_id == active:
                 _stop_external(app_id)
@@ -3520,6 +3611,12 @@ def do_v1_apps() -> dict:
             manifest["render"] = appvisualization.effective_render(
                 manifest, override=apprenderoverride.load_override(app_id))
         status = _v1_status(raw)
+        if workflow_start.enabled(manifest, app_id):
+            manifest = workflow_start.config_manifest(manifest, app_id)
+            error = workflow_start.config_error(appconfig.effective_values(manifest, app_id))
+            item.update(workflow_configured=not error, workflow_config_error=error)
+            if raw.get("observed_state") in ("waiting_resource", "waiting_dependency"):
+                status = raw["observed_state"]
         active_operation = operations.active_for(app_id)
         if active_operation:
             operation_type = active_operation.get("type")
@@ -4146,6 +4243,14 @@ def do_v1_lifecycle(app_id: str, action: str) -> dict:
     if callback is None:
         raise ValueError("unsupported lifecycle action")
     if action in ("start", "restart"):
+        if app_id == workflow_start.APP_ID:
+            # Reject an incomplete configuration before queueing a restart
+            # that could otherwise stop a still-running older installation.
+            manifest = _read_manifest(app_id) or {}
+            if workflow_start.enabled(manifest, app_id):
+                error = workflow_start.config_error(appconfig.effective_values(manifest, app_id))
+                if error:
+                    raise ValueError("workflow_download:" + error)
         memory_guard.check_admission()
 
     def lifecycle_job():
@@ -4772,16 +4877,31 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"task": result})
             except Exception as exc:
                 return self._v1_error(exc)
-        workflow_match = re.fullmatch(r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/workflows/editor-session", path)
-        if workflow_match:
+        cloud_match = re.fullmatch(r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/workflows/cloud-list", path)
+        if cloud_match:
+            app_id = cloud_match.group(1)
             try:
-                if self._body_json_v1():
-                    raise ValueError("Editor session request must be an empty object")
-                app_id = workflow_match.group(1)
+                if self.headers.get("Transfer-Encoding") or self.headers.get_content_type() != "application/json":
+                    self.close_connection = True
+                    raise ValueError("Expected JSON")
+                body = self._body_json_v1(cap=8192)
                 _require_installed(app_id)
-                return self._send(200, workflow_ui.editor_session(_read_manifest(app_id) or {}, app_id))
-            except Exception as exc:
-                return self._v1_error(exc)
+                manifest = _read_manifest(app_id) or {}
+                if not workflow_start.enabled(manifest, app_id):
+                    raise ValueError("Cloud workflows unavailable")
+                result = workflow_download.fetch(
+                    appconfig.effective_values(manifest, app_id), body, listing=True)
+            except workflow_download.DownloadError as exc:
+                # A remote credential rejection must not end the device session.
+                return self._send(403 if exc.status == 401 else exc.status, {"code": exc.code, "error": exc.code})
+            except (ValueError, RecursionError):
+                return self._send(400, {"code": "invalid_request", "error": "invalid_request"})
+            except FileNotFoundError:
+                return self._send(404, {"code": "service_unavailable", "error": "service_unavailable"})
+            except Exception:
+                # Never include upstream exceptions or request contents in the response.
+                return self._send(502, {"code": "service_unavailable", "error": "service_unavailable"})
+            return self._send(200, result)
         if path == "/api/app-center/v1/recording/migration/acknowledge":
             try:
                 body = self._body_json_v1()

@@ -39,17 +39,21 @@ template = json.loads(Path(TEMPLATE).read_text())
 manifest.validate_manifest(template, allow_v1=False)
 items = config.schema_specs(template)
 assert items["api_token"]["type"] == "password"
+assert items["roboflow_api_key"]["type"] == "password"
+assert "workflow_id" not in items
 assert all(item["apply"] == "restart" for item in items.values())
 defaults = config.schema_defaults(template)
 assert defaults["host"] == "0.0.0.0" and defaults["port"] == 9001
 clean, errors = config.validate_config(template, {
     "host": "0.0.0.0", "port": 19001, "api_token": "test-secret", "max_fps": 4,
-    "workflow_id": "saved-camera", "video_source": "rtsp",
+    "roboflow_workspace": "example", "roboflow_workflow_id": "saved-camera",
+    "roboflow_api_key": "example-key", "video_source": "rtsp",
     "rtsp_url": "rtsp://user:private@camera.invalid/live", "workflow_fps": 2,
     "workflow_parameters": '{"confidence": 0.6, "classes": ["person"]}',
 })
 assert not errors, errors
 config.write_user_config(template["id"], clean)
+config.write_user_config(template["id"], {"workflow_id": "rf_cloud_active"})
 for name in ("old-release", "new-release"):
     app_dir = Path(paths.APPS_DIR) / name
     app_dir.mkdir(parents=True)
@@ -59,13 +63,15 @@ for name in ("old-release", "new-release"):
     settings = EdgeSettings.from_app_config(effective, model_root=app_dir / "models", storage_root=storage)
     assert settings.host == "0.0.0.0" and settings.port == 19001
     assert settings.api_token == "test-secret" and settings.max_fps == 4
-    assert settings.workflow_id == "saved-camera" and settings.workflow_autostart is True
+    assert settings.workflow_id == "rf_cloud_active" and settings.workflow_autostart is True
+    assert effective["roboflow_workflow_id"] == "saved-camera"
+    assert "example-key" not in repr(settings)
     assert settings.video_source == "rtsp" and settings.workflow_fps == 2
     assert "private@camera" not in repr(settings)
     assert settings.workflow_parameters == {"confidence": 0.6, "classes": ["person"]}
     assert settings.storage_root == Path(paths.appdata_dir(template["id"]))
     assert Path(kit_config.user_config_path(str(app_dir))) == storage / "config.json"
-for bad in ({"max_fps": 61}, {"port": False}, {"storage_root": "/system"}):
+for bad in ({"max_fps": 61}, {"port": False}, {"storage_root": "/system"}, {"workflow_id": "manual"}):
     _, errors = config.validate_config(template, bad)
     assert errors, bad
 print("persisted schema and Kit mapping verified")
