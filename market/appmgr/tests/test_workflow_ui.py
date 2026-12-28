@@ -61,31 +61,13 @@ def test_loopback_bridge_uses_real_app_credential_and_rejects_redirects():
     thread.start()
     try:
         config = {"port": httpd.server_port, "api_token": "private-device"}
-        result, _ = workflow_ui._request(config, "/app-center/workflow-runtime")
+        result = workflow_ui._request(config, "/app-center/workflow-runtime")
         assert result["deployment"]["status"] == "running"
         with pytest.raises(RuntimeError, match="HTTP 302"):
             workflow_ui._request(config, "/redirect")
         assert observed == [("/app-center/workflow-runtime", "private-device"), ("/redirect", "private-device")]
     finally:
         httpd.shutdown(); httpd.server_close(); thread.join(timeout=2)
-
-
-def test_editor_exchanges_device_session_without_exposing_permanent_key(monkeypatch):
-    monkeypatch.setattr(workflow_ui.config, "effective_values", lambda *args: {
-        "host": "0.0.0.0", "port": 9001, "api_token": "permanent-private", "workflow_id": "saved"})
-    calls = []
-
-    def request(values, path, **kwargs):
-        calls.append((path, kwargs))
-        if path == "/ui/session":
-            return {"csrf": "session-csrf"}, "edge_session=real-session"
-        return {"origin": "https://app.roboflow.com", "csrf": "temporary-grant", "runtime_path": "/ui/runtime/temporary-grant"}, ""
-
-    monkeypatch.setattr(workflow_ui, "_request", request)
-    result = workflow_ui.editor_session(MANIFEST, "demo")
-    assert "permanent-private" not in json.dumps(result)
-    assert calls[1][1]["cookie"] == "edge_session=real-session"
-    assert calls[1][1]["csrf"] == "session-csrf"
 
 
 def test_preview_bridge_binds_image_to_app_generation_and_never_follows_redirects(monkeypatch):

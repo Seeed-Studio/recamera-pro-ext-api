@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tarfile
+from pathlib import Path
 
 import pytest
 
@@ -104,6 +105,20 @@ def test_supervisor_rejects_kit_before_stop_build_or_spawn(tmp_path, monkeypatch
     with pytest.raises(supervisor.SupervisorError, match="kit compatibility"):
         supervisor.start(app_id)
     assert events == []
+
+
+@pytest.mark.parametrize("too_old, apps", [
+    ("0.2.0", ("clip-search", "open-vocabulary")),        # RemoteRknnSession(shared_io=)
+    ("0.3.0", ("voice-transcribe", "eldercare-monitor")),  # kit.audio_claim
+])
+def test_apps_refuse_a_kit_without_what_they_use(tmp_path, too_old, apps):
+    (tmp_path / "__init__.py").write_text('__api_version__ = "%s"\n' % too_old)
+    root = Path(__file__).resolve().parents[3]
+    for name in apps:
+        manifest = json.loads((root / "apps" / name / "manifest.json").read_text())
+        with pytest.raises(kitversion.KitIncompatible):
+            kitversion.check(manifest, str(tmp_path))
+        assert kitversion.check(manifest, str(root / "kit"))
 
 
 @pytest.mark.parametrize("operation", ["do_start", "do_restart", "do_switch", "do_activate"])

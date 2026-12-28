@@ -15,7 +15,7 @@ import re
 import stat
 from urllib.parse import urlencode
 
-from . import config, paths, state
+from . import config, paths, state, workflow_download
 
 MAX_DOCUMENT = 256 * 1024
 MAX_RESPONSE = 16 * 1024 * 1024
@@ -137,11 +137,20 @@ def workflows(manifest, app_id, include_documents=False):
 def decorate_config(manifest, app_id, payload):
     if not supported(manifest):
         return payload
+    from . import workflow_start
+    if workflow_start.enabled(manifest, app_id):
+        values = dict(payload["values"])
+        key = values.get("roboflow_api_key", "")
+        readiness = {"version": 1, "configured": not workflow_start.config_error(values),
+                     "api_key_saved": isinstance(key, str) and bool(key.strip())}
+        values["roboflow_api_key"] = ""
+        values.pop("workflow_id", None)
+        return {**payload, "values": values, "workflow_ui": readiness}
     # get_config builds a fresh schema. Deep-copy before replacing field metadata.
     payload = json.loads(json.dumps(payload))
     listed = workflows(manifest, app_id)
     selected = payload["values"].get("workflow_id", "")
-    options = [{"value": "", "label": "Editor service only", "label_zh": "仅启动编辑服务"}]
+    options = [{"value": "", "label": "Select workflow", "label_zh": "请选择工作流"}]
     options += [{"value": item["id"], "label": item["name"], "label_zh": item["name"]}
                 for item in listed["workflows"]]
     if selected and not any(item["value"] == selected for item in options):
@@ -154,7 +163,7 @@ def decorate_config(manifest, app_id, payload):
     return payload
 
 
-def _request(values, path, *, method="GET", body=None, cookie=None, csrf=None):
+def _request(values, path):
     port = values.get("port", 9001)
     if type(port) is not int or not 1024 <= port <= 65535:
         raise ValueError("Invalid Workflow service port")
@@ -162,17 +171,9 @@ def _request(values, path, *, method="GET", body=None, cookie=None, csrf=None):
     if not isinstance(token, str) or "\n" in token or "\r" in token:
         raise ValueError("Invalid Workflow service credential")
     headers = {"Accept": "application/json", "X-Inference-Token": token}
-    if cookie:
-        headers["Cookie"] = cookie
-    if csrf:
-        headers["X-CSRF"] = csrf
-    raw = None
-    if body is not None:
-        raw = json.dumps(body).encode()
-        headers["Content-Type"] = "application/json"
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
     try:
-        connection.request(method, path, body=raw, headers=headers)
+        connection.request("GET", path, headers=headers)
         response = connection.getresponse()
         data = response.read(MAX_RESPONSE + 1)
         if response.status != 200 or len(data) > MAX_RESPONSE:
@@ -180,9 +181,9 @@ def _request(values, path, *, method="GET", body=None, cookie=None, csrf=None):
         result = json.loads(data)
         if not isinstance(result, dict):
             raise ValueError("Invalid Workflow service response")
-        return result, response.getheader("Set-Cookie", "").split(";", 1)[0]
+        return result
     except (OSError, http.client.HTTPException, ValueError) as exc:
-        # Do not echo upstream URLs, cookie or credentials into appmgr logs/UI.
+        # Do not echo upstream URLs or credentials into appmgr logs/UI.
         raise RuntimeError("Workflow service is unavailable; check the application status") from exc
     finally:
         connection.close()
@@ -198,28 +199,12 @@ def runtime(manifest, app_id, include_result=False, include_overlay=False):
     query = "?include_result=" + ("true" if include_result else "false")
     if include_overlay:
         query += "&include_overlay=true"
-    response, _ = _request(values, "/app-center/workflow-runtime" + query)
+    response = _request(values, "/app-center/workflow-runtime" + query)
     current = state.get_app(app_id) or {}
     if identity != (current.get("instance_id"), current.get("generation"), current.get("pid")):
         raise RuntimeError("Application restarted; refresh the Workflow results")
     if not isinstance(response.get("deployment"), dict):
         raise RuntimeError("Installed Workflow application needs an update")
+    if app_id == "inference-rv1126b" and response["deployment"].get("workflow_id") == workflow_download.ACTIVE_ID:
+        response["deployment"]["workflow_id"] = values.get("roboflow_workflow_id", "")
     return response
-
-
-def editor_session(manifest, app_id):
-    require(manifest)
-    values = config.effective_values(manifest, app_id)
-    if values.get("host") != "0.0.0.0":
-        raise ValueError("Enable local network access in application configuration to open the online canvas")
-    # Exchange the real configured device credential through the normal session
-    # API. No trusted headers, fabricated cloud identity or platform grants.
-    session, cookie = _request(values, "/ui/session")
-    if not cookie or not isinstance(session.get("csrf"), str):
-        raise RuntimeError("Workflow session could not be created")
-    editor, _ = _request(values, "/ui/builder-session", method="POST", body={}, cookie=cookie, csrf=session["csrf"])
-    if (editor.get("origin") != "https://app.roboflow.com"
-            or not re.fullmatch(r"/ui/runtime/[\w-]+", str(editor.get("runtime_path", "")))
-            or editor.get("csrf") != editor["runtime_path"].rsplit("/", 1)[-1]):
-        raise RuntimeError("Invalid Workflow editor connection")
-    return {**editor, "port": values.get("port", 9001), "workflow_id": values.get("workflow_id", "")}
