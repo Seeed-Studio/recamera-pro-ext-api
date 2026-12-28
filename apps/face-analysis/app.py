@@ -97,8 +97,12 @@ from kit.app import App, run_app
 from kit import events as E
 from kit.logic.attributes import AttributeConfig, Aggregator, passes_gate
 from kit.logic.tracker import Tracker, TrackerConfig
-from kit.runtime.postprocess import face_detect as face_post
 from kit.runtime.postprocess import classify as clf
+
+# Same file as kit.runtime.postprocess.face_detect. The kit in firmware V1.3.4 and
+# earlier cannot decode YuNet; go back to the kit's copy when kit_api requires one
+# that can.
+import face_detect as face_post
 
 # Classifier input side (manifest models[1].input).
 FF_INPUT = 224
