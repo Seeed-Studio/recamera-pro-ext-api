@@ -659,3 +659,50 @@ def test_location_cooldown_suppressed_track_reports_no_unemitted_event():
         person = people[0]
         assert person["fall_detected"] is False and person["event_id"] == 0
         assert person["fall_suppressed"] is True
+
+
+def test_manifest_rejects_kits_without_the_late_confirmation_field(tmp_path):
+    """Early 0.3.0 kits have no FallConfig.late_confirmation_sec."""
+    import pytest
+    market = os.path.abspath(os.path.join(_HERE, "..", "..", "market"))
+    if market not in sys.path:
+        sys.path.insert(0, market)
+    from appmgr import kitversion
+
+    with open(os.path.join(_HERE, "manifest.json")) as f:
+        manifest = json.load(f)
+    for version, accepted in (("0.3.0", False), ("0.4.0", True)):
+        kit = tmp_path / version
+        kit.mkdir()
+        (kit / "__init__.py").write_text(f'__api_version__ = "{version}"\n')
+        if accepted:
+            assert kitversion.check(manifest, str(kit)) == version
+        else:
+            with pytest.raises(kitversion.KitIncompatible):
+                kitversion.check(manifest, str(kit))
+
+
+def test_mqtt_keeps_the_fall_sensor_on_while_a_repeat_is_suppressed():
+    from kit.adapters.mqtt_sink import MqttSink
+
+    mod = _load_app_module()
+    app = _make_app(mod, {"occlusion_grace_sec": 0.2,
+                          "location_cooldown_sec": 10.0})
+    app._detector_for = lambda tid, d={}: d.setdefault(tid, _EdgeOnFirstUpdate())
+    sink = MqttSink.__new__(MqttSink)
+    sink.app_id, sink._seq, sink._fall_global_event_id = "fall-detection", 0, 0
+    sink.set_frame_size(640, 480)
+
+    def step(pts, boxes):
+        people = [_pose(b) for b in boxes]
+        events = app._advance_tracks(
+            people, SimpleNamespace(w=640, h=480, pts=pts))
+        return sink._fall_contract({"results": people, "events": events}, pts)
+
+    here = (100, 300, 300, 380)
+    assert step(0.0, [here])["event_id"] == 1
+    step(1.0, [])
+    state = step(1.5, [here])
+    assert state["fall_detected"] is True and state["fallen_count"] == 1
+    assert state["fall_event"] is False and state["event_id"] == 1
+    assert state["persons"][0]["fall_detected"] is False

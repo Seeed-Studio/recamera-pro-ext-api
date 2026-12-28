@@ -46,6 +46,11 @@ result keep the detector `state` but report `fall_detected=false`, carry
 `fall_suppressed=true`, and report the track's last emitted `event_id` (`0` if
 none).
 
+The MQTT/Home Assistant top-level `fall_detected`, `fallen_count` and `state`
+follow the detector `state`, so they stay on while the person is still down;
+only the per-person `fall_detected` and `event_id` follow the emitted event.
+MQTT does not forward `fall_suppressed`.
+
 The packaged `jetson-yolo11s-pose-optimized-v1` profile began as a transfer
 fallback. A strict Pro-native experiment is now complete, but the transfer
 profile remains the production default because it performed better on the same
