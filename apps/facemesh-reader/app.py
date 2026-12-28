@@ -48,9 +48,13 @@ from kit.app import App, run_app
 from kit.logic.recording import request_configured_recording
 from kit import events as E
 from kit.pipeline import CascadePipeline
-from kit.runtime.postprocess import face_detect as face_post
 from kit.runtime.postprocess import landmark as landmark_post
 from kit.logic.drowsiness import DrowsinessLogic, DrowsinessConfig
+
+# Same file as kit.runtime.postprocess.face_detect. The kit in firmware V1.3.4 and
+# earlier cannot decode YuNet; go back to the kit's copy when kit_api requires one
+# that can.
+import face_detect as face_post
 
 LMK_INPUT = 192          # stage-2 landmark input side (manifest models[1].input)
 

@@ -241,7 +241,7 @@ dev = [
 
 [[package]]
 name = "recamera-pro-kit"
-version = "0.4.2"
+version = "0.4.0"
 source = { editable = "kit" }
 dependencies = [
     { name = "jinja2" },

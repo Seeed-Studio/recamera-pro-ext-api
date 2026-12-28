@@ -107,6 +107,20 @@ def test_supervisor_rejects_kit_before_stop_build_or_spawn(tmp_path, monkeypatch
     assert events == []
 
 
+@pytest.mark.parametrize("too_old, apps", [
+    ("0.2.0", ("clip-search", "open-vocabulary")),        # RemoteRknnSession(shared_io=)
+    ("0.3.0", ("voice-transcribe", "eldercare-monitor")),  # kit.audio_claim
+])
+def test_apps_refuse_a_kit_without_what_they_use(tmp_path, too_old, apps):
+    (tmp_path / "__init__.py").write_text('__api_version__ = "%s"\n' % too_old)
+    root = Path(__file__).resolve().parents[3]
+    for name in apps:
+        manifest = json.loads((root / "apps" / name / "manifest.json").read_text())
+        with pytest.raises(kitversion.KitIncompatible):
+            kitversion.check(manifest, str(tmp_path))
+        assert kitversion.check(manifest, str(root / "kit"))
+
+
 @pytest.mark.parametrize("operation", ["do_start", "do_restart", "do_switch", "do_activate"])
 def test_server_rejects_incompatible_target_before_any_teardown_or_reservation(
     tmp_path, monkeypatch, operation,
@@ -142,32 +156,6 @@ def test_recording_app_packages_require_new_kit_but_old_apps_remain_compatible(t
         manifest = json.loads((root / 'apps' / name / 'manifest.json').read_text())
         with pytest.raises(kitversion.KitIncompatible):
             kitversion.check(manifest, str(old_kit))
-        assert kitversion.check(manifest, str(root / 'kit'))
+        assert kitversion.check(manifest, str(root / 'kit')) == '0.4.0'
         manifest['compatibility']['kit_api'] = '>=0.1,<1'
-        assert kitversion.check(manifest, str(root / 'kit'))
-
-
-@pytest.mark.parametrize("too_old, apps", [
-    ("0.2.0", ("clip-search", "open-vocabulary")),        # RemoteRknnSession(shared_io=)
-    ("0.3.0", ("voice-transcribe", "eldercare-monitor")),  # kit.audio_claim
-    ("0.4.0", ("face-analysis", "facemesh-reader")),       # YuNet face decoder
-])
-def test_apps_refuse_a_kit_without_what_they_use(tmp_path, too_old, apps):
-    (tmp_path / "__init__.py").write_text('__api_version__ = "%s"\n' % too_old)
-    root = Path(__file__).resolve().parents[3]
-    for name in apps:
-        manifest = json.loads((root / "apps" / name / "manifest.json").read_text())
-        with pytest.raises(kitversion.KitIncompatible):
-            kitversion.check(manifest, str(tmp_path))
-        assert kitversion.check(manifest, str(root / "kit"))
-
-
-@pytest.mark.parametrize("name", ["face-analysis", "facemesh-reader"])
-def test_yunet_apps_name_the_firmware_they_need(name):
-    # The store shows a firmware mismatch in words; a kit mismatch it does not.
-    root = Path(__file__).resolve().parents[3]
-    required = json.loads((root / "apps" / name / "manifest.json").read_text())["compatibility"]["firmware_version"]
-    with pytest.raises(contract.FirmwareVersionMismatch) as refused:
-        contract.check_firmware_version(required, "V1.3.4")
-    assert refused.value.code == "firmwareIncompatible"
-    contract.check_firmware_version(required, "V1.3.5")
+        assert kitversion.check(manifest, str(root / 'kit')) == '0.4.0'
