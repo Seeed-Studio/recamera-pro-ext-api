@@ -39,7 +39,10 @@ class TrackerConfig:
     max_lost_frames_center: int = 90    # ~3 s @30fps: keep occluded centre tracks
     max_lost_frames_edge: int = 15      # ~0.5 s: drop edge tracks fast (real exit)
     dist_fallback_max_lost: int = 5     # pass-2 only for tracks lost <= this
-    vel_alpha: float = 0.08             # velocity EMA (steady)
+    max_lost_s: float = 15.0            # frames stop counting while a source is down
+    vel_sample_s: float = 0.2           # velocity is measured over this long: between
+                                        # two frames box jitter is as large as the step
+    vel_alpha: float = 0.5              # velocity EMA, weight of one sample (steady)
     vel_alpha_sudden: float = 0.6       # velocity EMA (sudden start/stop)
     velocity_zero_threshold: float = 3.0  # px/s below which velocity snaps to 0
     edge_margin: float = 0.15           # fraction of frame treated as "edge"
@@ -82,6 +85,8 @@ class Track:
     # identity to the detection they are about to crop; without this they would
     # have to re-associate by IoU right after the tracker already did it.
     det_index: int = -1
+    # (time, cx, cy) the next velocity sample is measured from
+    vel_ref: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     @property
     def xyxy_norm(self) -> List[float]:
@@ -100,7 +105,6 @@ class Tracker:
         self.cfg = (config or TrackerConfig()).clamp()
         self._tracks: Dict[int, Track] = {}
         self._next_id: int = 1
-        self._last_t: float = -1.0
         # Ids created / removed during the most recent update() call. Lets an app
         # do appearance-based entry/exit counting (new id = entry, removed id =
         # exit) faithfully -- removal fires only after the lost budget, so brief
@@ -179,12 +183,15 @@ class Tracker:
 
         return matches
 
-    def _update_velocity(self, tr: Track, ncx: float, ncy: float, dt: float) -> None:
-        if dt <= 0.001:
+    def _update_velocity(self, tr: Track, ncx: float, ncy: float, t: float) -> None:
+        t0, x0, y0 = tr.vel_ref
+        dt = t - t0
+        if dt < max(self.cfg.vel_sample_s, 0.001):
             return
+        tr.vel_ref = (t, ncx, ncy)
         # Instantaneous velocity in normalised units/s; speed in nominal px/s.
-        ivx = (ncx - tr.cx) / dt
-        ivy = (ncy - tr.cy) / dt
+        ivx = (ncx - x0) / dt
+        ivy = (ncy - y0) / dt
         instant_px_s = math.hypot(ivx * _NOMINAL, ivy * _NOMINAL)
 
         prev = tr.speed_px_s
@@ -198,6 +205,8 @@ class Tracker:
         else:
             a = self.cfg.vel_alpha_sudden if (sudden_stop or sudden_start) \
                 else self.cfg.vel_alpha
+            if self.cfg.vel_sample_s > 0:   # a longer gap replaces more of the old estimate
+                a = 1.0 - (1.0 - a) ** (dt / self.cfg.vel_sample_s)
             tr.velocity_x = (1.0 - a) * tr.velocity_x + a * ivx
             tr.velocity_y = (1.0 - a) * tr.velocity_y + a * ivy
             tr.speed_px_s = math.hypot(tr.velocity_x * _NOMINAL,
@@ -217,8 +226,6 @@ class Tracker:
         Returns the list of currently-VISIBLE tracks (lost_frames == 0), each
         carrying a stable `track_id`, velocity and current/previous foot point.
         """
-        dt = (t - self._last_t) if self._last_t >= 0 else 0.0
-        self._last_t = t
         fw = float(frame_w) if frame_w else 1.0
         fh = float(frame_h) if frame_h else 1.0
 
@@ -232,7 +239,10 @@ class Tracker:
             norm.append((cx, cy, w, h, float(d.get("score", 0.0))))
 
         self.new_ids = []
-        self.removed_ids = []
+        stale = [tid for tid, tr in self._tracks.items()
+                 if t - tr.last_seen > self.cfg.max_lost_s]
+        for tid in stale:
+            del self._tracks[tid]
         matches = self._match(norm)
         matched_det = [False] * len(norm)
         matched_tid = set()
@@ -240,7 +250,7 @@ class Tracker:
         for tid, di in matches:
             tr = self._tracks[tid]
             ncx, ncy, nw, nh, sc = norm[di]
-            self._update_velocity(tr, ncx, ncy, dt)
+            self._update_velocity(tr, ncx, ncy, t)
             tr.prev_foot = tr.foot
             tr.cx, tr.cy, tr.w, tr.h = ncx, ncy, nw, nh
             tr.foot = _foot(ncx, ncy, nh)
@@ -266,7 +276,7 @@ class Tracker:
                 to_remove.append(tid)
         for tid in to_remove:
             del self._tracks[tid]
-        self.removed_ids = to_remove
+        self.removed_ids = stale + to_remove
 
         # Spawn new tracks for unmatched detections.
         for di, seen in enumerate(matched_det):
@@ -278,7 +288,7 @@ class Tracker:
                        score=sc, first_seen=t, last_seen=t, frames_tracked=1,
                        lost_frames=0, foot=foot, prev_foot=foot,
                        near_edge=self._is_near_edge(ncx, ncy),
-                       det_index=di)
+                       det_index=di, vel_ref=(t, ncx, ncy))
             self._tracks[self._next_id] = tr
             self.new_ids.append(self._next_id)
             self._next_id += 1
@@ -287,6 +297,10 @@ class Tracker:
 
     def active_tracks(self) -> List[Track]:
         return [tr for tr in self._tracks.values() if tr.lost_frames == 0]
+
+    def all_tracks(self) -> List[Track]:
+        """Visible and lost tracks. A lost one keeps its last detection."""
+        return list(self._tracks.values())
 
     @property
     def track_count(self) -> int:
