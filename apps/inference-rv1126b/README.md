@@ -1,9 +1,34 @@
 # Inference Workflows for RV1126B
 
 应用中心的 Workflow 应用源码。应用入口、配置、图标、应用打包和生命周期测试在本目录维护。
-Roboflow Workflow 引擎、RKNN/相机适配、在线画布接入和轻量依赖构建工具在
+Roboflow Workflow 引擎、RKNN/相机适配和轻量依赖构建工具在
 [mjq2020/inference 的 rv1126b 分支](https://github.com/mjq2020/inference/tree/rv1126b)维护。
 `engine-source.lock.json` 固定引擎提交；构建不跟随分支最新版本。
+
+## 配置与运行
+
+在 Roboflow 工作空间中编辑工作流，使用一个图像输入和设备支持的节点、模型。
+在应用中心打开「应用配置 → 工作流部署」，填写前三项必填配置。可从 Roboflow
+API 路径 `/{workspace}/workflows/{workflow_id}` 确认两个 ID，无需粘贴完整地址。
+
+| 配置 | 用途 |
+| --- | --- |
+| Roboflow API Key | 有权读取工作空间的私有 API Key。与设备的本地访问口令分开设置。 |
+| 工作空间 ID | 路径中的 `workspace`。 |
+| 工作流 ID | 路径中的 `workflow_id`。 |
+| 已发布版本 ID | 默认留空，使用最新发布版。可填入指定版本 ID。 |
+| 使用草稿 | 默认关闭。开启时下载当前草稿，需要将版本 ID 留空。 |
+
+按需配置 JSON 输入参数、摄像头或 RTSP 视频源及处理帧率，保存后启动或重启。
+每次启动都需要联网下载指定定义。下载或校验失败时应用停止，不会改用上一次的文件。
+模型须已能在本地运行，下载工作流不会把任意云端模型转换成 RKNN。
+工作流成功处理第一帧后，应用才会上报就绪，可在应用卡片中查看推理结果。
+
+支持启动下载的 AppMgr 会在启动进程前准备快照，并将内部 `workflow_id` 设置为
+`rf_cloud_active`。应用校验并读取这一快照，不再发起第二次下载。旧固件缺少
+`appmgr.workflow_download` 时，应用通过 HTTPS 直接从 `api.roboflow.com`
+获取定义，校验后使用引擎的原子存储写入同一快照。旧版界面可能仍显示编辑入口，
+需要升级 Web 和固件才能移除这些控件。该版本应用不再提供本地或嵌入式编辑器。
 
 ## 标准构建与发布
 
@@ -16,7 +41,7 @@ uv run --frozen python market/packaging/fetch_assets.py apps/inference-rv1126b
 uv run --frozen python market/packaging/build.py apps/inference-rv1126b --out dist/workflow
 ```
 
-输出 `dist/workflow/inference-rv1126b-0.3.12-arm64.tar.gz`。可以在不签名、不上传的
+输出 `dist/workflow/inference-rv1126b-0.3.13-arm64.tar.gz`。可以在不签名、不上传的
 情况下验证最终包：
 
 ```sh
@@ -24,7 +49,7 @@ uv run --frozen python - <<'PYTHON'
 import sys
 sys.path.insert(0, "market/packaging")
 from publish_app import inspect_package
-info = inspect_package("dist/workflow/inference-rv1126b-0.3.12-arm64.tar.gz")
+info = inspect_package("dist/workflow/inference-rv1126b-0.3.13-arm64.tar.gz")
 print(info["id"], info["version"], info["members"])
 PYTHON
 ```
@@ -48,7 +73,7 @@ NumPy、OpenCV、Kit、RKNN 和调度服务仍由固件提供。引擎 wheel 版
 对应 `engine-source.lock.json` 固定的提交；应用版本与引擎 wheel 版本独立。
 
 GitHub Actions 发布时选择 `app_id=inference-rv1126b`，执行与其他应用相同的标准流程。
-签名和上架仍使用项目原有发布步骤。应用版本 `0.3.12` 的 `release.sequence` 为 `17`。
+签名和上架仍使用项目原有发布步骤。应用版本 `0.3.13` 的 `release.sequence` 为 `18`。
 更新已发布的应用时，请同时递增版本号和发布序号。
 
 ## 更新引擎资产
@@ -70,13 +95,12 @@ uv run --python 3.11 apps/inference-rv1126b/build.py \
 
 ## 默认访问与升级
 
-- 新安装默认监听 `0.0.0.0:9001`，允许局域网浏览器打开编辑画布。
-- 访问口令为空时，应用启动前自动生成随机口令并写入持久配置。
-  可在「应用配置 → 服务访问 → 访问口令」查看或修改；不会写入安装包或日志。
-- 应用卡片「编辑工作流」沿用设备已登录会话换取临时画布凭据，不需要手动复制口令。
-- 直接访问端口 9001 的页面/API 仍需访问口令。
-- 升级保留工作流、模型绑定和用户配置。已有用户明确保存的 `127.0.0.1` 不会被强制覆盖；
-  此时需在应用配置将监听地址改为「局域网访问」并重启一次。
+- 新安装默认监听 `0.0.0.0:9001`。仅在应用中心查看结果时可选择「仅设备本机」。
+- 启用局域网访问且口令为空时，应用自动生成并保存随机口令。可在「应用配置 →
+  服务访问 → 访问口令」查看或修改。受保护的本地 API 继续使用此口令。
+- `/device` 仍可跳转到应用中心结果页。画布、编辑会话和工作流写入接口已关闭。
+- 升级保留原有工作流文件、模型绑定、访问口令和监听配置。请补齐上述云端配置，
+  原先选择的本地草稿不再作为自动启动来源。
 - 引擎自己的命令行服务仍默认仅本机访问；这里的默认值只针对受应用中心管理的应用。
 
 ## 开发与测试
@@ -99,5 +123,6 @@ PYTHONPATH=/path/to/inference:$PWD \
 uv run --active --no-project pytest apps/inference-rv1126b/tests
 ```
 
-测试覆盖默认 LAN 认证、口令持久化、编辑会话、Kit READY/退出、端口冲突、
-应用资源/BOM 和固定源码导出。离线检查不替代目标固件的相机和 NPU 验收。
+测试覆盖启动配置、旧固件下载、快照校验、编辑入口关闭、LAN 认证、口令持久化、
+Kit 首帧就绪与退出、端口冲突、应用资源及固定源码导出。离线测试使用模拟相机，
+仍需在目标固件上验证相机和 NPU。

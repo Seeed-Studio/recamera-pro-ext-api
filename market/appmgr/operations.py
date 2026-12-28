@@ -27,7 +27,7 @@ from . import paths
 from .installer import FirmwareInstallError
 
 
-TERMINAL = frozenset(("succeeded", "failed"))
+TERMINAL = frozenset(("succeeded", "completed", "failed"))
 ACTIVE = frozenset(("queued", "running"))
 MAX_HISTORY = 200
 _UPLOAD_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -348,8 +348,14 @@ class OperationManager:
                     pass
             else:
                 try:
-                    self._update(operation_id, status="succeeded", error=None,
-                                 result=result, message="completed",
+                    # A queued launch can finish admission while the app is
+                    # still waiting for a model or a resource. Release the
+                    # operation so it can be stopped, without claiming READY.
+                    waiting = (isinstance(result, dict) and result.get("pending") is True
+                               and result.get("started") is False and
+                               result.get("observed_state") in ("waiting_resource", "waiting_dependency"))
+                    self._update(operation_id, status="completed" if waiting else "succeeded", error=None,
+                                 result=result, message=result["observed_state"] if waiting else "completed",
                                  finished_at=time.time(),
                                  progress={"percent": 100})
                 except Exception:

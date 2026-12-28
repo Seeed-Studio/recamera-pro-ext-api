@@ -124,6 +124,7 @@ def test_sdk_bundle_contains_matching_artifact_bom_and_permissions(
         manifest = json.load(archive.extractfile("manifest.json"))
         lock = json.load(archive.extractfile("release.lock.json"))
         assert "files.sha256" in archive.getnames()
+        assert "workflow_startup.py" in archive.getnames()
         artifact = manifest["artifacts"][0]
         blob = archive.extractfile(artifact["file"]).read()
         assert artifact["sha256"] == hashlib.sha256(blob).hexdigest()

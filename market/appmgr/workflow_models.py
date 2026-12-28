@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 
 from . import config, paths, state, workflow_ui, workflow_cloud as cloud
+from . import workflow_download, workflow_start
 from . import workflow_model_contract as contract
 from . import workflow_roboflow as roboflow, workflow_onnx
 
@@ -39,7 +40,11 @@ def requirements(manifest, app_id, available):
     values = config.effective_values(manifest, app_id)
     result = []
     for item in workflow_ui.workflows(manifest, app_id, include_documents=True)["workflows"]:
+        if workflow_start.enabled(manifest, app_id) and item["id"] != workflow_download.ACTIVE_ID:
+            # Old editor documents remain on disk, outside the deployment.
+            continue
         doc = item.pop("document")
+        item["selected"] = item["id"] == values.get("workflow_id")
         try:
             spec = doc.get("config", doc)
             if isinstance(spec, str):
@@ -47,7 +52,7 @@ def requirements(manifest, app_id, available):
             spec = spec.get("specification", spec)
             params = {i["name"]: i["default_value"] for i in spec.get("inputs", [])
                       if isinstance(i, dict) and "name" in i and "default_value" in i}
-            if item["id"] == values.get("workflow_id"):
+            if item["selected"]:
                 overrides = values.get("workflow_parameters", {})
                 params.update(json.loads(overrides) if isinstance(overrides, str) else overrides)
             required, unresolved = set(), set()
@@ -63,7 +68,7 @@ def requirements(manifest, app_id, available):
                         continue
                 required.add(contract.model_id(identifier))
             result.append({**item, "models": sorted(required), "missing": sorted(required - available),
-                           "unresolved": sorted(unresolved), "selected": item["id"] == values.get("workflow_id")})
+                           "unresolved": sorted(unresolved)})
         except (ValueError, TypeError, AttributeError):
             result.append({**item, "error": "workflow_model_inputs_invalid"})
     return result
@@ -116,7 +121,7 @@ class Manager:
         validation = {}
         if (state.get_app(app_id) or {}).get("pid"):
             try:
-                response, _ = workflow_ui._request(config.effective_values(manifest, app_id), "/app-center/models")
+                response = workflow_ui._request(config.effective_values(manifest, app_id), "/app-center/models")
                 validation = response.get("validation", {})
             except RuntimeError:
                 pass
@@ -425,17 +430,31 @@ class Manager:
         if not workflow_ui.supported(manifest):
             return None
         available = {m["model_id"] for m in bundled(app_id) + contract.bindings(app_id)}
-        for workflow in requirements(manifest, app_id, available):
-            if workflow.get("selected") and (workflow.get("missing") or workflow.get("unresolved") or workflow.get("error")):
-                self.wake.set()
-                return {"available": False, "socket": "workflow-models", "error": "workflow_models_preparing", "retryable": True}
+        selected = next((w for w in requirements(manifest, app_id, available) if w["selected"]), None)
+        blocked = {"available": False, "socket": "workflow-models", "retryable": False}
+        if workflow_start.enabled(manifest, app_id):
+            if not selected or selected.get("error") or selected.get("unresolved"):
+                return {**blocked, "error": "workflow_model_inputs_invalid"}
+            if selected["missing"]:
+                # Schedule only after this start has published the new snapshot.
+                # A login or conversion in progress is a wait, an exhausted
+                # model budget or failed job must not wait indefinitely.
+                self.discover(manifest, app_id)
+                pending = {t["model_id"] for t in self._jobs(app_id) if t["state"] not in TERMINAL}
+                missing = set(selected["missing"]) - pending
+                if missing and missing - {m["model_id"] for m in contract.bindings(app_id)}:
+                    return {**blocked, "error": "workflow_models_unavailable"}
+        if selected and (selected.get("missing") or selected.get("unresolved") or selected.get("error")):
+            self.wake.set()
+            return {**blocked, "error": "workflow_models_preparing", "retryable": True}
         return None
 
     def _discover_installed(self):
         for path in Path(paths.APPS_DIR).glob("*/manifest.json"):
             try:
                 manifest = contract.read_json(path)
-                if workflow_ui.supported(manifest):
+                if (workflow_ui.supported(manifest)
+                        and not workflow_start.enabled(manifest, path.parent.name)):
                     self.discover(manifest, path.parent.name)
             except (OSError, ValueError, TypeError):
                 continue
