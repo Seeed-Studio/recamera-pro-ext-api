@@ -176,7 +176,8 @@ class RetailVisionApp(App):
 
             # -- 4. entry/exit: line crossings if configured, else appearance #
             if self.line.enabled:
-                for ev in self.line.update(tracks):
+                for ev in self.line.update(self.tracker.all_tracks(), frame.pts,
+                                           self.tracker.removed_ids):
                     events.append({"kind": "line_cross", **ev})
                 entry, exit_ = self.line.entry_count, self.line.exit_count
             else:
