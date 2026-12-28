@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 8,
+    "sequence": 9,
     "channel": "stable"
   },
   "compatibility": {
@@ -127,7 +127,7 @@
   "id": "face-analysis",
   "name": "Face Analysis",
   "name_zh": "客群分析",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "image": "/appcenter/apps/face-analysis.png",
   "icon": {
     "path": "icon.png",
@@ -136,8 +136,8 @@
   "type": "self-hosted",
   "scene": "Retail & Audience",
   "scene_zh": "零售客群",
-  "description": "On-device audience demographics analysis using a commercially clean two-stage neural cascade. Detects faces with OpenCV Zoo YuNet-640 (MIT), then executes a FairFace ResNet-34 classifier (age bracket, gender, race; MIT code / CC BY 4.0 data) on cropped 224x224 regions of interest. Emits per-face attribute events and time-windowed demographic aggregations (gender, age, and race histograms) with support for on-device face blurring and strictly local data processing.",
-  "description_zh": "基于设备端商用合规两级神经网络级联的客群分析应用。采用 OpenCV Zoo YuNet-640（MIT）检测人脸，并在裁剪的 224×224 区域运行 FairFace ResNet-34 属性分类器（年龄段、性别、种族）。输出单人脸结构化属性事件与分时段统计直方图，支持端侧人脸模糊处理且原始图像不出设备。",
+  "description": "On-device audience demographics analysis using a commercially clean two-stage neural cascade. Detects faces with OpenCV Zoo YuNet-640 (MIT), then executes a FairFace ResNet-34 classifier (age bracket, gender, race; MIT code / CC BY 4.0 data) on cropped 224x224 regions of interest. Emits per-face attribute events and time-windowed demographic aggregations (gender, age, and race histograms). Each face result carries a flag that tells your own display whether to blur it. Images are processed on the device.",
+  "description_zh": "基于设备端商用合规两级神经网络级联的客群分析应用。采用 OpenCV Zoo YuNet-640（MIT）检测人脸，并在裁剪的 224×224 区域运行 FairFace ResNet-34 属性分类器（年龄段、性别、种族）。输出单人脸结构化属性事件与分时段统计直方图。每条人脸结果都带有是否需要模糊的标记，供你自己的显示端使用。图像在设备上处理。",
   "author": "Seeed reCamera Pro",
   "entry": "app.py",
   "capabilities": [
