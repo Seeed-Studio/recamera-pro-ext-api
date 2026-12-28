@@ -706,8 +706,10 @@ def _system_results(payload: dict, coordinate_space: str) -> Tuple[List[dict], s
 # Firmware-owned system sources authorized on the strict system ingress (and
 # on the in-process submit_system path).  ``builtin`` is the rkipc inference
 # pipeline published by recamera_notify; ``acousticslab`` is the acousticslabd
-# adapter, which runs inside appmgr itself.  Both are framework-trusted; an
-# identity resolver must never derive them from an untrusted peer claim.
+# adapter, which runs inside appmgr itself. Motion detection is a managed app
+# and publishes through the authenticated application gateway.
+# All are framework-trusted; an identity resolver must never derive them from
+# an untrusted peer claim.
 SYSTEM_SOURCE_IDS = frozenset(("builtin", "acousticslab"))
 
 
@@ -771,6 +773,7 @@ class ResultViewFormatter:
         "segmentation": ("sSegmentation", "segmentation"),
         "tracking": ("sTracking", "tracking"),
         "keypoints": ("sKeypoints", "sKeypoint", "keypoints"),
+        "motion": ("sMotion", "motion"),
         "default": ("sDefault", "default", "template"),
     }
 

@@ -76,10 +76,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 from . import workflow_models
 
-from . import (acousticslab, assets, builtin, config as appconfig,
+from . import (acousticslab, assets, builtin, browser_overlay as appbrowseroverlay,
+               config as appconfig,
                coordinator as appcoordinator, gateway as resultgateway,
                inference_auth, installer, kitversion, manifest as appmanifest, modelstore,
-               memory_guard, memory_control,
+               memory_guard, memory_control, default_apps,
                mqtt as mqttcfg, operations as appoperations, paths,
                recording as apprecording, recording_migration,
                result_hub as canonical_results,
@@ -224,8 +225,10 @@ def do_set_visualization(incoming: dict) -> dict:
         clean = appvisualization.validate(
             incoming, current=appvisualization.load())
         for app_id in clean["osd"]["sources"]:
-            _require_installed(app_id)
-            manifest = _read_manifest(app_id)
+            manifest = _firmware_system_manifest(app_id)
+            if manifest is None:
+                _require_installed(app_id)
+                manifest = _read_manifest(app_id)
             if not _supports_detection_stream_osd(manifest):
                 raise appvisualization.VisualizationError(
                     "application does not support detection stream OSD: %s" %
@@ -280,11 +283,13 @@ def _app_visualization_view(app_id: str, *, manifest: dict = None,
     its setting without claiming that boxes are currently reaching the encoder.
     """
     builtin_app = app_id == builtin.BUILTIN_ID
-    if not builtin_app:
+    system_manifest = _firmware_system_manifest(app_id)
+    if system_manifest is None:
         _require_installed(app_id)
     trusted_manifest = (
         builtin.manifest() if builtin_app else
-        (manifest if isinstance(manifest, dict) else (_read_manifest(app_id) or {}))
+        (manifest if isinstance(manifest, dict) else
+         (system_manifest or _read_manifest(app_id) or {}))
     )
     supported = bool(
         not builtin_app and _supports_detection_stream_osd(trusted_manifest))
@@ -297,8 +302,7 @@ def _app_visualization_view(app_id: str, *, manifest: dict = None,
                      if _visualization_bridge_instance is not None else {})
     bridge_running = bool(bridge_status.get("running"))
     active = app_id in (bridge_status.get("active_sources") or [])
-    running = bool(
-        not builtin_app and supervisor.is_running(app_id) is not None)
+    running = bool(not builtin_app and supervisor.is_running(app_id) is not None)
     effective = bool(enabled and running and bridge_running)
 
     if builtin_app:
@@ -373,12 +377,14 @@ def _eligible_app_visualization_sources(sources: list) -> tuple[list, list]:
     eligible = []
     removed = []
     for source in sources:
-        try:
-            _require_installed(source)
-        except (FileNotFoundError, ValueError):
-            removed.append({"id": source, "reason": "not_installed"})
-            continue
-        manifest = _read_manifest(source) or {}
+        manifest = _firmware_system_manifest(source)
+        if manifest is None:
+            try:
+                _require_installed(source)
+            except (FileNotFoundError, ValueError):
+                removed.append({"id": source, "reason": "not_installed"})
+                continue
+            manifest = _read_manifest(source) or {}
         if not _supports_detection_stream_osd(manifest):
             removed.append({"id": source, "reason": "unsupported"})
             continue
@@ -400,8 +406,10 @@ def do_set_app_visualization(app_id: str, incoming: dict, *,
         # mutation fence. An upgrade must not swap capability between validation
         # and persistence, and two browsers must not overwrite each other's
         # independently selected applications.
-        _require_installed(app_id)
-        manifest = _read_manifest(app_id) or {}
+        manifest = _firmware_system_manifest(app_id)
+        if manifest is None:
+            _require_installed(app_id)
+            manifest = _read_manifest(app_id) or {}
         supported = _supports_detection_stream_osd(manifest)
         if requested and not supported:
             raise appvisualization.VisualizationError(
@@ -441,6 +449,65 @@ def do_set_app_visualization(app_id: str, incoming: dict, *,
             stream_burn_in={"enabled": requested})
         return _app_visualization_view(
             app_id, manifest=manifest, config=saved)
+
+
+def do_get_browser_overlays() -> dict:
+    return appbrowseroverlay.load()
+
+
+def _publish_browser_overlay(app_id: str, document: dict, *, action: str) -> None:
+    """Notify only after persistence; notification failures cannot undo a save."""
+    try:
+        _operation_manager().events.publish(
+            "browser_overlay", action=action, app_id=app_id,
+            revision=document["revision"])
+    except Exception as exc:
+        print("[appmgr] browser overlay notification failed for %s: %r" %
+              (app_id, exc), flush=True)
+
+
+def do_set_browser_overlay(app_id: str, incoming: dict, *,
+                           _busy_timeout: float = 0.0) -> dict:
+    enabled, revision = appbrowseroverlay.validate_request(incoming)
+    with busy_gate(wait_timeout=_busy_timeout):
+        # Firmware system cards have no installed app directory. Legacy and
+        # workflow apps use the same stable installed ID as manifest-v2 apps.
+        if not _is_firmware_system_app(app_id):
+            _require_installed(app_id)
+        document = appbrowseroverlay.replace(app_id, enabled, revision)
+        _audit("v1_browser_overlay", id=app_id, op="replace",
+               revision=document["revision"], enabled=enabled)
+        _publish_browser_overlay(app_id, document, action="updated")
+        return document
+
+
+def _reset_browser_overlay(app_id: str, *, reason: str, enabled: bool = False) -> None:
+    # Lifecycle callers already hold busy_gate. Every change fences older clients.
+    document = appbrowseroverlay.reset_for_lifecycle(app_id, enabled=enabled)
+    _audit("v1_browser_overlay", id=app_id, op="reset", reason=reason,
+           revision=document["revision"], enabled=enabled)
+    _publish_browser_overlay(app_id, document, action=reason)
+
+
+def _restore_browser_overlay_after_failed_install(app_id: str, enabled: bool) -> None:
+    """Restore prior intent only when no failed new package remains installed."""
+    if os.path.isdir(paths.app_dir(app_id)):
+        enabled = False
+    try:
+        current = appbrowseroverlay.load()["preferences"].get(app_id, {})
+        if current.get("enabled", False) == enabled:
+            return
+        document = appbrowseroverlay.replace(
+            app_id, enabled, current.get("revision", 0))
+        _audit("v1_browser_overlay", id=app_id, op="restore",
+               reason="fresh_install_failed", revision=document["revision"],
+               enabled=enabled)
+        _publish_browser_overlay(app_id, document, action="fresh_install_rollback")
+    except Exception as exc:
+        _audit("v1_browser_overlay_cleanup_failed", id=app_id,
+               reason="fresh_install_rollback", error=str(exc))
+        print("[appmgr] browser overlay rollback failed for %s: %r" %
+              (app_id, exc), flush=True)
 
 
 def _render_override_manifest(app_id: str) -> dict:
@@ -622,7 +689,8 @@ def _operation_manager() -> appoperations.OperationManager:
                 or _operation_manager_layout != layout):
             if _operation_manager_instance is not None:
                 _operation_manager_instance.close()
-            _operation_manager_instance = appoperations.OperationManager(layout)
+            _operation_manager_instance = appoperations.OperationManager(
+                layout, on_terminal=_finish_install_operation)
             _operation_manager_layout = layout
         return _operation_manager_instance
 
@@ -1277,9 +1345,9 @@ def do_list() -> dict:
             if not os.path.isdir(d) or not paths.valid_app_id(name):
                 continue
             if name in ("kit", builtin.BUILTIN_ID, acousticslab.AL_ID):
-                # ``kit`` is the shared runtime; ``builtin``/``acousticslab``
-                # are reserved firmware system identities. Neither is an
-                # installed app card.
+                # ``kit`` is the shared runtime; builtin/acousticslab
+                # are reserved firmware system identities.
+                # None is an installed app card.
                 continue
             man = _read_manifest(name)
             if man is None:
@@ -1653,7 +1721,8 @@ def do_install(pkg_path: str, signature: str = None, *,
                running_upgrade_confirmed: bool = False,
                force_reinstall_confirmed: bool = False,
                _enforce_v1_confirmations: bool = False,
-               _busy_timeout: float = 0.0) -> dict:
+               _busy_timeout: float = 0.0,
+               _operation_binding: dict = None) -> dict:
     """Install (or UPGRADE) an app as a transaction (健壮#15).
 
     An upgrade of the running app is the dangerous case: installer.install()
@@ -1681,6 +1750,7 @@ def do_install(pkg_path: str, signature: str = None, *,
 
         candidate = installer.prepare(
             pkg_path, signature, allow_unsigned=allow_unsigned)
+        prior_browser_overlay = None
         try:
             # Rebind V1 approval to the inode authenticated by prepare(), not
             # merely the earlier inspection of the package path.
@@ -1737,6 +1807,9 @@ def do_install(pkg_path: str, signature: str = None, *,
                 running_pid is not None or has_run_record or lifecycle_fence)
 
             if not pre_installed:
+                prior_browser_overlay = appbrowseroverlay.load()["preferences"].get(
+                    app_id, {}).get("enabled", False)
+                _reset_browser_overlay(app_id, reason="fresh_install")
                 # An app id can remain selected after an uninstall performed by
                 # older firmware.  Clear that stale intent before publishing
                 # any files from the new package.  Failure is fatal here: once
@@ -1758,7 +1831,8 @@ def do_install(pkg_path: str, signature: str = None, *,
 
             installer.begin_install_transaction(
                 candidate, config_snapshot=config_snapshot,
-                lifecycle_snapshot=prior_lifecycle)
+                lifecycle_snapshot=prior_lifecycle,
+                operation_binding=_operation_binding)
 
             if must_stop:
                 try:
@@ -1903,9 +1977,23 @@ def do_install(pkg_path: str, signature: str = None, *,
                     restarted = True
                     if was_active:
                         state.set_active(app_id, manifest.get("version"))
-                    installer.mark_install_transaction(candidate, "ready")
+                install_result = {
+                    "id": app_id, "version": manifest.get("version"),
+                    "installed": True, "restarted": restarted,
+                    "auto_started": restarted,
+                    "requires_manual_start": unsigned_install, "signature": sig}
+                if not pre_installed and appbrowseroverlay.supports_browser_drawing(manifest):
+                    _reset_browser_overlay(app_id, reason="installed", enabled=True)
+                installer.mark_install_transaction(candidate, "ready", result=install_result)
                 installer.mark_install_transaction(candidate, "committed")
+                prior_browser_overlay = None  # Post-commit reporting cannot roll back the default.
             except Exception as exc:
+                transaction = installer.load_install_transaction()
+                if transaction is not None and transaction["phase"] in ("ready", "committed"):
+                    # A journal replace can succeed before its fsync fails.
+                    # Record rollback intent before undoing a terminal phase,
+                    # so a second restart cannot mistake it for a valid commit.
+                    installer.mark_transaction_rollback(transaction, str(exc))
                 if pre_installed:
                     try:
                         restored = _rollback_upgrade(
@@ -1956,7 +2044,8 @@ def do_install(pkg_path: str, signature: str = None, *,
                 cache_clear()
                 raise
 
-            installer.clear_install_transaction(candidate)
+            if _operation_binding is None:
+                installer.clear_install_transaction(candidate)
             if pre_installed:
                 # Upgrade step 2a: the package transaction committed.
                 try:
@@ -1993,11 +2082,15 @@ def do_install(pkg_path: str, signature: str = None, *,
                    channel=(expected_preflight or {}).get("channel"),
                    requires_manual_start=unsigned_install)
             _refresh_result_manifest(app_id, manifest)
-            return {"id": app_id, "version": manifest.get("version"),
-                    "installed": True, "restarted": restarted,
-                    "auto_started": restarted,
-                    "requires_manual_start": unsigned_install,
-                    "signature": sig}
+            return install_result
+        except BaseException:
+            if prior_browser_overlay is not None:
+                # Keep revisions monotonic even when restoring an old intent.
+                # If package rollback failed, never enable stale intent on the
+                # retained new package; its safe false tombstone stays in force.
+                _restore_browser_overlay_after_failed_install(
+                    app_id, prior_browser_overlay)
+            raise
         finally:
             # Upgrade step 2b: any failed/rolled-back transaction leaves the
             # previous override untouched (no-op once committed above).
@@ -2034,6 +2127,7 @@ def do_uninstall(app_id: str, *, _busy_timeout: float = 0.0) -> dict:
     if not os.path.isdir(paths.app_dir(app_id)):
         raise ValueError(f"app not installed: {app_id}")
     with busy_gate(wait_timeout=_busy_timeout):
+        _require_installed(app_id)
         stopped = False
         rec = state.get_app(app_id)
         if supervisor.is_running(app_id) is not None:
@@ -2055,6 +2149,16 @@ def do_uninstall(app_id: str, *, _busy_timeout: float = 0.0) -> dict:
                 rec["instance_id"], int(rec.get("generation", 0)))
         installer.uninstall(app_id)
         state.remove_app(app_id)
+        try:
+            _reset_browser_overlay(app_id, reason="uninstall")
+        except Exception as exc:
+            # Removal must remain possible when optional display storage is
+            # unavailable. PUT rejects this absent app; a subsequent fresh
+            # install MUST persist its false fence before publishing files.
+            _audit("v1_browser_overlay_cleanup_failed", id=app_id,
+                   reason="uninstall", error=str(exc))
+            print("[appmgr] browser overlay cleanup failed for %s: %r" %
+                  (app_id, exc), flush=True)
         if (_result_hub_instance is not None
                 and hasattr(_result_hub_instance, "invalidate_app_manifest")):
             _result_hub_instance.invalidate_app_manifest(app_id)
@@ -2476,6 +2580,281 @@ def do_stop(app_id: str = None, *, _busy_timeout: float = 0.0) -> dict:
         return {"stopped": target, "detail": res}
 
 
+_DYNAMIC_OPTIONS_SOURCES = frozenset(("running_apps", "installed_apps"))
+
+_COCO80_LABELS = (
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train",
+    "truck", "boat", "traffic light", "fire hydrant", "stop sign",
+    "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow",
+    "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag",
+    "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball", "kite",
+    "baseball bat", "baseball glove", "skateboard", "surfboard",
+    "tennis racket", "bottle", "wine glass", "cup", "fork", "knife", "spoon",
+    "bowl", "banana", "apple", "sandwich", "orange", "broccoli", "carrot",
+    "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant",
+    "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote",
+    "keyboard", "cell phone", "microwave", "oven", "toaster", "sink",
+    "refrigerator", "book", "clock", "vase", "scissors", "teddy bear",
+    "hair drier", "toothbrush",
+)
+
+
+def _split_label_tokens(raw) -> list:
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        parts = [str(x).strip() for x in raw]
+    elif isinstance(raw, str):
+        parts = [p.strip() for p in re.split(r"[,，\n]+", raw)]
+    else:
+        return []
+    out = []
+    seen = set()
+    for part in parts:
+        if not part:
+            continue
+        low = part.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(part)
+    return out
+
+
+def _app_supported_labels(aid: str) -> list:
+    """Resolve the upstream model's supported class/prompt labels for one source app."""
+    labels = []
+    seen = set()
+
+    def _add(items):
+        for item in _split_label_tokens(items):
+            low = item.lower()
+            if low not in seen:
+                seen.add(low)
+                labels.append(item)
+
+    if aid == builtin.BUILTIN_ID:
+        try:
+            model_name = builtin.current_model()
+            info = builtin.get_model_info(model_name)
+            if isinstance(info, dict):
+                _add(info.get("classes"))
+        except Exception:
+            pass
+        return labels
+
+    if not paths.valid_app_id(aid):
+        return labels
+    app_root = paths.app_dir(aid)
+    if not os.path.isdir(app_root):
+        return labels
+    man = _read_manifest(aid) or {}
+
+    # 1. Dynamic prompt/vocabulary config (e.g. open-vocabulary)
+    try:
+        eff_vals = appconfig.effective_values(man, aid) or {}
+    except Exception:
+        eff_vals = {}
+    for cfg_key in ("vocabulary", "target_classes"):
+        if cfg_key in eff_vals:
+            _add(eff_vals.get(cfg_key))
+
+    # 2. Manifest models[].classes (inline list, "coco80", or relative label file)
+    for model in (man.get("models") or []):
+        if not isinstance(model, dict):
+            continue
+        cls_spec = model.get("classes")
+        if isinstance(cls_spec, list):
+            _add(cls_spec)
+        elif isinstance(cls_spec, str):
+            spec_str = cls_spec.strip()
+            if spec_str.lower() == "coco80":
+                _add(_COCO80_LABELS)
+            elif spec_str and not os.path.isabs(spec_str) and ".." not in spec_str.split("/"):
+                cand = os.path.realpath(os.path.join(app_root, spec_str))
+                root_real = os.path.realpath(app_root)
+                if cand.startswith(root_real + os.sep) and os.path.isfile(cand):
+                    try:
+                        with open(cand, "r", encoding="utf-8", errors="ignore") as f:
+                            _add(f.read(65536).splitlines())
+                    except OSError:
+                        pass
+
+    # 3. Manifest record_trigger.signals[].classes
+    rt = man.get("record_trigger")
+    if isinstance(rt, dict):
+        for sig in (rt.get("signals") or []):
+            if isinstance(sig, dict):
+                _add(sig.get("classes"))
+
+    return labels
+
+
+def _app_result_labels(app: dict, labels: list) -> Optional[list]:
+    """Return result options for non-object sources, or None for object sources."""
+    aid = app.get("id")
+    manifest = app.get("manifest")
+    if aid in (builtin.BUILTIN_ID, acousticslab.AL_ID) or not isinstance(manifest, dict):
+        return None
+
+    tasks = {str(model.get("task") or "").lower()
+             for model in (manifest.get("models") or []) if isinstance(model, dict)}
+    tasks.discard("")
+    if tasks & {"detect", "detection"}:
+        return None
+
+    signals = [signal for signal in
+               ((manifest.get("record_trigger") or {}).get("signals") or [])
+               if isinstance(signal, dict)]
+    if not tasks and any(signal.get("type") == "detection" for signal in signals):
+        return None
+    if not signals and not manifest.get("output"):
+        return None
+
+    results = []
+    for signal in signals:
+        if signal.get("type") == "event":
+            results.extend(_split_label_tokens(signal.get("event_kind")))
+        elif signal.get("type") == "classification":
+            results.extend(_split_label_tokens(signal.get("classes")))
+    if tasks & {"classify", "classification"}:
+        results.extend(labels)
+    if manifest.get("postproc") == "motion":
+        results.append("motion")
+    render_events = (manifest.get("render") or {}).get("events")
+    if isinstance(render_events, dict):
+        results.extend(render_events)
+    return _split_label_tokens(results)
+
+
+def _app_attribute_fields(app: dict, labels: list) -> list:
+    """Expose selectable scalar keys from individual Hub results and events."""
+    manifest = app.get("manifest") or {}
+    fields = (manifest.get("output") or {}).get("fields") or []
+    types = {
+        "string": "string", "bool": "boolean", "boolean": "boolean",
+        "int": "number", "integer": "number", "float": "number", "number": "number",
+    }
+    options = {}
+    for field in fields:
+        if not isinstance(field, dict):
+            continue
+        field_type = types.get(str(field.get("type") or "").lower())
+        match = re.fullmatch(
+            r"(?:results\[\]|events\[kind=[^\]]+\])\.([A-Za-z_][A-Za-z0-9_]*)",
+            str(field.get("from") or ""),
+        )
+        if field_type and match and not field.get("derived"):
+            key = match.group(1)
+            option = {"key": key, "type": field_type}
+            enum = field.get("enum")
+            if field_type == "string" and isinstance(enum, list):
+                values = [value for value in enum if isinstance(value, str) and value]
+                if values:
+                    option["values"] = list(dict.fromkeys(values))
+            elif key in ("label", "cls_name", "class_name") and labels:
+                option["values"] = labels
+            options.setdefault(key, option)
+    return list(options.values())
+
+
+def _decorate_dynamic_options(app_id: str, payload: dict) -> dict:
+    """Inject live app options (and upstream model labels) for `x-options_source` fields."""
+    schema = payload.get("config_schema")
+    if not isinstance(schema, dict):
+        return payload
+    groups = schema.get("groups")
+    if not isinstance(groups, list):
+        return payload
+    needs_apps = any(
+        isinstance(field, dict)
+        and field.get("x-options_source") in _DYNAMIC_OPTIONS_SOURCES
+        for group in groups if isinstance(group, dict)
+        for field in (group.get("items") or [])
+    )
+    if not needs_apps:
+        return payload
+
+    payload = json.loads(json.dumps(payload))
+    listed_apps = (do_v1_apps().get("apps") or [])
+    values = payload.get("values") or {}
+    needs_attributes = any(
+        isinstance(field, dict) and field.get("key") == "attribute_rules"
+        for group in groups if isinstance(group, dict)
+        for field in (group.get("items") or [])
+    )
+    labels_cache = {}
+
+    def _option(aid: str, entry: dict, en: str, zh: str, include_attributes: bool) -> dict:
+        if aid not in labels_cache:
+            if aid == acousticslab.AL_ID:
+                head = (entry.get("acousticslab") or {}).get("head") or {}
+                labels_cache[aid] = [
+                    label for label in _split_label_tokens(head.get("labels"))
+                    if label.strip("_").lower() != "background_noise"
+                ]
+            else:
+                labels_cache[aid] = _app_supported_labels(aid)
+        labels = list(labels_cache[aid])
+        option = {"value": aid, "label": en, "label_zh": zh, "labels": labels}
+        result_labels = _app_result_labels(entry, labels)
+        if result_labels is not None:
+            option["result_labels"] = result_labels
+        if include_attributes:
+            attribute_fields = _app_attribute_fields(entry, labels)
+            if attribute_fields:
+                option["attribute_fields"] = attribute_fields
+        return option
+
+    for group in payload["config_schema"].get("groups", []):
+        if not isinstance(group, dict):
+            continue
+        for field in group.get("items") or []:
+            if not isinstance(field, dict):
+                continue
+            source_kind = field.get("x-options_source")
+            if source_kind not in _DYNAMIC_OPTIONS_SOURCES:
+                continue
+            include_attributes = needs_attributes and field.get("key") == "source_filter"
+            options = []
+            by_id = {}
+            for app_entry in listed_apps:
+                aid = str(app_entry.get("id") or "").strip()
+                if not aid or aid == app_id:
+                    continue
+                is_running = (
+                    str(app_entry.get("status") or "").lower() == "running"
+                    or bool(app_entry.get("running"))
+                )
+                label_en = str(app_entry.get("name") or aid).strip() or aid
+                label_zh = str(app_entry.get("name_zh") or label_en).strip() or label_en
+                by_id[aid] = (app_entry, label_en, label_zh)
+                if source_kind == "running_apps" and not is_running:
+                    continue
+                options.append(_option(aid, app_entry, label_en, label_zh, include_attributes))
+
+            saved = values.get(field.get("key"))
+            if isinstance(saved, list):
+                seen_values = {opt["value"] for opt in options}
+                for raw_val in saved:
+                    if not isinstance(raw_val, str) or not raw_val or raw_val in seen_values:
+                        continue
+                    if raw_val in by_id:
+                        entry, en, zh = by_id[raw_val]
+                        options.append(_option(raw_val, entry, f"{en} (stopped)", f"{zh}（已停止）",
+                                               include_attributes))
+                    else:
+                        options.append({
+                            "value": raw_val,
+                            "label": f"{raw_val} (stopped)",
+                            "label_zh": f"{raw_val}（已停止）",
+                            "labels": [],
+                        })
+                    seen_values.add(raw_val)
+
+            field["options"] = options
+    return payload
+
+
 def do_get_config(app_id: str) -> dict:
     if app_id == builtin.BUILTIN_ID:
         return builtin.get_config()          # driver-backed, app-isomorphic shape
@@ -2486,7 +2865,8 @@ def do_get_config(app_id: str) -> dict:
     if not os.path.isdir(paths.app_dir(app_id)):
         raise ValueError(f"app not installed: {app_id}")
     man = _read_manifest(app_id) or {}
-    return workflow_ui.decorate_config(man, app_id, appconfig.get_config(man, app_id))
+    payload = workflow_ui.decorate_config(man, app_id, appconfig.get_config(man, app_id))
+    return _decorate_dynamic_options(app_id, payload)
 
 
 def _apply_mode(manifest: dict, keys) -> str:
@@ -3591,7 +3971,8 @@ def do_v1_install(body: dict) -> dict:
                     force_reinstall_confirmed=(
                         body.get("force_reinstall_confirmed") is True),
                     _enforce_v1_confirmations=True,
-                    _busy_timeout=paths.V1_OPERATION_BUSY_TIMEOUT_SEC)
+                    _busy_timeout=paths.V1_OPERATION_BUSY_TIMEOUT_SEC,
+                    _operation_binding=manager.install_binding(manager.for_upload(upload_id)))
             except Exception as exc:
                 try:
                     appuploads.update(upload_id, status="failed", error=str(exc))
@@ -3617,7 +3998,10 @@ def do_v1_install(body: dict) -> dict:
         try:
             operation = manager.submit(
                 "install", app_id, install_job, upload_id=upload_id,
-                request_fingerprint=request_fingerprint)
+                request_fingerprint=request_fingerprint,
+                install_target={"version": manifest.get("version"),
+                                "release_id": preflight.get("release_id"),
+                                "package_sha256": upload.get("sha256")})
         except Exception as submit_error:
             # OperationManager retains a terminal upload binding if queue
             # admission became uncertain. Such bytes are no longer reusable;
@@ -3686,6 +4070,18 @@ def _require_installed(app_id: str) -> None:
         raise FileNotFoundError("app not installed: %s" % app_id)
 
 
+def _is_firmware_system_app(app_id: str) -> bool:
+    return app_id in (builtin.BUILTIN_ID, acousticslab.AL_ID)
+
+
+def _firmware_system_manifest(app_id: str):
+    if app_id == builtin.BUILTIN_ID:
+        return builtin.manifest()
+    if app_id == acousticslab.AL_ID:
+        return acousticslab.manifest()
+    return None
+
+
 def _read_webui_token(app_id: str, name) -> str:
     """Current UI token from the app data dir, or "" when unavailable.
 
@@ -3740,11 +4136,10 @@ def do_v1_app_webui_launch(app_id: str, host_header) -> str:
 
 
 def do_v1_lifecycle(app_id: str, action: str) -> dict:
-    # ``builtin`` and ``acousticslab`` are synthetic first-class apps backed by
-    # firmware services. They deliberately have no /userdata/local/apps/<id>
-    # directory, so only self-hosted applications participate in the
-    # installed-directory gate.
-    if app_id not in (builtin.BUILTIN_ID, acousticslab.AL_ID):
+    # Firmware system apps are backed by services rather than
+    # /userdata/local/apps/<id>, so only self-hosted applications participate
+    # in the installed-directory gate.
+    if not _is_firmware_system_app(app_id):
         _require_installed(app_id)
     callbacks = {"start": do_start, "stop": do_stop, "restart": do_restart}
     callback = callbacks.get(action)
@@ -3764,7 +4159,7 @@ def do_v1_lifecycle(app_id: str, action: str) -> dict:
 
 
 def do_v1_delete(app_id: str) -> dict:
-    if app_id in (builtin.BUILTIN_ID, acousticslab.AL_ID):
+    if _is_firmware_system_app(app_id):
         raise ValueError("a firmware system application cannot be uninstalled")
     _require_installed(app_id)
 
@@ -3925,6 +4320,22 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(403, {"error": str(exc)})
             return False
 
+    def _browser_overlay_error(self, exc: Exception) -> None:
+        if isinstance(exc, appbrowseroverlay.RevisionConflict):
+            return self._send(409, {
+                "error": "revision_conflict",
+                "current_revision": exc.current_revision,
+            })
+        if isinstance(exc, appbrowseroverlay.BrowserOverlayError):
+            return self._send(400, {
+                "error": "invalid_browser_overlay",
+                "field": exc.field,
+                "detail": exc.detail,
+            })
+        if isinstance(exc, appbrowseroverlay.StorageError):
+            return self._send(503, {"error": "browser_overlay_storage_unavailable"})
+        return self._v1_error(exc)
+
     def _render_override_error(self, exc: Exception) -> None:
         if isinstance(exc, apprenderoverride.RevisionConflict):
             return self._send(409, {
@@ -3960,6 +4371,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "max_request_bytes": int(
                     paths.MAX_PKG_BYTES + appuploads.MAX_MULTIPART_OVERHEAD),
             })
+        elif isinstance(exc, installer.FirmwareInstallError):
+            return self._send(400, {"code": exc.code, "error": str(exc), **exc.details})
         elif isinstance(exc, (appuploads.StagingQuotaError,
                               installer.InsufficientStorageError)):
             code = 507
@@ -4119,6 +4532,11 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, do_get_visualization())
             except Exception as exc:
                 return self._v1_error(exc)
+        if path == "/api/app-center/v1/browser-overlays":
+            try:
+                return self._send(200, do_get_browser_overlays())
+            except Exception as exc:
+                return self._browser_overlay_error(exc)
         if path == "/api/app-center/v1/recording/sources":
             try:
                 return self._send(200, do_get_recording_sources())
@@ -4217,7 +4635,7 @@ class _Handler(BaseHTTPRequestHandler):
             app_id, endpoint = match.groups()
             try:
                 if endpoint == "config":
-                    if app_id != builtin.BUILTIN_ID:
+                    if not _is_firmware_system_app(app_id):
                         _require_installed(app_id)
                     return self._send(200, do_get_config(app_id))
                 tail = (parse_qs(parsed.query).get("tail") or [200])[0]
@@ -4572,6 +4990,15 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._guard_mutation_origin():
             return
         path = urlparse(self.path).path.rstrip("/")
+        browser_overlay_match = re.fullmatch(
+            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/browser-overlay", path)
+        if browser_overlay_match:
+            try:
+                return self._send(200, do_set_browser_overlay(
+                    browser_overlay_match.group(1), self._body_json_v1(),
+                    _busy_timeout=paths.V1_OPERATION_BUSY_TIMEOUT_SEC))
+            except Exception as exc:
+                return self._browser_overlay_error(exc)
         if path == "/api/app-center/v1/visualization":
             try:
                 return self._send(
@@ -4604,7 +5031,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(404, {"error": "not found"})
         try:
             app_id = match.group(1)
-            if app_id != builtin.BUILTIN_ID:
+            if not _is_firmware_system_app(app_id):
                 _require_installed(app_id)
             body = self._body_json_v1()
             values = body.get("values")
@@ -4728,6 +5155,32 @@ def _reconcile_startup_state() -> dict:
     return result
 
 
+def _reconcile_install_result(transaction: dict, *, committed: bool) -> None:
+    if transaction.get("operation_binding") is None:
+        return  # Synchronous/legacy installs have no async operation.
+    _operation_manager().reconcile_install(transaction, committed=committed)
+    # The store derives its outcome from the exact upload/operation binding.
+    # Persist that projection before acknowledging the transaction as well.
+    _store_manager().reconcile_operations()
+
+
+def _finish_install_operation(record: dict) -> None:
+    if record.get("type") != "install":
+        return
+    with busy_gate(wait_timeout=paths.V1_OPERATION_BUSY_TIMEOUT_SEC):
+        transaction = installer.load_install_transaction()
+        if (transaction is None or (transaction.get("operation_binding") or {}).get("id") != record["id"] or
+                transaction["phase"] not in ("ready", "committed") or
+                transaction.get("recovery_action") == "rollback"):
+            return
+        if record.get("status") != "succeeded":
+            # A callback may fail during rollback or in post-commit reporting.
+            # Only intact committed payloads can override that failed outcome.
+            installer.validate_committed_transaction_files(transaction)
+        _reconcile_install_result(transaction, committed=True)
+        installer.clear_install_transaction(transaction_id=transaction["transaction_id"])
+
+
 def _reconcile_install_transaction() -> Optional[dict]:
     """Finish or roll back a power-interrupted code/env install transaction."""
     with busy_gate(wait_timeout=paths.V1_OPERATION_BUSY_TIMEOUT_SEC):
@@ -4736,12 +5189,17 @@ def _reconcile_install_transaction() -> Optional[dict]:
             return None
         app_id = transaction["app_id"]
         phase = transaction["phase"]
-        if phase in ("ready", "committed"):
-            installer.validate_committed_transaction_files(transaction)
-            installer.clear_install_transaction(
-                transaction_id=transaction["transaction_id"])
-            cache_clear()
-            return {"app_id": app_id, "phase": phase, "action": "committed"}
+        if phase in ("ready", "committed") and transaction.get("recovery_action") != "rollback":
+            try:
+                installer.validate_committed_transaction_files(transaction)
+            except installer.InstallError as exc:
+                transaction = installer.mark_transaction_rollback(transaction, str(exc))
+            else:
+                _reconcile_install_result(transaction, committed=True)
+                installer.clear_install_transaction(
+                    transaction_id=transaction["transaction_id"])
+                cache_clear()
+                return {"app_id": app_id, "phase": phase, "action": "committed"}
 
         rec = state.get_app(app_id) or {}
         running_pid = supervisor.is_running(app_id)
@@ -4770,8 +5228,12 @@ def _reconcile_install_transaction() -> Optional[dict]:
                 "interrupted install teardown remains incomplete: %s" % app_id)
 
         installer.rollback_install_transaction_files(transaction)
+        installer.finalize_transaction_rollback_files(transaction)
         appconfig.restore_upgrade_config(transaction.get("config_snapshot"))
         state.restore_app_snapshot(transaction.get("lifecycle_snapshot"))
+        if transaction.get("pre_installed") is False:
+            _restore_browser_overlay_after_failed_install(app_id, False)
+        _reconcile_install_result(transaction, committed=False)
         installer.clear_install_transaction(
             transaction_id=transaction["transaction_id"])
         cache_clear()
@@ -5343,6 +5805,7 @@ def _serve(host: str = None, port: int = None, *, lifecycle: dict) -> None:
     except Exception as exc:
         print("[appmgr] render override recovery skipped: %r" % exc,
               flush=True)
+    default_apps.reconcile(install=do_install, audit=_audit)
     coord = _coordinator()
     _result_hub_instance = canonical_results.ResultHub(
         ws_host=paths.RESULT_HUB_HOST,

@@ -180,13 +180,13 @@ def test_do_list_never_surfaces_reserved_directory(monkeypatch, tmp_path):
 def test_adapter_desired_state_roundtrip(monkeypatch, tmp_path):
     monkeypatch.setattr(acousticslab, "_DESIRED_PATH",
                         str(tmp_path / "acousticslab.json"))
-    assert acousticslab.desired_state() == "running"      # boot default
-    acousticslab._write_desired("stopped")
-    assert acousticslab.desired_state() == "stopped"
+    assert acousticslab.desired_state() == "stopped"      # boot default (off)
     acousticslab._write_desired("running")
     assert acousticslab.desired_state() == "running"
+    acousticslab._write_desired("stopped")
+    assert acousticslab.desired_state() == "stopped"
     (tmp_path / "acousticslab.json").write_text("not json")
-    assert acousticslab.desired_state() == "running"      # corrupt -> default
+    assert acousticslab.desired_state() == "stopped"      # corrupt -> default
 
 
 def test_adapter_process_pid_requires_matching_comm(monkeypatch, tmp_path):
@@ -208,7 +208,7 @@ def test_adapter_snapshot_never_fabricates_when_stopped(monkeypatch, tmp_path):
     snap = acousticslab.snapshot()
     assert snap["running"] is False and snap["available"] is False
     assert snap["state"] == "stopped"
-    assert snap["reason"] == "enabled_but_stopped"
+    assert snap["reason"] is None
     assert snap["head"] is None
 
 

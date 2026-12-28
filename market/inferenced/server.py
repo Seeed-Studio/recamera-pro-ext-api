@@ -489,7 +489,7 @@ class InferenceService:
         *,
         backend: Optional[Backend] = None,
         allowed_roots: Sequence[str] = DEFAULT_ALLOWED_ROOTS,
-        memory_budget_mb: int = 768,
+        memory_budget_mb: int = 1024,
         max_clients: int = 32,
         max_pending_per_client: int = 8,
         max_concurrent_models: int = MAX_CONCURRENT_MODELS,
@@ -1319,7 +1319,7 @@ def stat_is_socket(mode: int) -> bool:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="reCamera multi-model inference service")
     parser.add_argument("--socket", default=DEFAULT_SOCKET)
-    parser.add_argument("--memory-mb", type=int, default=768)
+    parser.add_argument("--memory-mb", type=int, default=1024)
     parser.add_argument("--max-concurrent-models", type=int,
                         choices=range(1, MAX_CONCURRENT_MODELS + 1),
                         default=MAX_CONCURRENT_MODELS,

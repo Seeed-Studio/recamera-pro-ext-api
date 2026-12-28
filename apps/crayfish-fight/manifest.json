@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 1,
+    "sequence": 12,
     "channel": "stable"
   },
   "compatibility": {
@@ -88,9 +88,9 @@
       }
     ],
     "limits": {
-      "memory_mb": 512,
+      "memory_mb": 256,
       "cpu_percent": 300,
-      "storage_mb": 96,
+      "storage_mb": 128,
       "shutdown_grace_sec": 10
     }
   },
@@ -144,11 +144,11 @@
   },
   "id": "crayfish-fight",
   "name": "Crayfish Fight Monitor",
-  "version": "0.1.5",
+  "version": "0.1.8",
   "image": "/appcenter/apps/crayfish-fight.png",
   "type": "self-hosted",
-  "description": "Crayfish aggression monitoring for aquaculture tanks. Detects every animal, votes its sex, and classifies fight / harass behaviour on the interaction ROI of any pair that stays close -- screened per frame, then confirmed by an 8-frame temporal classifier that sees the motion. Reports events (never video) plus a quota-limited image dump for retraining.",
-  "description_zh": "水槽螯虾行为监测：逐帧检测每只虾并投票判定性别，对持续靠近的虾对在交互 ROI 上分类 fight / harass 行为——单帧粗筛，再由 8 帧时序分类器看运动做确认；只上报事件（视频不出场），并按配额落盘图片用于再训练。",
+  "description": "Crayfish aggression monitoring for aquaculture tanks. Detects individuals, identifies sex, and classifies fight or harass behaviour on the interaction ROI of adjacent pairs via per-frame screening and an 8-frame temporal confirmation classifier. Emits structured events with quota-limited diagnostic frames for retraining, without transmitting raw video.",
+  "description_zh": "水产养殖水槽螯虾攻击行为监测应用。逐帧检测个体并识别性别，对临近螯虾对的交互区域（ROI）结合单帧初筛与 8 帧时序分类器判定争斗（fight）与骚扰（harass）行为。仅上报结构化事件与配额限制的再训练样本图像，不向外传输实时视频流。",
   "author": "Seeed reCamera Pro",
   "entry": "app.py",
   "capabilities": [
@@ -464,7 +464,7 @@
             "apply": "live",
             "title": "Sliding window (frames)",
             "title_zh": "滑窗长度（帧）",
-            "default": 8,
+            "default": 4,
             "min": 2,
             "max": 60,
             "step": 1
@@ -475,7 +475,7 @@
             "apply": "live",
             "title": "Close frames needed in window",
             "title_zh": "窗口内需靠近的帧数",
-            "default": 5,
+            "default": 2,
             "min": 1,
             "max": 60,
             "step": 1
@@ -504,7 +504,7 @@
             "apply": "live",
             "title": "Consecutive frames to raise",
             "title_zh": "上报所需连续帧数",
-            "default": 3,
+            "default": 2,
             "min": 1,
             "max": 30,
             "step": 1
@@ -563,7 +563,7 @@
             "apply": "live",
             "title": "Frames between runs on one pair",
             "title_zh": "同一对两次推理的间隔帧数",
-            "default": 4,
+            "default": 2,
             "min": 1,
             "max": 30,
             "step": 1
@@ -574,7 +574,7 @@
             "apply": "live",
             "title": "Max temporal inferences per frame",
             "title_zh": "每帧最多时序推理次数",
-            "default": 1,
+            "default": 2,
             "min": 0,
             "max": 4,
             "step": 1
@@ -678,6 +678,62 @@
             "step": 64
           }
         ]
+      },
+      {
+        "key": "record",
+        "title": "Behavior recording",
+        "title_zh": "行为录像",
+        "items": [
+          {
+            "key": "record_enabled",
+            "type": "boolean",
+            "apply": "live",
+            "title": "Enable behavior recording",
+            "title_zh": "启用行为录像",
+            "default": true
+          },
+          {
+            "key": "record_max_seconds",
+            "type": "integer",
+            "apply": "live",
+            "title": "Max segment length (s)",
+            "title_zh": "单段最长时长（秒）",
+            "default": 30,
+            "min": 5,
+            "max": 120,
+            "step": 5
+          },
+          {
+            "key": "record_dir",
+            "type": "string",
+            "apply": "restart",
+            "title": "Recording directory",
+            "title_zh": "录像目录",
+            "default": "/userdata/crayfish-recordings"
+          },
+          {
+            "key": "record_fps",
+            "type": "integer",
+            "apply": "live",
+            "title": "Recording FPS",
+            "title_zh": "录像帧率",
+            "default": 5,
+            "min": 1,
+            "max": 10,
+            "step": 1
+          },
+          {
+            "key": "record_width",
+            "type": "integer",
+            "apply": "live",
+            "title": "Recording resolution (square px)",
+            "title_zh": "录像分辨率（方形边长 px）",
+            "default": 640,
+            "min": 320,
+            "max": 960,
+            "step": 160
+          }
+        ]
       }
     ]
   },
@@ -769,5 +825,8 @@
       "value_template": "{{ 'ON' if value_json.behavior is defined and value_json.behavior | selectattr('label','equalto','fight') | list | length > 0 else 'OFF' }}",
       "device_class": "problem"
     }
-  ]
+  ],
+  "name_zh": "螯虾争斗监测",
+  "scene": "Agriculture & Farming",
+  "scene_zh": "农业养殖"
 }

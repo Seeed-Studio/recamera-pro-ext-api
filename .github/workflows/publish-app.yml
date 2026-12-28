@@ -1,11 +1,11 @@
 name: Publish App to CDN Store
 
 on:
-  # 1. 手动触发（可选指定单个 app，不填则自动扫描所有有版本更新的应用）
+  # 手动触发（可选指定单个 app，不填则自动扫描所有有版本更新的应用）
   workflow_dispatch:
     inputs:
       app_id:
-        description: '指定应用目录名（例如 yolo-detector，留空则自动检测版本递增的应用）'
+        description: '指定应用目录名，可用英文逗号分隔并按顺序发布。留空则自动检测最近提交的版本更新'
         required: false
         default: ''
         type: string
@@ -15,14 +15,10 @@ on:
         default: ''
         type: string
 
-  # 2. 推送触发：main 分支（限定 apps/** 变动）或 release/* Tag
-  push:
-    branches:
-      - main
-    tags:
-      - 'release/**' # 例如 release/yolo-detector-v1.0.1
-    paths:
-      - 'apps/**'
+# All applications share one catalog. Never interrupt a running upload.
+concurrency:
+  group: recamera-pro-app-store
+  cancel-in-progress: false
 
 jobs:
   publish:
@@ -34,10 +30,17 @@ jobs:
         with:
           fetch-depth: 2 # 保留上一次 commit 以便比较 git diff
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
         with:
-          python-version: '3.11'
+          version: "latest"
+          enable-cache: true
+
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+
+      - name: Install Python Dependencies
+        run: uv sync
 
       - name: Install System Dependencies & ossutil
         run: |
@@ -65,6 +68,12 @@ jobs:
           chmod 600 ~/.recamera_release_key/release_priv.pem
 
           cat <<EOF > ~/.ossutilconfig
+          [Credentials]
+          language = EN
+          endpoint = oss-us-east-1.aliyuncs.com
+          accessKeyID = $OSS_AK
+          accessKeySecret = $OSS_SK
+
           [default]
           accessKeyId = $OSS_AK
           accessKeySecret = $OSS_SK
@@ -89,12 +98,14 @@ jobs:
           echo "Downloading package: $PKG_URL -> $TARGET_FILE"
           curl -fSL "$PKG_URL" -o "$TARGET_FILE"
           echo "Verifying, vendor-signing and publishing to CDN store..."
-          python3 market/packaging/publish_app.py "$TARGET_FILE" --sign --yes
+          uv run python3 market/packaging/publish_app.py "$TARGET_FILE" --sign --yes
           echo "✓ Successfully verified, signed and published: $PKG_NAME"
 
       - name: Detect Apps to Publish
         if: inputs.package_url == ''
         id: detector
+        env:
+          APP_INPUT: ${{ inputs.app_id }}
         run: |
           python3 - << 'EOF'
           import json, os, re, subprocess, sys, urllib.request
@@ -106,8 +117,7 @@ jobs:
               with urllib.request.urlopen(req, timeout=15) as r:
                   live = json.loads(r.read())
           except Exception as e:
-              print(f"Warning: could not fetch live catalog ({e}), assuming empty")
-              live = {"apps": []}
+              sys.exit(f"::error::Failed to read the live catalog: {e}")
           live_apps = {a["id"]: a["version"] for a in live.get("apps", [])}
 
           def semver(v):
@@ -116,7 +126,7 @@ jobs:
 
           event_name = os.environ.get("GITHUB_EVENT_NAME", "")
           ref = os.environ.get("GITHUB_REF", "")
-          manual_app = "${{ inputs.app_id }}".strip()
+          manual_app = os.environ["APP_INPUT"].strip()
 
           to_publish = []
 
@@ -130,15 +140,16 @@ jobs:
                   print(f"::error::App apps/{app_id} does not exist!")
                   sys.exit(1)
 
-          # 场景 B：手动 workflow_dispatch 且指定了 app
+          # 场景 B：手动 workflow_dispatch 且指定了 app（支持逗号分隔多个，如: yolo-detector, qrcode-reader）
           elif manual_app:
-              if os.path.isdir(f"apps/{manual_app}"):
-                  to_publish = [manual_app]
-              else:
-                  print(f"::error::App apps/{manual_app} does not exist!")
-                  sys.exit(1)
+              for app in [a.strip() for a in manual_app.split(",") if a.strip()]:
+                  if re.fullmatch(r"[a-zA-Z0-9_-]+", app) and os.path.isfile(f"apps/{app}/manifest.json"):
+                      to_publish.append(app)
+                  else:
+                      print(f"::error::App apps/{app} does not exist!")
+                      sys.exit(1)
 
-          # 场景 C：main 分支 push 自动检测（必须显式 bump 了版本号才发版）
+          # 场景 C：留空时按提交 diff 自动比对版本号递增的应用
           else:
               try:
                   diff_out = subprocess.check_output(
@@ -166,11 +177,18 @@ jobs:
                       print(f"Skipping {app_id}: invalid manifest.json ({e})")
                       continue
 
-                  live_v = live_apps.get(app_id)
-                  # 仅当版本号严格大于线上版本，或线上尚无该应用时，才触发发版！
+                  # Source directory names may change while the installed ID
+                  # remains stable for upgrades and persisted configuration.
+                  live_v = live_apps.get(mf["id"])
+                  # 仅当版本号严格大于线上版本，或线上尚无该应用且资产齐全时，才触发发版！
                   if live_v is None:
-                      print(f"✓ {app_id}: new application (v{local_v}) -> to publish")
-                      to_publish.append(app_id)
+                      # 预检模型资产是否齐全，避免半成品上架
+                      chk = subprocess.run(["python3", "market/packaging/fetch_assets.py", f"apps/{app_id}"], capture_output=True)
+                      if chk.returncode == 0:
+                          print(f"✓ {app_id}: new application (v{local_v}) -> to publish")
+                          to_publish.append(app_id)
+                      else:
+                          print(f"- {app_id}: new application but missing remote assets -> skipped")
                   elif semver(local_v) > semver(live_v):
                       print(f"✓ {app_id}: version bumped {live_v} -> {local_v} -> to publish")
                       to_publish.append(app_id)
@@ -186,47 +204,67 @@ jobs:
 
       - name: Build and Publish Verified Apps
         if: inputs.package_url == '' && steps.detector.outputs.count > 0
+        env:
+          APPS: ${{ steps.detector.outputs.apps_json }}
         run: |
-          APPS='${{ steps.detector.outputs.apps_json }}'
           echo "Processing publishing list: $APPS"
 
           # 逐个发布所有符合发版条件的应用
-          python3 - << EOF
-          import json, subprocess, os, glob
+          python3 - << 'EOF'
+          import json, subprocess, os, tempfile
 
-          apps = json.loads('''$APPS''')
-          for app_id in apps:
+          apps = json.loads(os.environ["APPS"])
+          previous_packages = None
+          for app_dir_name in apps:
+              app_dir = f"apps/{app_dir_name}"
+              with open(f"{app_dir}/manifest.json") as f:
+                  manifest = json.load(f)
+              app_id = manifest["id"]
               print(f"\n=======================================================")
               print(f"   Building and Publishing: {app_id}")
               print(f"=======================================================")
               
               # 0. 自动拉取缺失模型/资源文件 (若已存在或已缓存则秒级跳过)
-              fetch_cmd = ["python3", "market/packaging/fetch_assets.py", f"apps/{app_id}"]
+              fetch_cmd = ["uv", "run", "python3", "market/packaging/fetch_assets.py", app_dir]
               res = subprocess.run(fetch_cmd)
               if res.returncode != 0:
                   print(f"::error::Failed to fetch assets for {app_id}")
                   exit(1)
 
+              # 0.5 验证 Manifest 和标准资源/打包/发布回归测试
+              print(f"Validating manifest schema and localization for {app_id}...")
+              test_cmd = ["uv", "run", "pytest", "apps/test_manifest_schema.py", "market/packaging/"]
+              res = subprocess.run(test_cmd)
+              if res.returncode != 0:
+                  print(f"::error::Manifest validation test failed for {app_id}")
+                  exit(1)
+
               # 1. 确定性打包
-              build_cmd = ["python3", "market/packaging/build.py", f"apps/{app_id}", "--out", "market/packaging/dist/"]
+              build_cmd = ["uv", "run", "python3", "market/packaging/build.py", app_dir, "--out", "market/packaging/dist/"]
               res = subprocess.run(build_cmd)
               if res.returncode != 0:
                   print(f"::error::Build failed for {app_id}")
                   exit(1)
 
               # 2. 找到产物
-              pkgs = sorted(glob.glob(f"market/packaging/dist/{app_id}-*-arm64.tar.gz"), key=os.path.getmtime, reverse=True)
-              if not pkgs:
+              pkg_file = f"market/packaging/dist/{app_id}-{manifest['version']}-arm64.tar.gz"
+              if not os.path.isfile(pkg_file):
                   print(f"::error::Package not found for {app_id}")
                   exit(1)
-              pkg_file = pkgs[0]
 
               # 3. 签名并推送到应用商店
-              pub_cmd = ["python3", "market/packaging/publish_app.py", pkg_file, "--sign", "--yes"]
+              staging = tempfile.mkdtemp(prefix="recamera-publish-")
+              pub_cmd = ["uv", "run", "python3", "market/packaging/publish_app.py",
+                         pkg_file, "--staging", staging, "--sign", "--yes"]
+              # 本次运行内复用已下载的包。发布器仍会按最新目录逐一校验 SHA-256。
+              if previous_packages:
+                  pub_cmd.extend(["--dist", previous_packages])
               res = subprocess.run(pub_cmd)
               if res.returncode != 0:
                   print(f"::error::Publish failed for {app_id}")
                   exit(1)
+              if os.path.isdir(os.path.join(staging, "packages")):
+                  previous_packages = os.path.join(staging, "packages")
               print(f"✓ Successfully published {app_id}!")
           EOF
 

@@ -20,6 +20,20 @@ editor/tooling representation of the contract.
   `rv1126b-linux-gnu-cp311-rknn232-v1`, and exactly one instance per app.
 - Runtime endpoints are allocated. A fixed `output.port` is rejected.
 
+Applications that depend on an OTA firmware release can set the optional
+`compatibility.firmware_version`. Use `"==1.2.3"` for a single release or
+`">=1.2.0,<1.4.0"` for an inclusive lower bound and an exclusive upper bound.
+Each clause uses an explicit `==`, `!=`, `<`, `<=`, `>` or `>=` followed by
+three numeric components. Join clauses with commas and no spaces. The device
+reads `/etc/ota_version` (for example `V1.3.2`) and compares versions numerically.
+The store displays the requirement before download. The installer checks the
+manifest inside the package during preflight and again before installing or
+upgrading. If the device version is unavailable or unrecognized, only packages
+that declare a firmware requirement are blocked by this check.
+Apps that support factory firmware should omit this field in future releases
+as well. The publisher adds a bilingual store description notice for apps with
+a hard requirement so factory devices can display it before download.
+
 ## Upload and storage limits
 
 App Center accepts one `.tar.gz` application package up to **10 GiB**
@@ -361,7 +375,7 @@ dimension uncapped. The managed camera-frame default is four shared subscribers,
 matching the frame proxy's advertised and enforced lower-layer limit. Immediately before reserving, appmgr re-reads
 `MemAvailable`, app-data free space, and the highest valid thermal-zone
 temperature; it applies only the new generation's declared envelope, keeps
-256 MiB system-memory and 128 MiB storage headroom by default, and defers starts
+96 MiB system-memory and 128 MiB storage headroom by default, and defers starts
 at 100 C or above. While an app is
 running, the reconciler applies a separate 110 C hard thermal fence: it stops
 and releases the exact generation, leaves the desired state running, and only

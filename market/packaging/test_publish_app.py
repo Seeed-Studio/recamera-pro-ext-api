@@ -74,13 +74,18 @@ def env(tmp_path, monkeypatch):
     work = tmp_path / "work"
     work.mkdir()
 
-    def make_pkg(app_id, version, out_dir, icon=True, extra=None):
+    def make_pkg(app_id, version, out_dir, icon=True, extra=None, firmware_version=None,
+                 sequence=1):
         src = work / f"{app_id}-{version}-{extra or 'x'}"
         (src / "src").mkdir(parents=True)
         (src / "src" / "main.py").write_text(f"# {app_id} {version} {extra}\n")
         if icon:
             (src / "icon.png").write_bytes(ICON_PNG)
-        (src / "manifest.json").write_text(json.dumps(manifest_v2(app_id, version, icon, extra)))
+        manifest = manifest_v2(app_id, version, icon, extra)
+        manifest["release"]["sequence"] = sequence
+        if firmware_version is not None:
+            manifest["compatibility"]["firmware_version"] = firmware_version
+        (src / "manifest.json").write_text(json.dumps(manifest))
         os.makedirs(out_dir, exist_ok=True)
         return build_mod.build(str(src), str(out_dir))
 
@@ -131,7 +136,7 @@ def load_cat(staging):
 
 
 def test_add_stages_only_live_packages(env):
-    pkg = env["make_pkg"]("gamma", "0.1.0", env["out"])
+    pkg = env["make_pkg"]("gamma", "0.1.0", env["out"], firmware_version=">=1.2.0,<1.4.0")
     rc, st = env["run"](pkg, "--sign")
     assert rc == 0
     assert staged_names(st) == sorted([
@@ -144,6 +149,10 @@ def test_add_stages_only_live_packages(env):
     for a in env["live"]["apps"]:
         assert by[a["id"]] == a
     assert by["gamma"]["icon_url"] == pa.ICONS_BASE + "gamma.png"
+    assert by["gamma"]["firmware_version"] == ">=1.2.0,<1.4.0"
+    assert by["gamma"]["description"] == "Required firmware: >=1.2.0,<1.4.0. gamma"
+    assert by["gamma"]["description_zh"] == "所需固件版本：>=1.2.0,<1.4.0。gamma"
+    assert "firmware_version" not in by["alpha"]
     assert cat["runtimes"] == env["live"]["runtimes"]
     assert (st / "catalog.prev.json").read_bytes() == pa.fetch_live()
     assert not os.path.exists(pkg + ".sig")               # source never modified
@@ -194,8 +203,33 @@ def test_identical_live_package_is_noop(env):
     assert not (st / "packages").exists()
 
 
+def test_add_notice_to_identical_live_package_uploads_only_catalog_once(env, monkeypatch):
+    pkg = env["make_pkg"]("gamma", "1.0.0", env["out"], firmware_version=">=1.3.3")
+    rc, staged = env["run"](pkg, "--sign")
+    assert rc == 0
+    live = load_cat(staged)
+    gamma = next(app for app in live["apps"] if app["id"] == "gamma")
+    gamma.pop("firmware_version")
+    gamma.update(description="Existing listing", description_zh="现有说明")
+    monkeypatch.setattr(pa, "fetch_live", lambda: json.dumps(live).encode())
+    uploads = []
+    monkeypatch.setattr(pa, "upload_verified", lambda file, url: uploads.append(url))
+    monkeypatch.setattr(pa, "wait_cdn", lambda entry: True)
+    rc, staged = env["run"](pkg, "--yes")
+    assert rc == 0 and uploads == [f"{pa.OSS_BASE}/catalog.json"]
+    updated = load_cat(staged)
+    entry = next(app for app in updated["apps"] if app["id"] == "gamma")
+    assert entry == {**gamma, "firmware_version": ">=1.3.3",
+                     "description": "Required firmware: >=1.3.3. Existing listing",
+                     "description_zh": "所需固件版本：>=1.3.3。现有说明"}
+    live = updated
+    rc, staged = env["run"](pkg, "--yes")
+    assert rc == 0 and not (staged / "catalog.json").exists()
+    assert len(uploads) == 1
+
+
 def test_upgrade_replaces_old_version(env):
-    pkg = env["make_pkg"]("alpha", "1.1.0", env["out"])
+    pkg = env["make_pkg"]("alpha", "1.1.0", env["out"], sequence=2)
     rc, st = env["run"](pkg, "--sign")
     assert rc == 0
     names = staged_names(st)
@@ -203,7 +237,51 @@ def test_upgrade_replaces_old_version(env):
     assert "alpha-1.1.0-arm64.tar.gz" in names
     by = {a["id"]: a for a in load_cat(st)["apps"]}
     assert by["alpha"]["version"] == "1.1.0"
+    assert by["alpha"]["release_sequence"] == 2
     assert len(by) == 2
+
+
+def test_upgrade_repairs_unavailable_package_and_preserves_legacy_entries(env, monkeypatch):
+    live = json.loads(pa.fetch_live())
+    for app in live["apps"]:
+        app.pop("release_sequence")
+    original = json.dumps(live).encode()
+    monkeypatch.setattr(pa, "fetch_live", lambda: original)
+    os.unlink(env["dist"] / "alpha-1.0.0-arm64.tar.gz")
+    monkeypatch.setattr(pa, "http_download", lambda *_: pytest.fail("obsolete package requested"))
+    pkg = env["make_pkg"]("alpha", "1.0.1", env["out"], icon=False, sequence=2)
+    rc, st = env["run"](pkg, "--sign")
+    assert rc == 0
+    old = {a["id"]: a for a in live["apps"]}
+    new = {a["id"]: a for a in load_cat(st)["apps"]}
+    assert new["alpha"]["icon_url"] == old["alpha"]["icon_url"]
+    assert new["alpha"]["release_sequence"] == 2
+    assert new["beta"] == old["beta"]
+    assert (st / "catalog.prev.json").read_bytes() == original
+
+
+def test_upgrade_still_refuses_unrelated_broken_package(env, monkeypatch, capsys):
+    os.unlink(env["dist"] / "beta-1.0.0-arm64.tar.gz")
+    monkeypatch.setattr(pa, "http_download", lambda url, dest: open(dest, "wb").write(b"bad"))
+    monkeypatch.setattr(pa, "upload_verified", lambda *_: pytest.fail("unexpected upload"))
+    pkg = env["make_pkg"]("alpha", "1.0.1", env["out"], sequence=2)
+    rc, st = env["run"](pkg, "--sign", "--yes")
+    assert rc == 1 and not (st / "catalog.json").exists()
+    assert "publish a newer version of beta first" in capsys.readouterr().err
+
+
+def test_upgrade_refuses_reused_sequence(env, capsys):
+    pkg = env["make_pkg"]("alpha", "1.1.0", env["out"], sequence=1)
+    rc, st = env["run"](pkg, "--sign")
+    assert rc == 1 and not (st / "catalog.json").exists()
+    assert "release.sequence" in capsys.readouterr().err
+
+
+def test_duplicate_live_id_cannot_be_hidden_by_upgrade(env):
+    live = json.loads(pa.fetch_live())
+    live["apps"].append(live["apps"][0])
+    with pytest.raises(pa.PublishError, match="duplicate app ID"):
+        pa.classify(live, "alpha", "1.1.0", "a" * 64)
 
 
 def test_downgrade_refused(env):
@@ -293,7 +371,7 @@ def test_yes_uploads_in_order_and_verifies(env, monkeypatch):
 
     def fake_ossutil(*args):
         calls.append(args)
-        _, _, src, dst = args
+        src, dst = args[-2:]
         if dst.startswith("oss://"):
             store[dst] = open(src, "rb").read()
         else:
@@ -304,7 +382,9 @@ def test_yes_uploads_in_order_and_verifies(env, monkeypatch):
     pkg = env["make_pkg"]("gamma", "0.1.0", env["out"])
     rc, _ = env["run"](pkg, "--sign", "--yes")
     assert rc == 0
-    uploads = [c[3] for c in calls if c[3].startswith("oss://")]
+    uploads = [c[-1] for c in calls if c[-1].startswith("oss://")]
+    assert "-f" not in calls[0]
+    assert all("-f" in c for c in calls[1:])
     assert uploads == [f"{pa.OSS_BASE}/packages/gamma-0.1.0-arm64.tar.gz",
                        f"{pa.OSS_BASE}/icons/gamma.png",
                        f"{pa.OSS_BASE}/catalog.json"]
@@ -314,7 +394,7 @@ def test_yes_stops_before_catalog_on_verify_failure(env, monkeypatch):
     uploaded = []
 
     def fake_ossutil(*args):
-        _, _, src, dst = args
+        src, dst = args[-2:]
         if dst.startswith("oss://"):
             uploaded.append(dst)
         else:
@@ -325,3 +405,29 @@ def test_yes_stops_before_catalog_on_verify_failure(env, monkeypatch):
     rc, _ = env["run"](pkg, "--sign", "--yes")
     assert rc == 1
     assert uploaded == [f"{pa.OSS_BASE}/packages/gamma-0.1.0-arm64.tar.gz"]
+
+
+@pytest.mark.parametrize("identical", [False, True])
+def test_existing_package_path_is_immutable_even_if_missing_from_catalog(
+        tmp_path, monkeypatch, identical):
+    local = tmp_path / "alpha-1.2.3-arm64.tar.gz"
+    local.write_bytes(b"new")
+    remote = f"{pa.OSS_BASE}/packages/{local.name}"
+    stored = b"new" if identical else b"old"
+
+    def fake_run(command, **kwargs):
+        assert kwargs["stdin"] == subprocess.DEVNULL
+        if command[-1] == remote:
+            assert command == ["ossutil", "cp", str(local), remote]
+        else:
+            assert command[:-1] == ["ossutil", "cp", "-f", remote]
+            with open(command[-1], "wb") as output:
+                output.write(stored)
+        return subprocess.CompletedProcess(command, 0, b"")
+
+    monkeypatch.setattr(pa.subprocess, "run", fake_run)
+    if identical:
+        pa.upload_verified(str(local), remote)
+    else:
+        with pytest.raises(pa.PublishError, match="immutable package mismatch"):
+            pa.upload_verified(str(local), remote)

@@ -678,6 +678,38 @@ def test_rejected_preflight_removes_uploaded_bytes(layout, monkeypatch):
     assert os.listdir(paths.uploads_dir()) == []
 
 
+def test_local_upload_reports_firmware_mismatch_before_confirmation(layout, monkeypatch):
+    from appmgr.tests.test_installer_v2 import package_v2
+
+    monkeypatch.setenv("APPMGR_PLATFORM_ARCH", "aarch64")
+    monkeypatch.setattr(paths, "ALLOWED_PKG_ROOTS", (str(layout),))
+    ota = layout / "ota_version"
+    ota.write_text("V1.1.8\n")
+    monkeypatch.setattr(server.appmanifest, "OTA_VERSION_FILE", str(ota))
+    archive = layout / "demo.tar.gz"
+    package_v2(str(archive), firmware_version=">=1.2.0,<1.4.0")
+    body, content_type = _multipart(archive.read_bytes())
+    with server._AppHTTPServer(("127.0.0.1", 0), server._Handler) as httpd:
+        connection = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5)
+        try:
+            connection.request("POST", "/api/app-center/v1/uploads", body=body, headers={
+                "Host": "camera.local", "Origin": "https://camera.local",
+                "X-Forwarded-Proto": "https", "Content-Type": content_type,
+                "Authorization": "Bearer test",
+                server.V1_TRUSTED_EDGE_HEADER: server.V1_TRUSTED_EDGE_VALUE,
+            })
+            httpd.handle_request()
+            response = connection.getresponse()
+            assert response.status == 400
+            error = json.loads(response.read())
+        finally:
+            connection.close()
+    assert error["code"] == "firmwareIncompatible"
+    assert error["current"] == "V1.1.8"
+    assert error["required"] == ">=1.2.0,<1.4.0"
+    assert os.listdir(paths.uploads_dir()) == []
+
+
 def test_unsigned_preflight_is_local_only_and_install_requires_permissions(
         layout, monkeypatch):
     permissions = {
@@ -846,7 +878,7 @@ def test_failed_install_operation_removes_single_use_upload(layout, monkeypatch)
     }
     manifest = {
         "manifest_version": 2, "id": "demo", "permissions": permissions,
-        "resources": {"claims": []},
+        "resources": {"claims": []}, "version": "1.0.0",
     }
     monkeypatch.setattr(paths, "DEVELOPER_MODE_ALLOWED", True)
     monkeypatch.setattr(server.installer, "inspect", lambda *args, **kwargs: {
@@ -2578,7 +2610,11 @@ def test_http_v1_upload_finalize_and_operations(layout, monkeypatch, legacy_risk
                 running_upgrade_confirmed=False,
                 force_reinstall_confirmed=False,
                 _enforce_v1_confirmations=False,
-                _busy_timeout=0.0):
+                _busy_timeout=0.0, _operation_binding=None):
+        assert _operation_binding["type"] == "install"
+        assert _operation_binding["app_id"] == "demo"
+        assert _operation_binding["install_target"]["version"] == "1.0.0"
+        assert _operation_binding["install_target"]["release_id"] == "demo-1"
         installs.append((package, signature, allow_unsigned,
                          expected_preflight, _busy_timeout,
                          running_upgrade_confirmed,
