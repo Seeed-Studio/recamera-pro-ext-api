@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 7,
+    "sequence": 8,
     "channel": "stable"
   },
   "compatibility": {
@@ -127,7 +127,7 @@
   "id": "facemesh-reader",
   "name": "Facemesh Reader",
   "name_zh": "面部疲劳检测",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "image": "/appcenter/apps/facemesh-reader.png",
   "icon": {
     "path": "icon.png",
