@@ -77,6 +77,7 @@ from urllib.parse import urlparse, parse_qs, quote
 from . import workflow_models, workflow_download, workflow_start
 
 from . import (acousticslab, assets, builtin, browser_overlay as appbrowseroverlay,
+               capabilities as appcapabilities,
                config as appconfig,
                coordinator as appcoordinator, gateway as resultgateway,
                inference_auth, installer, kitversion, manifest as appmanifest, modelstore,
@@ -2175,7 +2176,8 @@ def do_install(pkg_path: str, signature: str = None, *,
             installer.discard_prepared(candidate)
 
 
-def do_uninstall(app_id: str, *, _busy_timeout: float = 0.0) -> dict:
+def do_uninstall(app_id: str, *, purge_data: bool = False,
+                 _busy_timeout: float = 0.0) -> dict:
     """Remove an installed app. Shared by the CLI (`uninstall <id>`) and the HTTP
     POST /api/appMgr/uninstall route.
 
@@ -2218,7 +2220,10 @@ def do_uninstall(app_id: str, *, _busy_timeout: float = 0.0) -> dict:
         if rec and rec.get("instance_id"):
             _coordinator().resources.release(
                 rec["instance_id"], int(rec.get("generation", 0)))
-        installer.uninstall(app_id)
+        if purge_data:
+            installer.uninstall(app_id, purge_config=True)
+        else:
+            installer.uninstall(app_id)
         state.remove_app(app_id)
         try:
             _reset_browser_overlay(app_id, reason="uninstall")
@@ -2245,9 +2250,69 @@ def do_uninstall(app_id: str, *, _busy_timeout: float = 0.0) -> dict:
                    reason="uninstall", error=str(exc))
             print("[appmgr] visualization policy cleanup failed for %s: %r" %
                   (app_id, exc), flush=True)
-        _audit("uninstall", id=app_id, stopped=stopped, was_active=was_active)
+        _audit("uninstall", id=app_id, stopped=stopped, was_active=was_active,
+               purged_data=bool(purge_data))
         return {"id": app_id, "uninstalled": True,
-                "stopped": stopped, "was_active": was_active}
+                "stopped": stopped, "was_active": was_active,
+                "purged_data": bool(purge_data)}
+
+
+def do_rollback(app_id: str, *, _busy_timeout: float = 0.0) -> dict:
+    """Restore an app's retained ``.prev`` release and Python environment."""
+    if app_id in (builtin.BUILTIN_ID, acousticslab.AL_ID):
+        raise ValueError("a firmware system application cannot be rolled back")
+    if not paths.valid_app_id(app_id):
+        raise ValueError(f"invalid app id {app_id!r}")
+    _require_installed(app_id)
+    prev_info = installer.previous_release_info(app_id)
+    if not prev_info.get("available"):
+        raise FileNotFoundError(f"no previous release available for rollback: {app_id}")
+    was_running = False
+    with busy_gate(wait_timeout=_busy_timeout):
+        _require_installed(app_id)
+        rec = state.get_app(app_id)
+        if supervisor.is_running(app_id) is not None:
+            was_running = True
+            if rec and rec.get("launch_mode") == "managed":
+                try:
+                    _coordinator().stop(app_id)
+                finally:
+                    _invalidate_result_if_inactive(app_id)
+            else:
+                _stop_external(app_id)
+        restored = installer.restore_prev(app_id)
+        if not restored:
+            raise FileNotFoundError(f"no previous release available for rollback: {app_id}")
+        manifest = _read_manifest(app_id) or {}
+        if (_result_hub_instance is not None
+                and hasattr(_result_hub_instance, "invalidate_app_manifest")):
+            _result_hub_instance.invalidate_app_manifest(app_id)
+        try:
+            apprenderoverride.stage_upgrade(app_id, manifest)
+            if apprenderoverride.commit_upgrade(app_id):
+                _publish_render_override(app_id, manifest)
+        except Exception as exc:
+            _audit("v1_render_override_rollback_revalidate_failed",
+                   id=app_id, error=str(exc))
+        _audit("rollback", id=app_id,
+               version=manifest.get("version"), was_running=was_running)
+    restarted = False
+    restart_error = None
+    if was_running:
+        try:
+            do_start(app_id, _busy_timeout=_busy_timeout)
+            restarted = True
+        except Exception as exc:
+            restart_error = str(exc)
+    manifest = _read_manifest(app_id) or {}
+    return {
+        "id": app_id,
+        "rolled_back": True,
+        "version": manifest.get("version"),
+        "was_running": was_running,
+        "restarted": restarted,
+        **({"restart_error": restart_error} if restart_error else {}),
+    }
 
 
 def _stop_builtin_for_external(operation: str, app_id: str) -> dict:
@@ -3374,6 +3439,11 @@ UNSIGNED_WARNING_MESSAGE = (
 )
 
 
+def do_v1_capabilities() -> dict:
+    """Return the unified device capabilities and runtime version snapshot."""
+    return appcapabilities.snapshot()
+
+
 def do_v1_policy() -> dict:
     """Return the live, non-secret package admission policy for Web clients."""
     return {
@@ -3644,6 +3714,7 @@ def do_v1_apps() -> dict:
             } if raw.get("instance_id") else None,
             "reason": raw.get("state_reason"),
             "error": (raw.get("state_reason") if status == "failed" else None),
+            "rollback": installer.previous_release_info(app_id),
             "resource_conflicts": ([{
                 "resource": (state.get_app(app_id) or {}).get("blocked_resource"),
                 "owners": list((state.get_app(app_id) or {}).get(
@@ -3812,11 +3883,24 @@ def _preflight_v1_upload_record(upload: dict) -> dict:
              "message": (signature.get("detail") or signature["status"])},
         ]
         unsigned = signature["status"] == "unsigned"
+        unsupported_optional = list(
+            (info.get("preflight") or {}).get("unsupported_optional_features") or ()
+        )
         warnings = ([{
             "code": UNSIGNED_WARNING_CODE,
             "severity": "critical",
             "message": UNSIGNED_WARNING_MESSAGE,
         }] if unsigned else [])
+        if unsupported_optional:
+            warnings.append({
+                "code": "optional_features_unsupported",
+                "severity": "warning",
+                "features": unsupported_optional,
+                "message": (
+                    "This device does not support optional feature(s): "
+                    + ", ".join(unsupported_optional)
+                ),
+            })
         # Preserve the warning and confirmation envelope for already-open old
         # Web clients. These describe their legacy UI, not an extra admission
         # gate. New clients confirm installation/permissions without this bit.
@@ -3837,6 +3921,7 @@ def _preflight_v1_upload_record(upload: dict) -> dict:
             "manifest_version": version,
             "release_id": (info.get("preflight") or {}).get("release_id"),
             "compatibility": manifest.get("compatibility"),
+            "unsupported_optional_features": unsupported_optional,
             "permissions": manifest.get("permissions") or {},
             "resources": manifest.get("resources") or {},
             "dependencies": manifest.get("dependencies") or {},
@@ -4263,19 +4348,127 @@ def do_v1_lifecycle(app_id: str, action: str) -> dict:
     return {"operation": operation}
 
 
-def do_v1_delete(app_id: str) -> dict:
+def do_v1_delete(app_id: str, *, purge_data: bool = False) -> dict:
     if _is_firmware_system_app(app_id):
         raise ValueError("a firmware system application cannot be uninstalled")
     _require_installed(app_id)
 
     def delete_job():
         result = do_uninstall(
-            app_id, _busy_timeout=paths.V1_OPERATION_BUSY_TIMEOUT_SEC)
+            app_id, purge_data=bool(purge_data),
+            _busy_timeout=paths.V1_OPERATION_BUSY_TIMEOUT_SEC)
         _operation_manager().events.publish("app", app_id=app_id, action="deleted")
         return result
 
     operation = _operation_manager().submit("delete", app_id, delete_job)
     return {"operation": operation}
+
+
+def do_v1_rollback(app_id: str) -> dict:
+    if _is_firmware_system_app(app_id):
+        raise ValueError("a firmware system application cannot be rolled back")
+    _require_installed(app_id)
+    prev_info = installer.previous_release_info(app_id)
+    if not prev_info.get("available"):
+        raise FileNotFoundError(
+            f"no previous release available for rollback: {app_id}")
+
+    def rollback_job():
+        result = do_rollback(
+            app_id, _busy_timeout=paths.V1_OPERATION_BUSY_TIMEOUT_SEC)
+        _operation_manager().events.publish("app", app_id=app_id, action="rollback")
+        return result
+
+    operation = _operation_manager().submit("rollback", app_id, rollback_job)
+    return {"operation": operation}
+
+
+_SECRET_KEY_TOKENS = ("password", "secret", "token", "api_key", "apikey", "private_key")
+
+
+def _redact_value(key: str, value, *, secret_keys: set[str]):
+    lowered = str(key).lower()
+    if key in secret_keys or any(tok in lowered for tok in _SECRET_KEY_TOKENS):
+        return "***REDACTED***" if value not in (None, "") else value
+    if isinstance(value, dict):
+        return {k: _redact_value(k, v, secret_keys=secret_keys)
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [
+            _redact_value("", item, secret_keys=secret_keys)
+            if isinstance(item, dict) else item
+            for item in value
+        ]
+    return value
+
+
+def do_v1_diagnostics(app_id: str, tail: int = 300) -> dict:
+    """Return a redacted diagnostic snapshot for support and troubleshooting."""
+    if not _is_firmware_system_app(app_id):
+        _require_installed(app_id)
+    apps_payload = do_v1_apps()
+    app_entry = next(
+        (item for item in apps_payload.get("apps") or [] if item.get("id") == app_id),
+        None,
+    )
+    if app_entry is None:
+        raise FileNotFoundError(f"app not installed: {app_id}")
+    manifest = app_entry.get("manifest") or {}
+    secret_keys: set[str] = set()
+    schema = manifest.get("config_schema")
+    if isinstance(schema, dict):
+        for group in schema.get("groups") or []:
+            if not isinstance(group, dict):
+                continue
+            for item in group.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "password" or item.get("secret") is True:
+                    if isinstance(item.get("key"), str):
+                        secret_keys.add(item["key"])
+    redacted_config = {}
+    try:
+        cfg = do_get_config(app_id)
+        values = cfg.get("values") if isinstance(cfg, dict) else {}
+        if isinstance(values, dict):
+            redacted_config = {
+                k: _redact_value(k, v, secret_keys=secret_keys)
+                for k, v in values.items()
+            }
+    except Exception:
+        redacted_config = {}
+    logs_lines = []
+    try:
+        logs_lines = do_v1_logs(app_id, tail=tail).get("lines") or []
+    except Exception:
+        logs_lines = []
+    recent_ops = [
+        op for op in _operation_manager().list()
+        if op.get("app_id") == app_id
+    ][:10]
+    return {
+        "schema_version": 1,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "app_id": app_id,
+        "capabilities": do_v1_capabilities(),
+        "app": {
+            "id": app_entry.get("id"),
+            "name": app_entry.get("name"),
+            "version": app_entry.get("version"),
+            "status": app_entry.get("status"),
+            "running": app_entry.get("running"),
+            "runtime": app_entry.get("runtime"),
+            "rollback": app_entry.get("rollback"),
+            "resource_conflicts": app_entry.get("resource_conflicts") or [],
+            "manifest_version": manifest.get("manifest_version"),
+            "compatibility": manifest.get("compatibility"),
+            "permissions": manifest.get("permissions"),
+            "resources": manifest.get("resources"),
+        },
+        "config": redacted_config,
+        "operations": recent_ops,
+        "logs": logs_lines,
+    }
 
 
 def do_v1_logs(app_id: str, tail: int = 200) -> dict:
@@ -4476,7 +4669,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "max_request_bytes": int(
                     paths.MAX_PKG_BYTES + appuploads.MAX_MULTIPART_OVERHEAD),
             })
-        elif isinstance(exc, installer.FirmwareInstallError):
+        elif isinstance(exc, (installer.FirmwareInstallError,
+                              installer.CompatibilityInstallError)):
             return self._send(400, {"code": exc.code, "error": str(exc), **exc.details})
         elif isinstance(exc, (appuploads.StagingQuotaError,
                               installer.InsufficientStorageError)):
@@ -4597,6 +4791,8 @@ class _Handler(BaseHTTPRequestHandler):
             })
         if path == "/api/app-center/v1/policy":
             return self._send(200, do_v1_policy())
+        if path == "/api/app-center/v1/capabilities":
+            return self._send(200, do_v1_capabilities())
         if path == "/api/app-center/v1/store/catalog":
             try:
                 return self._send(200, store_download.fetch_catalog())
@@ -4734,7 +4930,7 @@ class _Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 return self._v1_error(exc)
         match = re.fullmatch(
-            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/(config|logs)",
+            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/(config|logs|diagnostics)",
             path)
         if match:
             app_id, endpoint = match.groups()
@@ -4744,6 +4940,8 @@ class _Handler(BaseHTTPRequestHandler):
                         _require_installed(app_id)
                     return self._send(200, do_get_config(app_id))
                 tail = (parse_qs(parsed.query).get("tail") or [200])[0]
+                if endpoint == "diagnostics":
+                    return self._send(200, do_v1_diagnostics(app_id, tail=tail))
                 return self._send(200, do_v1_logs(app_id, tail))
             except Exception as exc:
                 return self._v1_error(exc)
@@ -5003,6 +5201,15 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(201 if result.get("created") else 200, result)
             except Exception as exc:
                 return self._v1_error(exc)
+        rollback_match = re.fullmatch(
+            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/rollback", path)
+        if rollback_match:
+            try:
+                if int(self.headers.get("Content-Length", 0) or 0):
+                    self._body_json_v1()
+                return self._send(202, do_v1_rollback(rollback_match.group(1)))
+            except Exception as exc:
+                return self._v1_error(exc)
         match = re.fullmatch(
             r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/"
             r"(start|stop|restart)", path)
@@ -5214,7 +5421,12 @@ class _Handler(BaseHTTPRequestHandler):
         if not match:
             return self._send(404, {"error": "not found"})
         try:
-            return self._send(202, do_v1_delete(match.group(1)))
+            purge_values = parse_qs(parsed.query).get("purge_data") or []
+            purge_data = any(
+                str(v).strip().lower() in ("1", "true", "yes")
+                for v in purge_values
+            )
+            return self._send(202, do_v1_delete(match.group(1), purge_data=purge_data))
         except Exception as exc:
             return self._v1_error(exc)
 

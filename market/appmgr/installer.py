@@ -31,7 +31,8 @@ import time
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-from . import (config as appconfig, default_apps, durability, kitversion,
+from . import (capabilities as appcapabilities, config as appconfig,
+               default_apps, durability, kitversion,
                manifest as manifest_contract, paths, pythonenv, signing)
 
 
@@ -44,6 +45,13 @@ class FirmwareInstallError(InstallError):
         super().__init__(str(mismatch))
         self.code = mismatch.code
         self.details = mismatch.details
+
+
+class CompatibilityInstallError(InstallError):
+    def __init__(self, mismatch: manifest_contract.ManifestValidationError):
+        super().__init__(str(mismatch))
+        self.code = getattr(mismatch, "code", "compatibilityIncompatible")
+        self.details = dict(getattr(mismatch, "details", {}) or {})
 
 
 class InsufficientStorageError(InstallError):
@@ -689,6 +697,9 @@ def _inspect_open_tar(tar: tarfile.TarFile, sig_status: dict) -> dict:
         _validate_declared_overlay_payload(tar, manifest)
     except manifest_contract.FirmwareVersionMismatch as exc:
         raise FirmwareInstallError(exc) from exc
+    except (manifest_contract.FeatureIncompatible,
+            manifest_contract.RuntimeVersionMismatch) as exc:
+        raise CompatibilityInstallError(exc) from exc
     except manifest_contract.ManifestValidationError as exc:
         raise InstallError(f"invalid package contract: {exc}") from exc
 
@@ -728,6 +739,8 @@ def _preflight_summary(info: dict, *, allow_unsigned: bool) -> dict:
         "release_id": ((info.get("release_lock") or {}).get("release_id")
                        if version == manifest_contract.MANIFEST_VERSION else None),
         "compatibility": manifest.get("compatibility"),
+        "unsupported_optional_features": manifest_contract.unsupported_optional_features(
+            manifest, appcapabilities.supported_features()),
         "permissions": manifest.get("permissions"),
         "resources": manifest.get("resources"),
         "instances": manifest.get("instances"),
@@ -844,6 +857,39 @@ def installed_release_id(app_id: str) -> str | None:
         raise InstallError(f"invalid app id {app_id!r}")
     root = paths.app_dir(app_id)
     return _installed_v2_release_id(root) if os.path.isdir(root) else None
+
+
+def previous_release_info(app_id: str) -> dict:
+    """Return safe, non-mutating metadata for the retained ``.prev`` release."""
+    if not paths.valid_app_id(app_id):
+        return {"available": False}
+    dest = paths.app_dir(app_id)
+    prev = dest + ".prev"
+    if not os.path.isdir(prev):
+        return {"available": False}
+    version = None
+    release_id = None
+    try:
+        with open(os.path.join(prev, "manifest.json"), "rb") as source:
+            raw = json.load(source)
+        if isinstance(raw, dict) and isinstance(raw.get("version"), str):
+            version = raw["version"]
+    except (OSError, ValueError):
+        return {"available": False}
+    try:
+        release_id = _installed_v2_release_id(prev)
+        live_release = _installed_v2_release_id(dest) if os.path.isdir(dest) else None
+    except InstallError:
+        return {"available": False}
+    if live_release is not None and release_id != live_release:
+        rollback_record = os.path.join(paths.venv_dir(app_id), pythonenv.ROLLBACK_RECORD)
+        if not os.path.isfile(rollback_record):
+            return {"available": False}
+    return {
+        "available": True,
+        "previous_version": version,
+        "previous_release_id": release_id,
+    }
 
 
 def prepare(pkg_path: str, signature: Optional[str] = None, *,

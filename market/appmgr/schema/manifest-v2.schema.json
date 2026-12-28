@@ -63,7 +63,19 @@
         },
         "kit_api": {"$ref": "#/$defs/versionConstraint"},
         "sdk_abi": {"$ref": "#/$defs/versionConstraint"},
-        "rknn_runtime": {"$ref": "#/$defs/versionConstraint"}
+        "rknn_runtime": {"$ref": "#/$defs/versionConstraint"},
+        "requires_features": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/featureToken"}
+        },
+        "optional_features": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/featureToken"}
+        }
       }
     },
     "python": {
@@ -1010,7 +1022,8 @@
               "title": {"type": "string"},
               "title_zh": {"type": "string"},
               "help": {"type": "string"},
-              "help_zh": {"type": "string"}
+              "help_zh": {"type": "string"},
+              "visible_when": {"$ref": "#/$defs/visibleWhen"}
             }
           }
         }
@@ -1041,6 +1054,41 @@
       "type": "array",
       "uniqueItems": true,
       "items": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$"}
+    },
+    "featureToken": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9._-]{0,63}$"
+    },
+    "visibleWhen": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {"^x-": true},
+      "required": ["key"],
+      "properties": {
+        "key": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+        "equals": {"type": ["string", "number", "boolean"]},
+        "not_equals": {"type": ["string", "number", "boolean"]},
+        "in": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {"type": ["string", "number", "boolean"]}
+        },
+        "not_in": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {"type": ["string", "number", "boolean"]}
+        },
+        "truthy": {"type": "boolean"}
+      },
+      "oneOf": [
+        {"required": ["equals"]},
+        {"required": ["not_equals"]},
+        {"required": ["in"]},
+        {"required": ["not_in"]},
+        {"required": ["truthy"]}
+      ]
     }
   }
 }

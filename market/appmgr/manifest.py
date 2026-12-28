@@ -73,6 +73,30 @@ _OVERLAY_ENTRY_RE = re.compile(r"web/[A-Za-z0-9._/-]{1,120}\.html")
 _IMPORT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 _CONFIG_KEY_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _ENDPOINT_RE = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
+_FEATURE_TOKEN_RE = re.compile(r"[a-z][a-z0-9._-]{0,63}")
+_VERSION_SPEC_CLAUSE_RE = re.compile(
+    r"^\s*(>=|<=|==|!=|>|<)?\s*([0-9]+(?:\.[0-9]+)*)(\.\*)?\s*$"
+)
+MAX_COMPATIBILITY_FEATURES = 64
+
+# Authoritative App Center platform feature flags provided by this release.
+# Manifest `compatibility.requires_features` / `optional_features` reference
+# these tokens so new apps can negotiate capabilities instead of guessing
+# firmware versions or failing on unknown fields.
+SUPPORTED_PLATFORM_FEATURES: tuple[str, ...] = (
+    "manifest.v2",
+    "compatibility.features.v1",
+    "store.catalog.v1",
+    "store.multi_release.v1",
+    "app.rollback.v1",
+    "app.diagnostics.v1",
+    "app.purge_data.v1",
+    "ui.overlay.v1",
+    "render.override.v1",
+    "record_trigger.v1",
+    "webui.token.v1",
+    "schema.visible_when.v1",
+)
 
 _V2_REQUIRED = frozenset((
     "manifest_version", "id", "name", "version", "type", "entry",
@@ -121,6 +145,37 @@ class FirmwareVersionMismatch(ManifestValidationError):
         self.details = {"required": required, "current": current}
         super().__init__(f"compatibility.firmware_version: requires {required}, "
                          f"device firmware is {current or 'unknown'}")
+
+
+class FeatureIncompatible(ManifestValidationError):
+    def __init__(self, missing: list[str], required: list[str]):
+        self.code = "featureIncompatible"
+        self.details = {"missing": list(missing), "required": list(required)}
+        super().__init__(
+            "compatibility.requires_features: device is missing required "
+            "platform feature(s): " + ", ".join(missing)
+        )
+
+
+class RuntimeVersionMismatch(ManifestValidationError):
+    _CODES = {
+        "kit_api": "kitIncompatible",
+        "sdk_abi": "sdkIncompatible",
+        "rknn_runtime": "rknnIncompatible",
+        "firmware_api": "firmwareApiIncompatible",
+    }
+
+    def __init__(self, component: str, required: str, current: str | None):
+        self.code = self._CODES.get(component, "runtimeIncompatible")
+        self.details = {
+            "component": component,
+            "required": required,
+            "current": current,
+        }
+        super().__init__(
+            f"compatibility.{component}: requires {required}, "
+            f"device provides {current or 'unknown'}"
+        )
 
 
 def _fail(path: str, message: str) -> None:
@@ -449,8 +504,9 @@ def _validate_config_schema(value: Any) -> dict[str, str]:
     item_allowed = frozenset((
         "apply", "default", "directional", "help", "help_zh", "key", "max",
         "maxPoints", "min", "option_labels", "option_labels_zh", "options",
-        "step", "title", "title_zh", "type",
+        "step", "title", "title_zh", "type", "visible_when",
     ))
+    visible_when_refs: list[tuple[str, str, str]] = []
     for gi, group in enumerate(groups):
         gp = f"config_schema.groups[{gi}]"
         obj = _expect_object(group, gp)
@@ -535,7 +591,47 @@ def _validate_config_schema(value: Any) -> dict[str, str]:
             if spec["type"] in ("zone", "line", "field_mapping",
                                 "output_filters"):
                 _validate_config_complex_default(spec, ip)
+            if "visible_when" in spec:
+                ref_key = _validate_visible_when(spec["visible_when"], ip + ".visible_when")
+                visible_when_refs.append((ip + ".visible_when.key", ikey, ref_key))
+    for ref_path, owner_key, ref_key in visible_when_refs:
+        if ref_key == owner_key:
+            _fail(ref_path, "cannot reference itself")
+        if ref_key not in seen_items:
+            _fail(ref_path, f"references unknown config key {ref_key!r}")
     return apply_modes
+
+
+def _validate_visible_when(value: Any, path: str) -> str:
+    """Validate declarative conditional field visibility in config_schema."""
+    obj = _expect_object(value, path)
+    allowed = frozenset(("key", "equals", "not_equals", "in", "not_in", "truthy"))
+    _closed(obj, allowed, path)
+    _required(obj, frozenset(("key",)), path)
+    ref_key = _string(obj["key"], path + ".key", max_len=64)
+    if not _CONFIG_KEY_RE.fullmatch(ref_key):
+        _fail(path + ".key", "must match [a-z][a-z0-9_]{0,63}")
+    predicates = [k for k in ("equals", "not_equals", "in", "not_in", "truthy") if k in obj]
+    if len(predicates) != 1:
+        _fail(path, "must specify exactly one condition (equals, not_equals, in, not_in, or truthy)")
+    pred = predicates[0]
+    if pred == "truthy":
+        if not isinstance(obj["truthy"], bool):
+            _fail(path + ".truthy", "must be a boolean")
+    elif pred in ("in", "not_in"):
+        items = _expect_list(obj[pred], path + "." + pred)
+        if not items or len(items) > 64:
+            _fail(path + "." + pred, "must be a non-empty array of at most 64 scalars")
+        for idx, entry in enumerate(items):
+            if entry is None or isinstance(entry, (dict, list)) or (
+                    isinstance(entry, float) and not math.isfinite(entry)):
+                _fail(f"{path}.{pred}[{idx}]", "must be a finite scalar")
+    else:
+        scalar = obj[pred]
+        if scalar is None or isinstance(scalar, (dict, list)) or (
+                isinstance(scalar, float) and not math.isfinite(scalar)):
+            _fail(path + "." + pred, "must be a finite scalar")
+    return ref_key
 
 
 def _validate_output_contract(value: Any) -> None:
@@ -1204,11 +1300,95 @@ def check_firmware_version(required: str, current: str | None) -> None:
             raise FirmwareVersionMismatch(required, current)
 
 
+def _parse_version_tuple(value: str) -> tuple[int, ...] | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip().lstrip("vV")
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", text):
+        return None
+    return tuple(int(part) for part in text.split("."))
+
+
+def _compare_version_tuples(left: tuple[int, ...], right: tuple[int, ...]) -> int:
+    n = max(len(left), len(right))
+    a = left + (0,) * (n - len(left))
+    b = right + (0,) * (n - len(right))
+    return (a > b) - (a < b)
+
+
+def check_runtime_version(component: str, required: str, current: str | None) -> None:
+    """Validate a comma-separated version constraint against an installed version."""
+    _version_constraint(required, f"compatibility.{component}")
+    clauses = []
+    for part in required.split(","):
+        match = _VERSION_SPEC_CLAUSE_RE.fullmatch(part)
+        if not match:
+            _fail(f"compatibility.{component}", f"unparsable version constraint {required!r}")
+        op = match.group(1) or ">="
+        target = tuple(int(x) for x in match.group(2).split("."))
+        wildcard = bool(match.group(3))
+        if wildcard and op not in ("==", "!="):
+            _fail(f"compatibility.{component}", f"wildcard only valid with == or != in {required!r}")
+        clauses.append((op, target, wildcard))
+    if current is None:
+        raise RuntimeVersionMismatch(component, required, current)
+    have = _parse_version_tuple(current)
+    if have is None:
+        raise RuntimeVersionMismatch(component, required, current)
+    for op, target, wildcard in clauses:
+        if wildcard:
+            ok = have[:len(target)] == target if op == "==" else have[:len(target)] != target
+        else:
+            cmp = _compare_version_tuples(have, target)
+            ok = _FIRMWARE_COMPARISONS[op](cmp, 0)
+        if not ok:
+            raise RuntimeVersionMismatch(component, required, current)
+
+
+def _validate_feature_list(value: Any, path: str) -> list[str]:
+    items = _expect_list(value, path)
+    if len(items) > MAX_COMPATIBILITY_FEATURES:
+        _fail(path, f"must contain at most {MAX_COMPATIBILITY_FEATURES} features")
+    seen: set[str] = set()
+    out: list[str] = []
+    for index, item in enumerate(items):
+        token = _string(item, f"{path}[{index}]", max_len=64)
+        if not _FEATURE_TOKEN_RE.fullmatch(token):
+            _fail(f"{path}[{index}]", "must match [a-z][a-z0-9._-]{0,63}")
+        if token in seen:
+            _fail(f"{path}[{index}]", f"duplicate feature {token!r}")
+        seen.add(token)
+        out.append(token)
+    return out
+
+
+def check_required_features(required: list[str], available: Any) -> None:
+    """Fail closed when any declared required platform feature is unavailable."""
+    validated = _validate_feature_list(required, "compatibility.requires_features")
+    present = set(available or ())
+    missing = [feat for feat in validated if feat not in present]
+    if missing:
+        raise FeatureIncompatible(missing, validated)
+
+
+def unsupported_optional_features(manifest: Mapping[str, Any], available: Any) -> list[str]:
+    """Return optional features declared by manifest that this platform lacks."""
+    compat = manifest.get("compatibility") if isinstance(manifest, Mapping) else None
+    if not isinstance(compat, Mapping):
+        return []
+    optional = compat.get("optional_features")
+    if not isinstance(optional, list):
+        return []
+    present = set(available or ())
+    return [feat for feat in optional if isinstance(feat, str) and feat not in present]
+
+
 def _validate_compatibility(value: Any) -> None:
     obj = _expect_object(value, "compatibility")
     allowed = frozenset((
         "platform_profile", "arch", "python", "firmware_api", "kit_api",
         "sdk_abi", "rknn_runtime", "firmware_version",
+        "requires_features", "optional_features",
     ))
     _closed(obj, allowed, "compatibility")
     _required(obj, frozenset(("platform_profile", "arch", "python")), "compatibility")
@@ -1222,6 +1402,10 @@ def _validate_compatibility(value: Any) -> None:
     for key in ("firmware_api", "kit_api", "sdk_abi", "rknn_runtime"):
         if key in obj:
             _version_constraint(obj[key], "compatibility." + key)
+    if "requires_features" in obj:
+        _validate_feature_list(obj["requires_features"], "compatibility.requires_features")
+    if "optional_features" in obj:
+        _validate_feature_list(obj["optional_features"], "compatibility.optional_features")
 
 
 def _validate_wheel(value: Any, index: int) -> None:
@@ -1599,6 +1783,8 @@ def validate_manifest(manifest: Any, *, allow_v1: bool = True) -> int:
 def check_platform_compatibility(
     manifest: Mapping[str, Any], *, profile_name: str | None = None,
     arch: str | None = None, python_version: tuple[int, int] | None = None,
+    available_features: Any = None, sdk_abi: str | None = None,
+    rknn_runtime: str | None = None,
 ) -> None:
     """Fail closed when a v2 package targets a different device profile."""
     if manifest_version(manifest) != MANIFEST_VERSION:
@@ -1621,6 +1807,25 @@ def check_platform_compatibility(
               f"requires CPython 3.11, device appmgr runs {actual_python[0]}.{actual_python[1]}")
     if "firmware_version" in compat:
         check_firmware_version(compat["firmware_version"], read_firmware_version())
+    if "requires_features" in compat:
+        if available_features is not None:
+            features = available_features
+        else:
+            env_features = os.environ.get("APPMGR_PLATFORM_FEATURES")
+            features = (
+                tuple(t.strip() for t in env_features.split(",") if t.strip())
+                if env_features is not None else SUPPORTED_PLATFORM_FEATURES
+            )
+        check_required_features(compat["requires_features"], features)
+    effective_sdk = sdk_abi if sdk_abi is not None else os.environ.get("APPMGR_SDK_ABI")
+    if "sdk_abi" in compat and effective_sdk:
+        check_runtime_version("sdk_abi", compat["sdk_abi"], effective_sdk)
+    effective_rknn = (
+        rknn_runtime if rknn_runtime is not None
+        else os.environ.get("APPMGR_RKNN_RUNTIME")
+    )
+    if "rknn_runtime" in compat and effective_rknn:
+        check_runtime_version("rknn_runtime", compat["rknn_runtime"], effective_rknn)
 
 
 def _normalise_records(files: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
