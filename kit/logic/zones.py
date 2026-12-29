@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from typing import Deque, Dict, List, Optional, Sequence, Tuple
 
 from kit.logic.geometry import point_in_polygon
-from kit.logic.line_crossing import LineCrossing
+from kit.logic.line_crossing import LineCounter  # noqa: F401 - callers import it from here
 
 # Dwell states (retail semantics). BROWSING = transient/dwelling, ENGAGED =
 # stationary past the engaged threshold (驻足), ASSISTANCE = stationary long
@@ -67,88 +67,6 @@ class ZoneCounter:
 
     def count(self, tracks: Sequence) -> int:
         return len(self.inside(tracks))
-
-
-# --------------------------------------------------------------------------- #
-# Entry / exit line
-# --------------------------------------------------------------------------- #
-class LineCounter:
-    """Directed entry/exit counting across a finite normalised segment a->b.
-
-    A left->right crossing (cross-product sign +1) counts as an ENTRY when
-    `ab_in` is True, else an EXIT; the sign flips for the opposite direction. A
-    crossing counts once the foot point has been on the other side for
-    `confirm_s`, so a person who stands on the line, or whose box is cut short
-    for a frame or two, is not counted again and again.
-
-    Pass `Tracker.all_tracks()`, the frame time and `Tracker.removed_ids` to
-    `update`. A lost track then moves on at its last velocity for up to
-    `coast_s`, and a person hidden while crossing still counts. With the visible
-    tracks alone, that person is counted when they come back on the other side.
-    """
-
-    band = 0.01             # no side change this close to the line
-    confirm_s = 0.2
-    coast_s = 3.0
-    forget_s = 15.0         # used when the caller does not pass removed_ids
-
-    def __init__(self, a: Optional[Sequence[float]] = None,
-                 b: Optional[Sequence[float]] = None, ab_in: bool = True) -> None:
-        self.a: Optional[Tuple[float, float]] = None
-        self.b: Optional[Tuple[float, float]] = None
-        self.ab_in = bool(ab_in)
-        self.entry_count = 0
-        self.exit_count = 0
-        if a is not None and b is not None:
-            self.set_line(a, b, ab_in)
-
-    def set_line(self, a: Sequence[float], b: Sequence[float],
-                 ab_in: bool = True) -> None:
-        self.a = (float(a[0]), float(a[1]))
-        self.b = (float(b[0]), float(b[1]))
-        self.ab_in = bool(ab_in)
-        self._crossing = LineCrossing(self.a, self.b, band=self.band,
-                                      confirm_s=self.confirm_s, min_track_frames=1)
-        self._seen: Dict[int, float] = {}
-
-    @property
-    def enabled(self) -> bool:
-        return self.a is not None and self.b is not None
-
-    def update(self, tracks: Sequence, t: Optional[float] = None,
-               removed_ids: Optional[Sequence[int]] = None) -> List[dict]:
-        """Test every track for a crossing this frame. Returns a list of
-        {"track_id","dir"} events ("in"/"out") and updates the counters."""
-        events: List[dict] = []
-        if not self.enabled:
-            return events
-        if t is None:
-            t = max((tr.last_seen for tr in tracks), default=0.0)
-        if removed_ids is None:
-            removed_ids = [i for i, seen in self._seen.items() if t - seen > self.forget_s]
-        for tid in removed_ids:
-            self._seen.pop(tid, None)
-            self._crossing.remove(tid, t)
-        for tr in tracks:
-            x, y = tr.foot
-            if tr.lost_frames > 0:
-                lost_s = t - tr.last_seen
-                if lost_s > self.coast_s:
-                    continue
-                x += tr.velocity_x * lost_s
-                y += tr.velocity_y * lost_s
-            self._seen[tr.track_id] = t
-            d = self._crossing.update(tr.track_id, x, y, t)
-            if d == 0:
-                continue
-            is_in = (d > 0) == self.ab_in
-            if is_in:
-                self.entry_count += 1
-            else:
-                self.exit_count += 1
-            events.append({"track_id": tr.track_id,
-                           "dir": "in" if is_in else "out"})
-        return events
 
 
 # --------------------------------------------------------------------------- #
