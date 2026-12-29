@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 10,
+    "sequence": 11,
     "channel": "stable"
   },
   "compatibility": {
@@ -27,11 +27,6 @@
       {
         "name": "camera.frames",
         "mode": "shared",
-        "required": true
-      },
-      {
-        "name": "npu.rknn",
-        "mode": "exclusive",
         "required": true
       },
       {
@@ -103,7 +98,7 @@
   "id": "scene-caption",
   "name": "Scene Caption",
   "name_zh": "VLM 画面描述",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "type": "self-hosted",
   "entry": "app.py",
   "author": "reCamera",
