@@ -1,14 +1,14 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 7,
+    "sequence": 8,
     "channel": "stable"
   },
   "compatibility": {
     "platform_profile": "rv1126b-linux-gnu-cp311-rknn232-v1",
     "arch": "aarch64",
     "python": "==3.11.*",
-    "kit_api": ">=0.4.1,<1",
+    "kit_api": ">=0.3,<1",
     "sdk_abi": ">=1.3,<2",
     "rknn_runtime": "==2.3.2"
   },
@@ -111,7 +111,7 @@
   "id": "retail-vision",
   "name": "Retail People Counting",
   "name_zh": "零售人流分析",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "image": "/appcenter/apps/retail-vision.png",
   "icon": {
     "path": "icon.png",
@@ -120,8 +120,8 @@
   "type": "self-hosted",
   "scene": "Retail",
   "scene_zh": "零售",
-  "description": "On-device retail passenger flow and customer behaviour analytics. Executes YOLOv8n on the RV1126B NPU for person detection, tracks trajectories across frames using spatial IoU association and velocity estimation, and aggregates key operational metrics including cumulative entry/exit counts, real-time store occupancy, and dwell duration indicators. Supports configurable directional tripwires and spatial counting zones, publishing tracking events to the OSD overlay.",
-  "description_zh": "基于设备端运行的零售客流与顾客行为分析应用。在 RV1126B NPU 上运行 YOLOv8n 目标检测模型，通过跨帧空间 IoU 关联与速度预测持续跟踪顾客轨迹，统计双向进出人次、店内实时在店人数与顾客驻足停留时长等指标。支持配置有向绊线与多边形统计区域，向 OSD 叠加层实时输出目标轨迹与客流事件。",
+  "description": "On-device retail passenger flow and customer behaviour analytics. Executes YOLOv8n on the RV1126B NPU for person detection, tracks trajectories across frames using spatial IoU association and velocity estimation, and reports cumulative entry/exit counts, the number of people in the counting zone, and who is browsing, stopping or may need help. Draw an entry/exit line and a counting zone in the settings. Without a zone the whole picture counts; without a line, people are counted as they appear in and leave the picture. Tracks and events are published to the OSD overlay. The app reports each person's position; walking paths and dwell hotspots are drawn from the accumulated positions by the system that receives the data, such as the heatmap dashboard for the heatmap.",
+  "description_zh": "基于设备端运行的零售客流与顾客行为分析应用。在 RV1126B NPU 上运行 YOLOv8n 目标检测模型，通过跨帧空间 IoU 关联与速度预测持续跟踪顾客轨迹，统计累计进出人次、统计区域内的实时人数，并区分浏览、驻足和可能需要帮助的顾客。可在设置中画进出计数线和统计区域：不画区域时统计整个画面，不画线时按人出现和离开画面计数。向 OSD 叠加层实时输出目标轨迹与客流事件。应用输出每个人的位置；行走路径和停留热区由接收数据的上位机累计位置后绘制，例如热力图看板可生成热力图。",
   "author": "Seeed reCamera Pro",
   "entry": "app.py",
   "capabilities": [
@@ -297,7 +297,7 @@
         "from": "events[kind=metrics].occupancy",
         "type": "integer",
         "event_kind": "metrics",
-        "description": "People currently in store"
+        "description": "People in the counting zone now (the whole picture without a zone)"
       },
       {
         "name": "metrics_browsing",
