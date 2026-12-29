@@ -12,7 +12,6 @@ import numpy as np
 from kit.app import App
 from kit.config import app_dir_of
 from kit.geometry import GeometryBuilder
-from kit.resources import ExternalNpuLease
 
 
 DEFAULT_PROMPT = "请用一句简短的中文描述这张图片，只描述清楚可见的内容。"
@@ -27,13 +26,6 @@ class SceneCaption(App):
     input_size = 448
 
     def prepare_runtime(self):
-        if os.environ.get("RECAMERA_NPU_MODE") != "legacy-direct":
-            raise RuntimeError("Scene Caption requires App Center's exclusive NPU allocation")
-        # One broker lease covers the vision stages and the language model.
-        self.decoder_lease = ExternalNpuLease()
-        if self.decoder_lease.backend != "broker":
-            raise RuntimeError("The firmware NPU broker is required")
-        self.decoder_lease.acquire(timeout=10)
         root = Path(app_dir_of(self))
         self.decoder = ct.CDLL(str(root / "lib/libcaption.so"))
         self.vision_dir = os.fsencode(root / "models")
@@ -53,7 +45,6 @@ class SceneCaption(App):
         )
         if status:
             raise RuntimeError(f"RKLLM initialization failed ({status})")
-        self.decoder_lease.ready()
 
     def run(self):
         updates = SimpleQueue()
@@ -76,8 +67,6 @@ class SceneCaption(App):
                 started = time.monotonic()
                 if last_finished is not None and started - last_finished < self.interval_seconds:
                     continue
-                if not self.decoder_lease.alive():
-                    raise RuntimeError("Lost the NPU broker lease")
                 # resize allocates the worker's image. No borrowed camera frame
                 # survives this iteration, even during a long generation.
                 prepared = self.pre(frame)
@@ -220,7 +209,4 @@ class SceneCaption(App):
             if status:
                 raise RuntimeError(f"RKLLM release failed ({status})")
             self.handle = None
-        if getattr(self, "decoder_lease", None):
-            self.decoder_lease.release()
-            self.decoder_lease = None
         super().finish()
