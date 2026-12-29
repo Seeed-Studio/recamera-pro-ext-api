@@ -186,6 +186,17 @@
             "outbound": {"$ref": "#/$defs/endpoints"}
           }
         },
+        "device_api": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "audio.play", "camera.settings.read", "camera.settings.write",
+              "camera.snapshot.read", "device.info.read", "events.read",
+              "gpio.read", "gpio.write", "recordings.read", "storage.read"
+            ]
+          }
+        },
         "devices": {"type": "array", "maxItems": 0}
       }
     },

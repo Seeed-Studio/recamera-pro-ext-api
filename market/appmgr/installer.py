@@ -33,7 +33,8 @@ from typing import Optional, Tuple
 
 from . import (capabilities as appcapabilities, config as appconfig,
                default_apps, durability, kitversion,
-               manifest as manifest_contract, paths, pythonenv, signing)
+               manifest as manifest_contract, paths, pythonenv,
+               shared_pool, signing)
 
 
 class InstallError(Exception):
@@ -892,6 +893,59 @@ def previous_release_info(app_id: str) -> dict:
     }
 
 
+def _deduplicate_content_artifacts(staging: str, manifest: dict) -> None:
+    """Deduplicate bundled v2 artifacts declared with ``share_scope: content``.
+
+    Runs inside :func:`prepare` before ``durability.seal_tree(staging)`` so the
+    sealed inventory records the final ``0o444`` hardlinked blob mode.
+    Cross-device (``EXDEV``) or unsupported-filesystem link errors gracefully
+    leave the regular extracted file in place without failing installation.
+    """
+    if (manifest_contract.manifest_version(manifest)
+            != manifest_contract.MANIFEST_VERSION):
+        return
+    app_id = manifest.get("id")
+    if not isinstance(app_id, str) or not paths.valid_app_id(app_id):
+        return
+    for artifact in manifest.get("artifacts") or ():
+        if not isinstance(artifact, dict):
+            continue
+        if (artifact.get("source") != "bundled"
+                or artifact.get("share_scope") != "content"):
+            continue
+        rel = artifact.get("mount") or artifact.get("file")
+        digest = artifact.get("sha256")
+        if not isinstance(rel, str) or not isinstance(digest, str):
+            continue
+        target = os.path.join(staging, rel)
+        if not os.path.isfile(target) or os.path.islink(target):
+            continue
+        ingested = shared_pool.ingest(
+            target,
+            digest,
+            owner_app_id=app_id,
+            kind=str(artifact.get("kind") or "artifact"),
+            filename=os.path.basename(rel),
+        )
+        blob_path = ingested["path"]
+        tmp_link = os.path.join(
+            os.path.dirname(target),
+            f".pool-link-{secrets.token_hex(6)}",
+        )
+        try:
+            os.link(blob_path, tmp_link)
+            os.replace(tmp_link, target)
+            tmp_link = None
+        except OSError:
+            pass
+        finally:
+            if tmp_link and os.path.exists(tmp_link):
+                try:
+                    os.unlink(tmp_link)
+                except OSError:
+                    pass
+
+
 def prepare(pkg_path: str, signature: Optional[str] = None, *,
             allow_unsigned: bool = False) -> PreparedInstall:
     """Authenticate and build every fallible candidate without touching live code.
@@ -922,6 +976,7 @@ def prepare(pkg_path: str, signature: Optional[str] = None, *,
                     staging, manifest, info["release_lock"])
             except pythonenv.PythonEnvError as exc:
                 raise InstallError(f"cannot stage Python environment: {exc}") from exc
+        _deduplicate_content_artifacts(staging, manifest)
         info["preflight"] = _preflight_summary(
             info, allow_unsigned=allow_unsigned)
         result = PreparedInstall(

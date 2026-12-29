@@ -80,7 +80,7 @@ from . import (acousticslab, app_proxy, appdata_backup, assets, builtin,
                browser_overlay as appbrowseroverlay,
                capabilities as appcapabilities,
                config as appconfig,
-               coordinator as appcoordinator, gateway as resultgateway,
+               coordinator as appcoordinator, device_gateway, gateway as resultgateway,
                inference_auth, installer, kitversion, manifest as appmanifest, modelstore,
                memory_guard, memory_control, default_apps,
                mqtt as mqttcfg, operations as appoperations, paths,
@@ -2226,6 +2226,10 @@ def do_uninstall(app_id: str, *, purge_data: bool = False,
             installer.uninstall(app_id, purge_config=True)
         else:
             installer.uninstall(app_id)
+        try:
+            device_gateway.default_store().revoke(app_id)
+        except Exception:
+            pass
         try:
             shared_pool.release_owner(app_id)
         except Exception:
@@ -4779,6 +4783,8 @@ class _Handler(BaseHTTPRequestHandler):
             })
         elif isinstance(exc, app_proxy.AppProxyError):
             return self._send(exc.status, {"code": exc.code, "error": str(exc)})
+        elif isinstance(exc, device_gateway.DeviceGatewayError):
+            return self._send(exc.status, {"code": exc.code, "error": str(exc)})
         elif isinstance(exc, appdata_backup.AppDataBackupError):
             status = 413 if exc.code == "backup_too_large" else 400
             return self._send(status, {"code": exc.code, "error": str(exc)})
@@ -4990,7 +4996,52 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send(404, {"error": "not found"})
 
+    def _handle_device_gateway(self, method: str) -> bool:
+        parsed = urlparse(self.path)
+        raw_path = parsed.path.rstrip("/")
+        match = re.fullmatch(r"/api/app-center/v1/device-gateway/(.+)", raw_path)
+        if not match:
+            return False
+        try:
+            peer_is_loopback = ipaddress.ip_address(
+                self.client_address[0]).is_loopback
+        except ValueError:
+            peer_is_loopback = False
+        if not peer_is_loopback:
+            self._send(403, {
+                "code": "loopback_only",
+                "error": "device gateway is loopback only",
+            })
+            return True
+        route = match.group(1)
+        try:
+            body = b""
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            if length > 0:
+                if length > device_gateway.MAX_GATEWAY_REQUEST_BYTES:
+                    self._send(413, {
+                        "code": "request_too_large",
+                        "error": "gateway request exceeds size limit",
+                    })
+                    return True
+                body = self._read_raw_body(device_gateway.MAX_GATEWAY_REQUEST_BYTES)
+            status, content_type, payload = device_gateway.dispatch(
+                method,
+                route,
+                authorization=self.headers.get("Authorization"),
+                query=parsed.query,
+                body=body,
+                content_type=self.headers.get("Content-Type", ""),
+            )
+            self._send_bytes(status, payload, content_type, cache="no-store")
+            return True
+        except Exception as exc:
+            self._v1_error(exc)
+            return True
+
     def do_GET(self):
+        if self._handle_device_gateway("GET"):
+            return
         if self._handle_app_proxy("GET"):
             return
         parsed = urlparse(self.path)
@@ -5340,6 +5391,8 @@ class _Handler(BaseHTTPRequestHandler):
         return bytes(buf)
 
     def do_POST(self):
+        if self._handle_device_gateway("POST"):
+            return
         if self._handle_app_proxy("POST"):
             return
         if not self._guard_mutation_origin():
@@ -5645,6 +5698,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(500, {"error": repr(e)})
 
     def do_PUT(self):
+        if self._handle_device_gateway("PUT"):
+            return
         if self._handle_app_proxy("PUT"):
             return
         if not self._guard_mutation_origin():

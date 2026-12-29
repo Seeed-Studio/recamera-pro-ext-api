@@ -99,6 +99,8 @@ SUPPORTED_PLATFORM_FEATURES: tuple[str, ...] = (
     "app.appdata_backup.v1",
     "app.storage_usage.v1",
     "pool.shared_assets.v1",
+    "pool.content_dedup.v1",
+    "permissions.device_api.v1",
     "ui.overlay.v1",
     "render.override.v1",
     "record_trigger.v1",
@@ -127,6 +129,11 @@ _CONFIG_APPLY = frozenset(("live", "restart", "reschedule"))
 _SDK_PERMISSIONS = frozenset((
     "audio.read", "codec.decode", "frame.read", "gpio.read", "gpio.write",
     "npu.infer", "probe.read", "result.publish", "rga.use",
+))
+_DEVICE_API_PERMISSIONS = frozenset((
+    "device.info.read", "camera.snapshot.read", "camera.settings.read",
+    "camera.settings.write", "storage.read", "recordings.read",
+    "events.read", "gpio.read", "gpio.write", "audio.play",
 ))
 _RESOURCE_NAMES = frozenset((
     "audio.capture", "camera.frames", "codec.decode", "npu.rknn",
@@ -1700,7 +1707,7 @@ def _validate_resources(value: Any, config_keys: dict[str, str]) -> set[str]:
 
 def _validate_permissions(value: Any) -> set[str]:
     obj = _expect_object(value, "permissions")
-    _closed(obj, frozenset(("sdk", "filesystem", "network", "devices")), "permissions")
+    _closed(obj, frozenset(("sdk", "filesystem", "network", "devices", "device_api")), "permissions")
     _required(obj, frozenset(("sdk", "filesystem", "network")), "permissions")
     sdk = _expect_list(obj["sdk"], "permissions.sdk")
     if len(set(sdk)) != len(sdk):
@@ -1708,6 +1715,13 @@ def _validate_permissions(value: Any) -> set[str]:
     for index, permission in enumerate(sdk):
         if permission not in _SDK_PERMISSIONS:
             _fail(f"permissions.sdk[{index}]", "unknown SDK permission")
+    if "device_api" in obj:
+        device_api = _expect_list(obj["device_api"], "permissions.device_api")
+        if len(set(device_api)) != len(device_api):
+            _fail("permissions.device_api", "must not contain duplicates")
+        for index, scope in enumerate(device_api):
+            if scope not in _DEVICE_API_PERMISSIONS:
+                _fail(f"permissions.device_api[{index}]", "unknown device_api permission")
     fs = _expect_object(obj["filesystem"], "permissions.filesystem")
     _closed(fs, frozenset(("read", "write")), "permissions.filesystem")
     _required(fs, frozenset(("read", "write")), "permissions.filesystem")
