@@ -9,10 +9,12 @@ import json
 import os
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import Mock
 
 import pytest
@@ -352,6 +354,138 @@ def test_network_and_certificate_failures_cleanup(monkeypatch, tmp_path, error, 
         app_entry(), tmp_path / "package", tmp_path / "signature"))
     assert response.closed
     assert list(tmp_path.iterdir()) == []
+
+
+VALIDITY = {
+    "valid": ("20200101000000Z", "20900101000000Z"),
+    "not yet valid": ("20900101000000Z", "20910101000000Z"),
+    "expired": ("20200101000000Z", "20210101000000Z"),
+}
+
+
+def make_certificate(directory, validity, host="localhost"):
+    """Create a self-signed certificate with explicit dates."""
+    start, end = VALIDITY[validity]
+    config, key, request, cert = (directory / name for name in (
+        "ca.cnf", "key.pem", "request.pem", "cert.pem"))
+    (directory / "index.txt").touch()
+    config.write_text(f"""
+[ca]
+default_ca = test
+[test]
+database = {directory}/index.txt
+new_certs_dir = {directory}
+rand_serial = yes
+default_md = sha256
+policy = policy
+x509_extensions = extensions
+[policy]
+commonName = supplied
+[extensions]
+subjectAltName = DNS:{host}
+[req]
+distinguished_name = name
+[name]
+""")
+    for command in (
+            ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={host}",
+             "-keyout", key, "-out", request],
+            ["ca", "-batch", "-notext", "-selfsign", "-keyfile", key, "-in", request,
+             "-out", cert, "-startdate", start, "-enddate", end]):
+        subprocess.run(["openssl", command[0], "-config", config, *command[1:]],
+                       check=True, capture_output=True, timeout=30)
+    return cert, key
+
+
+@pytest.fixture
+def tls_store(monkeypatch, tmp_path):
+    """Serve the store over real TLS, keeping the production verification code."""
+    servers = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = (b"abc" if self.path.startswith("/packages/")
+                    else json.dumps({"schema": 1, "apps": [app_entry()]}).encode())
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    class Server(HTTPServer):
+        def handle_error(self, *_args):  # Rejected handshakes are expected.
+            pass
+
+    def start(validity, *, host="localhost", trusted=True):
+        directory = tmp_path / "tls"
+        directory.mkdir()
+        cert, key = make_certificate(directory, validity, host)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server = Server(("127.0.0.1", 0), Handler)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02},
+                         daemon=True).start()
+        servers.append(server)
+        # create_default_context() reads its trusted roots from here.
+        monkeypatch.setenv("SSL_CERT_FILE", str(cert if trusted else directory / "none.pem"))
+        monkeypatch.setenv("SSL_CERT_DIR", str(directory / "none"))
+        root = f"https://localhost:{server.server_port}/"
+        monkeypatch.setattr(store, "STORE_ROOT", root)
+        monkeypatch.setattr(store, "CATALOG_URL", root + "catalog.json")
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+def tls_download(tmp_path):
+    output = tmp_path / "output"
+    output.mkdir()
+    try:
+        return store.download_package(app_entry(), output / "package", output / "signature")
+    except store.StoreDownloadError:
+        assert list(output.iterdir()) == []
+        raise
+
+
+def test_store_works_over_tls_when_the_certificate_is_valid(tls_store, tmp_path):
+    tls_store("valid")
+    assert store.fetch_catalog()["apps"][0]["id"] == "demo"
+    assert tls_download(tmp_path)["size"] == 3
+
+
+@pytest.mark.parametrize("validity", ["not yet valid", "expired"])
+def test_certificate_dates_have_their_own_error(tls_store, tmp_path, validity):
+    tls_store(validity)
+    assert_error("storeCertificateTimeInvalid", store.fetch_catalog)
+    assert_error("storeCertificateTimeInvalid", lambda: tls_download(tmp_path))
+
+
+@pytest.mark.parametrize("options", [
+    {"validity": "valid", "trusted": False},
+    {"validity": "valid", "host": "other.example"},
+    # A clock hint must not hide that the certificate is not trusted at all.
+    {"validity": "expired", "trusted": False},
+    {"validity": "expired", "host": "other.example"},
+])
+def test_other_certificate_failures_keep_the_connection_error(tls_store, tmp_path, options):
+    tls_store(**options)
+    assert_error("storeCatalogFetchFailed", store.fetch_catalog)
+    assert_error("storePackageFetchFailed", lambda: tls_download(tmp_path))
+
+
+def test_refused_connection_keeps_the_connection_error(monkeypatch, tmp_path):
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        root = f"https://127.0.0.1:{unused.getsockname()[1]}/"
+        monkeypatch.setattr(store, "STORE_ROOT", root)
+        monkeypatch.setattr(store, "CATALOG_URL", root + "catalog.json")
+        assert_error("storeCatalogFetchFailed", store.fetch_catalog)
+        assert_error("storePackageFetchFailed", lambda: tls_download(tmp_path))
 
 
 def test_http_redirect_is_refused_and_error_response_closed(monkeypatch, tmp_path):
