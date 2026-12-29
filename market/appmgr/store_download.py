@@ -45,6 +45,8 @@ _FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}\Z")
 _PACKAGE_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.tar\.gz\Z")
 _IMAGE_FILE = re.compile(r"[a-z0-9][a-z0-9_-]*\.(?:png|jpe?g|webp)\Z", re.I)
 Cancelled = Optional[Callable[[], bool]]
+# OpenSSL X509_V_ERR_CERT_NOT_YET_VALID and X509_V_ERR_CERT_HAS_EXPIRED.
+_CERTIFICATE_TIME_ERRORS = (9, 10)
 
 
 class StoreDownloadError(ValueError):
@@ -258,6 +260,12 @@ def _network_call(action, *, cancelled, deadline, error_code):
         _check_active(cancelled, deadline)
         if isinstance(exc.reason, (TimeoutError, socket.timeout)):
             raise StoreDownloadError("storeDownloadTimeout", "store connection timed out") from exc
+        if (isinstance(exc.reason, ssl.SSLCertVerificationError)
+                and getattr(exc.reason, "verify_code", None) in _CERTIFICATE_TIME_ERRORS):
+            raise StoreDownloadError(
+                "storeCertificateTimeInvalid",
+                "the store certificate is not valid at the device's current time; "
+                "check the device date and time") from exc
         raise StoreDownloadError(error_code, "cannot connect securely to the application store") from exc
     except (OSError, ValueError) as exc:
         _check_active(cancelled, deadline)

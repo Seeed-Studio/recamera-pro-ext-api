@@ -333,6 +333,11 @@ def test_store_http_endpoints_and_same_origin_guard(layout, app, monkeypatch):
         assert request("POST", f"tasks/{task_id}/install", {})[0] == 400
         assert request("DELETE", "tasks/" + task_id)[1]["task"]["status"] == "cancelled"
         assert request("GET", "tasks/" + "f" * 32)[0] == 404
+        def fetch_failed():
+            raise store_download.StoreDownloadError("storeCertificateTimeInvalid", "check the clock")
+        monkeypatch.setattr(store_download, "fetch_catalog", fetch_failed)
+        status, failure = request("GET", "catalog")
+        assert (status, failure["code"]) == (502, "storeCertificateTimeInvalid")
     finally:
         httpd.shutdown()
         httpd.server_close()
