@@ -75,6 +75,11 @@ sign = _load("publish_sign", os.path.join(_HERE, "sign.py"))
 OSS_BASE = "oss://sensecraft-statics/solution-app/recamera_pro"
 CDN_BASE = "https://sensecraft-statics.seeed.cc/solution-app/recamera_pro"
 CATALOG_URL = CDN_BASE + "/catalog.json"
+CATALOG_OSS = OSS_BASE + "/catalog.json"
+# Not application/json: OSS and the CDN may gzip that type, and a node can hand
+# its gzip copy to a device that asked for identity. Devices refuse encoded
+# catalogs, so the store would not open. This type is never compressed.
+CATALOG_TYPE = "application/octet-stream"
 PACKAGES_BASE = CDN_BASE + "/packages/"
 ICONS_BASE = CDN_BASE + "/icons/"
 DEFAULT_DIST = os.path.join(_HERE, "dist")
@@ -117,6 +122,18 @@ def ossutil(*args: str) -> None:
     if p.returncode != 0:
         tail = p.stdout.decode("utf-8", "replace").strip().splitlines()[-3:]
         raise PublishError(f"ossutil {args[0]} failed: {' | '.join(tail)}")
+
+
+def catalog_type_args() -> list:
+    """The `ossutil cp` option that sets CATALOG_TYPE; 1.x and 2.x differ."""
+    try:
+        out = subprocess.run(["ossutil", "version"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+    except FileNotFoundError:   # a dry run does not need ossutil
+        out = b""
+    if out.decode("utf-8", "replace").strip().startswith("2."):
+        return ["--content-type", CATALOG_TYPE]
+    return ["--meta", f"Content-Type:{CATALOG_TYPE}"]
 
 
 # --------------------------------------------------------------------------- staging
@@ -410,7 +427,8 @@ def upload_verified(local: str, oss_url: str) -> None:
         # retry can resume, but a conflicting orphan never reaches the catalog.
         ossutil("cp", local, oss_url)
     else:
-        ossutil("cp", "-f", local, oss_url)
+        type_args = catalog_type_args() if oss_url == CATALOG_OSS else []
+        ossutil("cp", "-f", *type_args, local, oss_url)
     fd, tmp = tempfile.mkstemp()
     os.close(fd)
     try:
@@ -561,12 +579,13 @@ def publish_catalog(cat: dict, entry: dict, staging: str, uploads: list, yes: bo
     with open(cat_path, "w") as f:
         json.dump(cat, f, indent=2, ensure_ascii=False)
         f.write("\n")
-    uploads.append((cat_path, f"{OSS_BASE}/catalog.json"))
+    uploads.append((cat_path, CATALOG_OSS))
     log("\n[6] upload plan (in order; catalog.json last)")
     for local, url in uploads:
         log(f"  {os.path.relpath(local, staging):48s} -> {url}  "
             f"({os.path.getsize(local)} B, sha256 {sha256_file(local)[:16]}…)")
-    rollback = f"ossutil cp -f {staging}/catalog.prev.json {OSS_BASE}/catalog.json"
+    rollback = " ".join(["ossutil cp -f", *catalog_type_args(),
+                         f"{staging}/catalog.prev.json", CATALOG_OSS])
     log(f"  rollback: {rollback}")
 
     if not yes:

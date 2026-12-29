@@ -87,7 +87,13 @@ echo
 echo "catalog  catalog.json  ($(sha256 "$CATALOG"))"
 echo "  -> $OSS_BASE/catalog.json"
 if [ "$DO_IT" = 1 ]; then
-    ossutil cp -f "$CATALOG" "$OSS_BASE/catalog.json" >/dev/null
+    # Not application/json: OSS and the CDN may gzip that type, and devices
+    # refuse an encoded catalog. ossutil 1.x and 2.x name the option differently.
+    case "$(ossutil version 2>/dev/null </dev/null)" in
+        2.*) set -- --content-type application/octet-stream ;;
+        *)   set -- --meta Content-Type:application/octet-stream ;;
+    esac
+    ossutil cp -f "$@" "$CATALOG" "$OSS_BASE/catalog.json" >/dev/null
     verify_back "$CATALOG" "$OSS_BASE/catalog.json"
 fi
 

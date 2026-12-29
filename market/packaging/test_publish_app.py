@@ -390,6 +390,67 @@ def test_yes_uploads_in_order_and_verifies(env, monkeypatch):
                        f"{pa.OSS_BASE}/catalog.json"]
 
 
+# Records each upload and answers `version` like the real 1.x / 2.x tools.
+_FAKE_OSSUTIL = """#!/bin/sh
+if [ "$1" = version ]; then echo "$FAKE_OSSUTIL_VERSION"; exit 0; fi
+for a in "$@"; do src="$dst"; dst="$a"; done
+case "$dst" in
+    oss://*) echo "$*" >> "$FAKE_OSSUTIL_DIR/uploads"
+             cp "$src" "$FAKE_OSSUTIL_DIR/$(basename "$dst")" ;;
+    *) cp "$FAKE_OSSUTIL_DIR/$(basename "$src")" "$dst" ;;
+esac
+"""
+
+TYPE_ARGS = [("2.1.1", "--content-type application/octet-stream"),
+             ("Error: unknown command", "--meta Content-Type:application/octet-stream")]
+
+
+@pytest.fixture
+def fake_ossutil_cli(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "ossutil").write_text(_FAKE_OSSUTIL)
+    (bin_dir / "ossutil").chmod(0o755)
+    store = tmp_path / "oss"
+    store.mkdir()
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_OSSUTIL_DIR", str(store))
+    return lambda: (store / "uploads").read_text().splitlines()
+
+
+@pytest.mark.parametrize("version, option", TYPE_ARGS)
+def test_only_the_catalog_gets_an_uncompressed_type(
+        env, monkeypatch, capsys, fake_ossutil_cli, version, option):
+    monkeypatch.setenv("FAKE_OSSUTIL_VERSION", version)
+    monkeypatch.setattr(pa, "wait_cdn", lambda entry: True)
+    pkg = env["make_pkg"]("gamma", "0.1.0", env["out"])
+    rc, staging = env["run"](pkg, "--sign", "--yes")
+    assert rc == 0
+    *others, catalog = fake_ossutil_cli()
+    assert catalog == f"cp -f {option} {staging}/catalog.json {pa.OSS_BASE}/catalog.json"
+    assert len(others) == 2 and not any("octet-stream" in line for line in others)
+    assert (f"ossutil cp -f {option} {staging}/catalog.prev.json {pa.OSS_BASE}/catalog.json"
+            in capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("version, option", TYPE_ARGS)
+def test_publish_oss_sh_sets_the_catalog_type(
+        tmp_path, monkeypatch, fake_ossutil_cli, version, option):
+    monkeypatch.setenv("FAKE_OSSUTIL_VERSION", version)
+    script = tmp_path / "market" / "packaging" / "publish_oss.sh"
+    (script.parent / "dist").mkdir(parents=True)
+    shutil.copy(os.path.join(_HERE, "publish_oss.sh"), script)
+    (script.parent / "dist" / "alpha-1.0.0-arm64.tar.gz").write_bytes(b"pkg")
+    catalog = script.parent.parent / "catalog" / "catalog.json"
+    catalog.parent.mkdir()
+    catalog.write_text("{}")
+    subprocess.run(["sh", str(script), "--yes"], check=True)
+    package_line, catalog_line = fake_ossutil_cli()
+    assert "octet-stream" not in package_line
+    assert catalog_line.startswith(f"cp -f {option} ")
+    assert catalog_line.endswith(f" {pa.OSS_BASE}/catalog.json")
+
+
 def test_yes_stops_before_catalog_on_verify_failure(env, monkeypatch):
     uploaded = []
 
