@@ -280,6 +280,14 @@ def appdata_dir(app_id: str) -> str:
     return os.path.join(APPDATA_DIR, app_id)
 
 
+def shared_pool_dir() -> str:
+    """Content-addressed shared asset pool (wheels & models)."""
+    return os.environ.get(
+        "APPMGR_POOL_DIR",
+        os.path.join(os.path.dirname(APPS_DIR.rstrip("/")), "pool"),
+    )
+
+
 def icon_file(app_id: str):
     """Absolute path of the app's bundled icon, or None if it ships none.
 

@@ -76,7 +76,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 from . import workflow_models, workflow_download, workflow_start
 
-from . import (acousticslab, app_proxy, assets, builtin, browser_overlay as appbrowseroverlay,
+from . import (acousticslab, app_proxy, appdata_backup, assets, builtin,
+               browser_overlay as appbrowseroverlay,
                capabilities as appcapabilities,
                config as appconfig,
                coordinator as appcoordinator, gateway as resultgateway,
@@ -85,7 +86,7 @@ from . import (acousticslab, app_proxy, assets, builtin, browser_overlay as appb
                mqtt as mqttcfg, operations as appoperations, paths,
                recording as apprecording, recording_migration,
                result_hub as canonical_results,
-               resources as appresources, state, supervisor,
+               resources as appresources, shared_pool, state, supervisor,
                signing as appsigning, trust as apptrust,
                store_download, store_tasks,
                uploads as appuploads, visualization as appvisualization,
@@ -111,6 +112,7 @@ _reconcile_stop = None
 _reconcile_thread = None
 _service_stopping = False
 _memory_controller = None
+_log_stream_semaphore = threading.BoundedSemaphore(8)
 
 
 def add_result_observer(callback):
@@ -2224,6 +2226,10 @@ def do_uninstall(app_id: str, *, purge_data: bool = False,
             installer.uninstall(app_id, purge_config=True)
         else:
             installer.uninstall(app_id)
+        try:
+            shared_pool.release_owner(app_id)
+        except Exception:
+            pass
         state.remove_app(app_id)
         try:
             _reset_browser_overlay(app_id, reason="uninstall")
@@ -3437,6 +3443,62 @@ UNSIGNED_WARNING_MESSAGE = (
     "code runs with root privileges. Installation leaves the application "
     "stopped; starting it requires a separate explicit action."
 )
+
+
+def do_v1_storage(app_id: str | None = None) -> dict:
+    """Return disk usage breakdown for one app or all installed apps."""
+    if app_id is not None:
+        if _is_firmware_system_app(app_id):
+            return {
+                "app_id": app_id,
+                "app_bytes": 0,
+                "prev_bytes": 0,
+                "venv_bytes": 0,
+                "appdata_bytes": 0,
+                "total_bytes": 0,
+            }
+        _require_installed(app_id)
+        return appdata_backup.app_storage_usage(app_id)
+    app_ids = []
+    try:
+        for name in sorted(os.listdir(paths.APPS_DIR)):
+            if paths.valid_app_id(name) and os.path.isdir(paths.app_dir(name)):
+                app_ids.append(name)
+    except OSError:
+        pass
+    return appdata_backup.all_storage_usage(app_ids, pool_stats=shared_pool.stats())
+
+
+def do_v1_appdata_export(app_id: str) -> bytes:
+    if _is_firmware_system_app(app_id):
+        raise ValueError("a firmware system application does not support appdata export")
+    _require_installed(app_id)
+    return appdata_backup.export_appdata_archive(app_id)
+
+
+def do_v1_appdata_import(app_id: str, archive_bytes: bytes) -> dict:
+    if _is_firmware_system_app(app_id):
+        raise ValueError("a firmware system application does not support appdata import")
+    _require_installed(app_id)
+    with busy_gate(wait_timeout=paths.V1_OPERATION_BUSY_TIMEOUT_SEC):
+        _require_installed(app_id)
+        result = appdata_backup.import_appdata_archive(app_id, archive_bytes)
+        _audit("v1_appdata_import", id=app_id, file_count=result.get("file_count"),
+               payload_bytes=result.get("payload_bytes"))
+        _operation_manager().events.publish("app", app_id=app_id, action="appdata_imported")
+        return result
+
+
+def do_v1_pool_stats() -> dict:
+    return shared_pool.stats()
+
+
+def do_v1_pool_gc() -> dict:
+    with busy_gate(wait_timeout=paths.V1_OPERATION_BUSY_TIMEOUT_SEC):
+        result = shared_pool.gc()
+        _audit("v1_pool_gc", removed_blobs=result.get("removed_blobs"),
+               reclaimed_bytes=result.get("reclaimed_bytes"))
+        return result
 
 
 def do_v1_capabilities() -> dict:
@@ -4717,6 +4779,11 @@ class _Handler(BaseHTTPRequestHandler):
             })
         elif isinstance(exc, app_proxy.AppProxyError):
             return self._send(exc.status, {"code": exc.code, "error": str(exc)})
+        elif isinstance(exc, appdata_backup.AppDataBackupError):
+            status = 413 if exc.code == "backup_too_large" else 400
+            return self._send(status, {"code": exc.code, "error": str(exc)})
+        elif isinstance(exc, shared_pool.SharedPoolError):
+            return self._send(400, {"code": "shared_pool_error", "error": str(exc)})
         elif isinstance(exc, (installer.FirmwareInstallError,
                               installer.CompatibilityInstallError)):
             return self._send(400, {"code": exc.code, "error": str(exc), **exc.details})
@@ -4746,6 +4813,79 @@ class _Handler(BaseHTTPRequestHandler):
             "error": str(exc) if code < 500 else "%s: %s" %
             (type(exc).__name__, exc),
         })
+
+    def _send_log_stream(self, app_id: str, tail: int = 200) -> None:
+        if not _log_stream_semaphore.acquire(blocking=False):
+            return self._send(503, {"code": "log_stream_limit", "error": "too many active log streams"})
+        try:
+            initial = do_v1_logs(app_id, tail=tail)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            snap = json.dumps({"id": app_id, "lines": initial.get("lines") or []},
+                              separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            self.wfile.write(b"event: snapshot\ndata: " + snap + b"\n\n")
+            self.wfile.flush()
+
+            log_path = os.path.join(paths.logdir(app_id), "app.log")
+            file_id = None
+            offset = 0
+            try:
+                st = os.stat(log_path)
+                file_id = (st.st_dev, st.st_ino)
+                offset = st.st_size
+            except OSError:
+                pass
+            partial = b""
+            last_beat = time.monotonic()
+            while not _service_stopping:
+                time.sleep(0.35)
+                new_lines: list[str] = []
+                try:
+                    st = os.stat(log_path)
+                    cur_id = (st.st_dev, st.st_ino)
+                    if cur_id != file_id or st.st_size < offset:
+                        file_id = cur_id
+                        offset = 0
+                        partial = b""
+                    if st.st_size > offset:
+                        read_len = min(st.st_size - offset, 64 * 1024)
+                        with open(log_path, "rb") as src:
+                            src.seek(offset)
+                            chunk = src.read(read_len)
+                        offset += len(chunk)
+                        if chunk:
+                            combined = partial + chunk
+                            parts = combined.splitlines(keepends=True)
+                            partial = b""
+                            for raw_line in parts:
+                                if raw_line.endswith((b"\n", b"\r")):
+                                    new_lines.append(
+                                        raw_line.rstrip(b"\r\n").decode("utf-8", "replace")
+                                    )
+                                else:
+                                    partial = raw_line
+                except OSError:
+                    pass
+
+                if new_lines:
+                    payload = json.dumps({"id": app_id, "lines": new_lines},
+                                         separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                    self.wfile.write(b"event: append\ndata: " + payload + b"\n\n")
+                    self.wfile.flush()
+                    last_beat = time.monotonic()
+                elif time.monotonic() - last_beat >= 15.0:
+                    self.wfile.write(b": heartbeat\n\n")
+                    self.wfile.flush()
+                    last_beat = time.monotonic()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.close_connection = True
+            _log_stream_semaphore.release()
 
     def _send_events(self) -> None:
         manager = _operation_manager()
@@ -4913,6 +5053,16 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(200, do_v1_policy())
         if path == "/api/app-center/v1/capabilities":
             return self._send(200, do_v1_capabilities())
+        if path == "/api/app-center/v1/storage":
+            try:
+                return self._send(200, do_v1_storage())
+            except Exception as exc:
+                return self._v1_error(exc)
+        if path == "/api/app-center/v1/pool":
+            try:
+                return self._send(200, do_v1_pool_stats())
+            except Exception as exc:
+                return self._v1_error(exc)
         if path == "/api/app-center/v1/store/catalog":
             try:
                 return self._send(200, store_download.fetch_catalog())
@@ -5049,8 +5199,35 @@ class _Handler(BaseHTTPRequestHandler):
                     webui_match.group(1), self.headers.get("Host")))
             except Exception as exc:
                 return self._v1_error(exc)
+        log_stream_match = re.fullmatch(
+            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/logs/stream",
+            path)
+        if log_stream_match:
+            try:
+                tail = (parse_qs(parsed.query).get("tail") or [200])[0]
+                return self._send_log_stream(log_stream_match.group(1), tail=tail)
+            except Exception as exc:
+                return self._v1_error(exc)
+        appdata_export_match = re.fullmatch(
+            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/appdata/export",
+            path)
+        if appdata_export_match:
+            try:
+                app_id = appdata_export_match.group(1)
+                archive = do_v1_appdata_export(app_id)
+                return self._send_bytes(
+                    200,
+                    archive,
+                    "application/gzip",
+                    cache="no-store",
+                    headers={
+                        "Content-Disposition": f'attachment; filename="{app_id}-appdata.tar.gz"'
+                    },
+                )
+            except Exception as exc:
+                return self._v1_error(exc)
         match = re.fullmatch(
-            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/(config|logs|diagnostics)",
+            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/(config|logs|diagnostics|storage)",
             path)
         if match:
             app_id, endpoint = match.groups()
@@ -5059,6 +5236,8 @@ class _Handler(BaseHTTPRequestHandler):
                     if not _is_firmware_system_app(app_id):
                         _require_installed(app_id)
                     return self._send(200, do_get_config(app_id))
+                if endpoint == "storage":
+                    return self._send(200, do_v1_storage(app_id))
                 tail = (parse_qs(parsed.query).get("tail") or [200])[0]
                 if endpoint == "diagnostics":
                     return self._send(200, do_v1_diagnostics(app_id, tail=tail))
@@ -5166,6 +5345,24 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._guard_mutation_origin():
             return
         path = urlparse(self.path).path.rstrip("/")
+        if path == "/api/app-center/v1/pool/gc":
+            try:
+                if int(self.headers.get("Content-Length", 0) or 0):
+                    self._body_json_v1()
+                return self._send(200, do_v1_pool_gc())
+            except Exception as exc:
+                return self._v1_error(exc)
+        appdata_import_match = re.fullmatch(
+            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/appdata/import",
+            path)
+        if appdata_import_match:
+            try:
+                app_id = appdata_import_match.group(1)
+                data = self._read_raw_body(appdata_backup.MAX_BACKUP_ARCHIVE_BYTES)
+                return self._send(200, do_v1_appdata_import(app_id, data))
+            except Exception as exc:
+                self.close_connection = True
+                return self._v1_error(exc)
         action_match = re.fullmatch(
             r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/actions/([a-z][a-z0-9_-]{0,63})",
             path,
