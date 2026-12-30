@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#080e16" />
+    <title>16 Mic Array · Acoustic Camera</title>
+    <link rel="stylesheet" href="/app.css" />
+    <link rel="stylesheet" href="/fusion.css" />
+    <script defer src="/i18n.js"></script>
+    <script defer src="/fusion.js"></script>
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap bar">
+        <div class="brand">
+          <svg viewBox="0 0 40 40" aria-hidden="true">
+            <path d="M5 18v5m6-12v18m6-24v30m6-23v16m6-19v22m6-14v6" /></svg
+          ><strong>16 Mic Array</strong>
+          <h1>Acoustic Camera</h1>
+          <small>V0.4</small>
+        </div>
+        <div class="connection">
+          <span class="source">16 MIC &nbsp; / &nbsp; 96 kHz</span>
+          <div
+            class="languages"
+            role="group"
+            data-label="language"
+            aria-label="Language"
+          >
+            <button
+              type="button"
+              data-lang="en"
+              lang="en"
+              aria-pressed="true"
+              aria-label="English"
+            >
+              EN
+            </button>
+            <button
+              type="button"
+              data-lang="zh-CN"
+              lang="zh-CN"
+              aria-pressed="false"
+              aria-label="简体中文"
+            >
+              中文
+            </button>
+          </div>
+          <b id="live" data-i18n="connecting">Connecting</b
+          ><button id="pause" aria-label="Pause" title="Pause">
+            <svg viewBox="0 0 20 20">
+              <path id="pauseIcon" d="M7 5v10M13 5v10" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </header>
+    <main class="wrap">
+      <div id="notice" hidden role="status"></div>
+      <div class="layout">
+        <section class="field fusion" id="field">
+          <div class="heading">
+            <div class="tabs">
+              <button id="camera" aria-pressed="true" data-i18n="overlay">
+                Overlay</button
+              ><button id="acoustic" aria-pressed="false" data-i18n="acoustic">
+                Sound map
+              </button>
+            </div>
+            <span id="state">Waiting for audio</span>
+          </div>
+          <div class="plot" id="stage">
+            <video
+              id="video"
+              muted
+              playsinline
+              autoplay
+              disablepictureinpicture
+              disableremoteplayback
+            ></video>
+            <canvas id="jpeg" width="640" height="360"></canvas>
+            <div id="waiting" class="onlycam" data-i18n="waitingVideo">
+              Waiting for video
+            </div>
+            <canvas
+              id="map"
+              data-label="mapLabel"
+              aria-label="Azimuth and elevation heatmap"
+            ></canvas>
+            <div class="onlycam cameraBar">
+              <span id="resolution">reCamera Pro</span
+              ><button
+                id="expand"
+                data-label="expand"
+                title="Toggle large view"
+                aria-label="Toggle large view"
+              >
+                <svg viewBox="0 0 24 24">
+                  <path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6" />
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="legend">
+            <span id="span">−20</span><i></i><span>0 dB</span
+            ><em>MUSIC &nbsp;·&nbsp; 1.5 m</em>
+          </div>
+          <div class="onlycam display">
+            <label for="opacity" data-i18n="opacity">Heatmap opacity</label
+            ><input
+              type="range"
+              id="opacity"
+              min="0"
+              max="100"
+              value="75"
+            /><output id="alpha">75%</output>
+            <button id="tune" aria-expanded="false" data-i18n="align">
+              Alignment ▾
+            </button>
+          </div>
+          <div id="cal" class="onlycam" hidden>
+            <label
+              ><span data-i18n="source">Video source</span
+              ><select id="sourceMode">
+                <option value="auto" data-i18n="auto">Auto · 4K first</option>
+                <option value="sub" data-i18n="preview">Preview</option>
+              </select></label
+            >
+            <label
+              ><span data-i18n="fov">Horizontal FOV (°)</span
+              ><input type="number" id="hfov" min="40" max="155" value="108"
+            /></label>
+            <label
+              ><span data-i18n="yaw">Azimuth offset (°)</span
+              ><input type="number" id="yaw" min="-90" max="90" value="0"
+            /></label>
+            <label
+              ><span data-i18n="pitch">Elevation offset (°)</span
+              ><input type="number" id="pitch" min="-80" max="80" value="0"
+            /></label>
+            <label
+              ><span data-i18n="roll">Rotation (°)</span
+              ><input type="number" id="roll" min="-180" max="180" value="0"
+            /></label>
+            <label
+              ><span data-i18n="delay">Video delay (ms)</span
+              ><input
+                type="number"
+                id="delay"
+                min="0"
+                max="1500"
+                step="10"
+                value="120"
+            /></label>
+            <label
+              ><input type="checkbox" id="mirror" checked />
+              <span data-i18n="mirror">Mirror sound map</span></label
+            >
+            <button id="resetView" data-i18n="resetView">
+              Reset alignment
+            </button>
+          </div>
+          <div class="readings">
+            <div>
+              <span data-i18n="level">Peak level</span><br /><strong id="level"
+                >—</strong
+              ><small>dBFS</small>
+            </div>
+            <div>
+              <span data-i18n="frequency">Frequency</span><br /><strong
+                id="freq"
+                >—</strong
+              ><small>kHz</small>
+            </div>
+            <div>
+              <span data-i18n="azimuth">Azimuth</span><br /><strong id="az"
+                >—</strong
+              ><small>°</small>
+            </div>
+            <div>
+              <span data-i18n="elevation">Elevation</span><br /><strong id="el"
+                >—</strong
+              ><small>°</small>
+            </div>
+          </div>
+        </section>
+        <div class="right">
+          <section class="spec">
+            <div class="heading">
+              <h2 data-i18n="spectrum">Live spectrum</h2>
+              <span
+                ><span data-i18n="rms">Band level</span>
+                <b id="rms">—</b> dBFS</span
+              >
+            </div>
+            <canvas
+              id="spectrum"
+              data-label="spectrumLabel"
+              aria-label="Spectrum from 0 to 40 kHz, level in dBFS"
+            ></canvas>
+          </section>
+          <section class="controls">
+            <div class="heading">
+              <h2 data-i18n="settings">Imaging settings</h2>
+              <button id="reset" data-i18n="reset">Reset defaults</button>
+            </div>
+            <fieldset id="tools" disabled>
+              <div class="pair">
+                <label for="low" data-i18n="band">Frequency band</label
+                ><output id="band">4.0 – 12.0 kHz</output>
+              </div>
+              <div class="rail dual">
+                <div id="track"></div>
+                <input
+                  type="range"
+                  id="low"
+                  data-label="low"
+                  aria-label="Lower frequency limit"
+                  min="500"
+                  max="40000"
+                  step="100"
+                  value="4000"
+                /><input
+                  type="range"
+                  id="high"
+                  data-label="high"
+                  aria-label="Upper frequency limit"
+                  min="500"
+                  max="40000"
+                  step="100"
+                  value="12000"
+                />
+              </div>
+              <div class="ends"><span>0.5</span><span>40 kHz</span></div>
+              <div class="presets">
+                <button data-band="4000,12000">4–12 kHz</button
+                ><button data-band="20000,40000">20–40 kHz</button
+                ><button data-band="36000,40000">36–40 kHz</button
+                ><button data-band="500,40000" data-i18n="full">
+                  Full band
+                </button>
+              </div>
+              <div class="pair">
+                <label for="threshold" data-i18n="trigger"
+                  >Trigger threshold</label
+                ><output id="thresholdV"></output>
+              </div>
+              <div class="rail">
+                <input
+                  type="range"
+                  id="threshold"
+                  min="-120"
+                  max="0"
+                  value="-100"
+                /><i id="rmsMark"></i>
+              </div>
+              <div class="pair">
+                <label for="gate"
+                  ><span data-i18n="contrast">Contrast threshold</span>
+                  <small id="actual"></small></label
+                ><output id="gateV"></output>
+              </div>
+              <div class="rail">
+                <input type="range" id="gate" min="0" max="20" value="5" /><i
+                  id="gateMark"
+                ></i>
+              </div>
+              <div class="pair noise">
+                <label for="denoise"
+                  ><span data-i18n="denoise">Background suppression</span>
+                  <small id="learn">Learns background for 2 s</small></label
+                ><input type="checkbox" role="switch" id="denoise" />
+              </div>
+            </fieldset>
+          </section>
+        </div>
+      </div>
+      <footer>
+        <strong>reCamera Pro</strong
+        ><span id="metrics">Waiting for device data</span>
+      </footer>
+    </main>
+  </body>
+</html>
