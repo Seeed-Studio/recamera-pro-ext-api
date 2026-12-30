@@ -31,6 +31,9 @@ from kit import config as kit_cfg
 from kit.app import App, run_app
 
 APP_ID = "acoustic-camera"
+# Rockchip INNO USB2 PHY OTG mode (reCamera Pro / RV1126B). Reboots reset it to
+# otg/device; the 16 Mic Array only enumerates in host mode.
+OTG_MODE_PATH = "/sys/devices/platform/21400000.usb2-phy/otg_mode"
 # Literal absolute interpreter (never a computed executable): the service needs
 # only system numpy + aiohttp, both present in the firmware site-packages.
 SERVICE_PY = "/usr/bin/python3"
@@ -69,8 +72,27 @@ class AcousticCameraApp(App):
     def prepare_runtime(self):
         if not self._service_main.is_file():
             raise RuntimeError(f"service entry missing: {self._service_main}")
+        self._ensure_usb_host()
         self._start_child()
         self._wait_ready()
+
+    def _ensure_usb_host(self):
+        """Force USB host before spawning the service (array needs ~8-10s to
+        enumerate afterwards; the service retries detection). Switching drops
+        the usb0 NCM link -- expected, the board uses Ethernet. Never fatal."""
+        try:
+            phy = Path(OTG_MODE_PATH)
+            current = phy.read_text().strip()
+            if current == "host":
+                self._emit("[acoustic-camera] otg_mode already host")
+                return
+            phy.write_text("host\n")
+            after = phy.read_text().strip()
+            self._emit(
+                f"[acoustic-camera] otg_mode {current!r} -> {after!r} "
+                "(USB host forced; usb0 NCM link drop is expected)")
+        except OSError as exc:
+            self._emit(f"[acoustic-camera] otg_mode switch skipped: {exc}")
 
     def run(self):
         while not self._stop_flag:
