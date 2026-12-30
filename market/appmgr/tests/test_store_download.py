@@ -558,3 +558,81 @@ def test_revalidation_blocks_mutated_package_urls(monkeypatch, tmp_path):
     assert_error("storePackageInvalid", lambda: store.download_package(
         app, tmp_path / "package", tmp_path / "signature"))
     opener.open.assert_not_called()
+
+
+def test_resumable_download_keeps_partial_on_network_drop_and_resumes_with_range(monkeypatch, tmp_path):
+    data = b"0123456789abcdef" * 4
+    app = app_entry(data)
+    resume = tmp_path / "partial.part"
+
+    # Attempt 1: drops connection halfway through -> partial bytes preserved
+    first_resp = Response([data[:24], OSError("connection reset")], url=app["package"]["url"],
+                          headers={"Content-Length": str(len(data))})
+    serve(monkeypatch, first_resp)
+    assert_error("storePackageFetchFailed", lambda: store.download_package(
+        app, tmp_path / "pkg1.tar.gz", tmp_path / "sig1", resume_path=resume))
+    assert resume.read_bytes() == data[:24]
+    assert not (tmp_path / "pkg1.tar.gz").exists()
+
+    # Attempt 2: sends Range: bytes=24-, receives 206 Partial Content, completes & verifies sha256
+    second_resp = Response(
+        [data[24:]], url=app["package"]["url"], status=206,
+        headers={"Content-Length": str(len(data) - 24),
+                 "Content-Range": f"bytes 24-{len(data) - 1}/{len(data)}"},
+    )
+    opener = serve(monkeypatch, second_resp)
+    progress = []
+    result = store.download_package(
+        app, tmp_path / "pkg2.tar.gz", tmp_path / "sig2",
+        resume_path=resume, on_progress=lambda l, t: progress.append((l, t)),
+    )
+    req = opener.open.call_args.args[0]
+    assert req.get_header("Range") == "bytes=24-"
+    assert result["sha256"] == hashlib.sha256(data).hexdigest()
+    assert (tmp_path / "pkg2.tar.gz").read_bytes() == data
+    assert not resume.exists()
+    assert progress[0] == (24, len(data)) and progress[-1] == (len(data), len(data))
+
+
+def test_resumable_download_falls_back_on_200_or_416_and_cleans_on_corrupt_or_cancel(monkeypatch, tmp_path):
+    data = b"hello-world-resumable-test"
+    app = app_entry(data)
+    resume = tmp_path / "partial.part"
+
+    # 416 Range Not Satisfiable -> discards stale partial and retries full 200
+    resume.write_bytes(b"stale")
+    err_416 = urllib.error.HTTPError(app["package"]["url"], 416, "Range Not Satisfiable", {}, None)
+    full_resp = Response([data], url=app["package"]["url"], status=200,
+                         headers={"Content-Length": str(len(data))})
+    opener = Mock()
+    opener.open.side_effect = [err_416, full_resp]
+    monkeypatch.setattr(store, "_make_opener", lambda: opener)
+    store.download_package(app, tmp_path / "pkg.tar.gz", tmp_path / "sig", resume_path=resume)
+    assert (tmp_path / "pkg.tar.gz").read_bytes() == data
+    assert opener.open.call_count == 2
+    assert not resume.exists()
+
+    # Corrupted prefix -> final sha256 mismatch -> deletes partial
+    resume.write_bytes(b"WRONG")
+    resp_206 = Response(
+        [data[5:]], url=app["package"]["url"], status=206,
+        headers={"Content-Length": str(len(data) - 5),
+                 "Content-Range": f"bytes 5-{len(data) - 1}/{len(data)}"},
+    )
+    serve(monkeypatch, resp_206)
+    assert_error("storePackageHashMismatch", lambda: store.download_package(
+        app, tmp_path / "pkg2.tar.gz", tmp_path / "sig2", resume_path=resume))
+    assert not resume.exists()
+
+    # Explicit cancel -> deletes partial immediately
+    cancel_flag = {"set": False}
+    def trigger_cancel():
+        cancel_flag["set"] = True
+    resp_cancel = Response([data[:4], data[4:]], url=app["package"]["url"],
+                           headers={"Content-Length": str(len(data))},
+                           before_read=trigger_cancel)
+    serve(monkeypatch, resp_cancel)
+    assert_error("store_cancelled", lambda: store.download_package(
+        app, tmp_path / "pkg3.tar.gz", tmp_path / "sig3",
+        resume_path=resume, cancelled=lambda: cancel_flag["set"]))
+    assert not resume.exists()

@@ -607,3 +607,76 @@ def test_other_app_downloads_and_queues_install_while_first_install_is_running(
     assert wait_task(manager, second_task["id"], ("succeeded",))["operation"]["status"] == "succeeded"
     assert execution_order == [(app["id"], "entered"), (app["id"], "finished"),
                                (second["id"], "entered"), (second["id"], "finished")]
+
+
+def test_transient_install_failure_reuses_verified_cache_and_cleans_on_success(layout, app, monkeypatch):
+    from appmgr import store_cache
+
+    downloads = []
+    real_download = store_download.download_package
+
+    def counting_download(candidate, package_path, signature_path, **kwargs):
+        downloads.append(candidate["id"])
+        return real_download(candidate, package_path, signature_path, **kwargs)
+
+    monkeypatch.setattr(store_download, "download_package", counting_download)
+
+    attempts = {"count": 0}
+    def flaky_install(package_path, signature, **kwargs):
+        attempts["count"] += 1
+        info = installer.inspect(package_path, signature, allow_unsigned=kwargs["allow_unsigned"])
+        server._assert_v1_preflight_binding(kwargs["expected_preflight"], info)
+        if attempts["count"] == 1:
+            raise installer.InstallError("transient venv failure")
+        return {"id": info["id"], "installed": True}
+
+    monkeypatch.setattr(server, "do_install", flaky_install)
+    manager = server._store_manager()
+
+    # 1st attempt: downloads once, install fails transiently -> verified cache retained
+    first = wait_task(manager, manager.create(body(app))["task"]["id"])
+    perms = first["inspection"]["preflight"]["permissions"]
+    manager.install(first["id"], {"permissions_confirmed": True, "permissions": perms})
+    failed = wait_task(manager, first["id"], ("failed",))
+    assert failed["error"]["code"] == "storeInstallFailed"
+    assert len(downloads) == 1
+    assert os.listdir(paths.uploads_dir()) == []
+    cached_pkg = Path(paths.store_cache_dir()) / "complete" / app["package"]["sha256"] / "package.tar.gz"
+    assert cached_pkg.is_file()
+
+    # 2nd attempt: cache hit skips network download, install succeeds -> cache reclaimed
+    second = wait_task(manager, manager.create(body(app))["task"]["id"])
+    assert len(downloads) == 1  # NO second download!
+    manager.install(second["id"], {"permissions_confirmed": True, "permissions": perms})
+    succeeded = wait_task(manager, second["id"], ("succeeded",))
+    assert succeeded["operation"]["status"] == "succeeded"
+    assert not cached_pkg.exists()
+
+    # Tampered cache entry is rejected and falls back to fresh download
+    cached_pkg.parent.mkdir(parents=True, exist_ok=True)
+    cached_pkg.write_bytes(b"corrupted" + app["payload"][9:])
+    third = wait_task(manager, manager.create(body(app))["task"]["id"])
+    assert len(downloads) == 2
+    assert third["status"] == "awaiting_confirmation"
+    manager.cancel(third["id"])
+    assert store_cache._collect_entries() == []
+
+
+def test_store_cache_enforces_ttl_and_lru_bounds(layout, monkeypatch):
+    from appmgr import store_cache
+
+    monkeypatch.setattr(paths, "STORE_CACHE_MAX_ENTRIES", 1)
+    monkeypatch.setattr(paths, "STORE_CACHE_TTL_SEC", 60)
+    a_bytes, b_bytes = b"pkg-a" * 10, b"pkg-b" * 10
+    a_sha, b_sha = hashlib.sha256(a_bytes).hexdigest(), hashlib.sha256(b_bytes).hexdigest()
+    a_src, b_src = layout / "a.tar.gz", layout / "b.tar.gz"
+    a_src.write_bytes(a_bytes)
+    b_src.write_bytes(b_bytes)
+    assert store_cache.store_complete(a_sha, str(a_src), app_id="a", version="1.0.0", filename="a.tar.gz", size=len(a_bytes))
+    assert store_cache.store_complete(b_sha, str(b_src), app_id="b", version="1.0.0", filename="b.tar.gz", size=len(b_bytes))
+    # Max 1 entry -> oldest (a) evicted, newest (b) kept
+    entries = store_cache._collect_entries()
+    assert [e["sha256"] for e in entries] == [b_sha]
+    # TTL expiry removes remaining entry
+    store_cache.gc(now=time.time() + 120)
+    assert store_cache._collect_entries() == []

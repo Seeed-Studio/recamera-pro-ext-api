@@ -45,9 +45,15 @@ _FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}\Z")
 # the ordinary local-Web staging and preflight contracts.
 _PACKAGE_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.tar\.gz\Z")
 _IMAGE_FILE = re.compile(r"[a-z0-9][a-z0-9_-]*\.(?:png|jpe?g|webp)\Z", re.I)
+_CONTENT_RANGE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+)\Z")
+_RESUMABLE_ERRORS = frozenset(("storePackageFetchFailed", "storeDownloadTimeout"))
 Cancelled = Optional[Callable[[], bool]]
 # OpenSSL X509_V_ERR_CERT_NOT_YET_VALID and X509_V_ERR_CERT_HAS_EXPIRED.
 _CERTIFICATE_TIME_ERRORS = (9, 10)
+
+
+class _RangeNotSatisfiable(Exception):
+    pass
 
 
 class StoreDownloadError(ValueError):
@@ -365,13 +371,16 @@ def _make_opener():
         urllib.request.HTTPSHandler(context=ssl.create_default_context()))
 
 
-def _network_call(action, *, cancelled, deadline, error_code):
+def _network_call(action, *, cancelled, deadline, error_code, allow_416=False):
     try:
         return action()
     except urllib.error.HTTPError as exc:
+        code = exc.code
         exc.close()
         _check_active(cancelled, deadline)
-        _fail(error_code, f"store returned HTTP {exc.code}")
+        if allow_416 and code == 416:
+            raise _RangeNotSatisfiable() from None
+        _fail(error_code, f"store returned HTTP {code}")
     except (TimeoutError, socket.timeout) as exc:
         _check_active(cancelled)
         raise StoreDownloadError("storeDownloadTimeout", "store connection timed out") from exc
@@ -392,21 +401,27 @@ def _network_call(action, *, cancelled, deadline, error_code):
 
 
 @contextmanager
-def _open_response(url, *, cancelled, deadline, error_code):
+def _open_response(url, *, cancelled, deadline, error_code, range_start=None):
     _check_active(cancelled, deadline)
-    request = urllib.request.Request(url, headers={
+    headers = {
         "Accept": "application/json" if url == CATALOG_URL else "application/octet-stream",
         "Accept-Encoding": "identity",
         "User-Agent": "reCamera-AppCenter/1",
-    }, method="GET")
+    }
+    if range_start is not None:
+        headers["Range"] = f"bytes={range_start}-"
+    request = urllib.request.Request(url, headers=headers, method="GET")
     opener = _make_opener()
     _check_active(cancelled, deadline)
     response = _network_call(lambda: opener.open(
         request, timeout=min(SOCKET_TIMEOUT_SEC, deadline - time.monotonic())),
-        cancelled=cancelled, deadline=deadline, error_code=error_code)
+        cancelled=cancelled, deadline=deadline, error_code=error_code,
+        allow_416=range_start is not None)
     try:
         _check_active(cancelled, deadline)
-        if response.getcode() != 200 or response.geturl() != url:
+        status = response.getcode()
+        allowed_statuses = (200, 206) if range_start is not None else (200,)
+        if status not in allowed_statuses or response.geturl() != url:
             _fail(error_code, "unexpected store response or redirect")
         if response.headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
             _fail(error_code, "encoded store responses are unsupported")
@@ -545,14 +560,168 @@ def _exclusive_output(path, created):
         os.fsync(output.fileno())
 
 
+def _unlink_quiet(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def _hash_prefix(path, length):
+    digest = hashlib.sha256()
+    remaining = length
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as stream:
+        while remaining > 0:
+            chunk = stream.read(min(CHUNK_BYTES, remaining))
+            if not chunk:
+                _fail("storePackageSizeMismatch", "partial file shorter than expected")
+            digest.update(chunk)
+            remaining -= len(chunk)
+    return digest
+
+
+def _validate_content_range(response, offset, total_size):
+    header = response.headers.get("Content-Range", "")
+    match = _CONTENT_RANGE.fullmatch(header.strip()) if isinstance(header, str) else None
+    if not match:
+        _fail("storePackageSizeMismatch", "missing or invalid Content-Range header")
+    start, end, total = (int(match.group(i)) for i in (1, 2, 3))
+    if start != offset or end != total_size - 1 or total != total_size:
+        _fail("storePackageSizeMismatch", "Content-Range does not match requested slice")
+
+
+def _move_or_copy(source, destination):
+    try:
+        os.replace(source, destination)
+        try:
+            os.chmod(destination, 0o600)
+        except OSError:
+            pass
+        return
+    except OSError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(destination, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out, open(source, "rb") as inp:
+            while True:
+                chunk = inp.read(CHUNK_BYTES)
+                if not chunk:
+                    break
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+    except BaseException:
+        _unlink_quiet(destination)
+        raise
+    _unlink_quiet(source)
+
+
+def _download_resumable(package, package_path, resume_path, *, limit, cancelled,
+                        deadline, on_progress):
+    total_size = package["size"]
+    existing = 0
+    if os.path.islink(resume_path):
+        _unlink_quiet(resume_path)
+    elif os.path.isfile(resume_path):
+        try:
+            size = os.path.getsize(resume_path)
+        except OSError:
+            size = 0
+        if 0 < size < total_size:
+            existing = size
+        elif size == total_size:
+            # Already fully downloaded in partial slot; verify hash before using.
+            if _hash_prefix(resume_path, total_size).hexdigest() == package["sha256"]:
+                if on_progress is not None:
+                    on_progress(total_size, total_size)
+                _move_or_copy(resume_path, package_path)
+                return
+            _unlink_quiet(resume_path)
+        else:
+            _unlink_quiet(resume_path)
+
+    loaded = existing
+    keep_partial = False
+    try:
+        attempt_range = existing if existing > 0 else None
+        for attempt in range(2):
+            try:
+                with _open_response(package["url"], cancelled=cancelled, deadline=deadline,
+                                    error_code="storePackageFetchFailed",
+                                    range_start=attempt_range) as response:
+                    status = response.getcode()
+                    if attempt_range is not None and status == 206:
+                        _validate_content_range(response, attempt_range, total_size)
+                        digest = _hash_prefix(resume_path, attempt_range)
+                        loaded = attempt_range
+                        remaining = total_size - attempt_range
+                        fd = os.open(resume_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                        output = os.fdopen(fd, "r+b")
+                        output.seek(attempt_range)
+                        output.truncate(attempt_range)
+                    else:
+                        # Server returned 200 (full body) or fresh transfer from byte 0.
+                        attempt_range = None
+                        digest = hashlib.sha256()
+                        loaded = 0
+                        remaining = total_size
+                        fd = os.open(
+                            resume_path,
+                            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                            0o600,
+                        )
+                        output = os.fdopen(fd, "wb")
+                    with output:
+                        if on_progress is not None:
+                            on_progress(loaded, total_size)
+                        try:
+                            for chunk in _response_chunks(
+                                    response, limit=limit, expected=remaining,
+                                    cancelled=cancelled, deadline=deadline,
+                                    error_code="storePackageSizeMismatch",
+                                    fetch_error="storePackageFetchFailed"):
+                                output.write(chunk)
+                                digest.update(chunk)
+                                loaded += len(chunk)
+                                if on_progress is not None:
+                                    on_progress(loaded, total_size)
+                        finally:
+                            try:
+                                output.flush()
+                                os.fsync(output.fileno())
+                            except OSError:
+                                pass
+                    if digest.hexdigest() != package["sha256"]:
+                        _fail("storePackageHashMismatch", "package digest does not match the catalog")
+                    _move_or_copy(resume_path, package_path)
+                    return
+            except _RangeNotSatisfiable:
+                _unlink_quiet(resume_path)
+                attempt_range = None
+                loaded = 0
+                if attempt == 1:
+                    _fail("storePackageFetchFailed", "store rejected range request")
+    except StoreDownloadError as exc:
+        if exc.code in _RESUMABLE_ERRORS and 0 < loaded < total_size:
+            keep_partial = True
+        raise
+    finally:
+        if not keep_partial:
+            _unlink_quiet(resume_path)
+
+
 def download_package(app, package_path, signature_path, *,
                      max_package_bytes=None, max_signature_bytes=MAX_SIGNATURE_BYTES,
-                     cancelled: Cancelled = None, on_progress=None):
+                     cancelled: Cancelled = None, on_progress=None, resume_path=None):
     """Write verified-size/hash package bytes and its mandatory detached signature.
 
     The caller owns and reserves the containing private staging directory. Both
     output paths must be absent; no user-supplied destination is accepted by the
-    HTTP API. Failed and cancelled transfers remove only files created here.
+    HTTP API. When ``resume_path`` is supplied, transient network/timeout
+    failures preserve partial bytes there for HTTP Range resumption on retry;
+    cancellations and integrity/size failures remove it immediately.
     """
     _check_active(cancelled)
     validated = _normalize_app(app, manifest.read_firmware_version())
@@ -572,24 +741,34 @@ def download_package(app, package_path, signature_path, *,
     deadline = time.monotonic() + DOWNLOAD_TIMEOUT_SEC
     created = []
     try:
-        with _exclusive_output(package_path, created) as output:
-            with _open_response(package["url"], cancelled=cancelled, deadline=deadline,
-                                error_code="storePackageFetchFailed") as response:
-                digest = hashlib.sha256()
-                loaded = 0
-                if on_progress is not None:
-                    on_progress(0, package["size"])
-                for chunk in _response_chunks(
-                        response, limit=limit, expected=package["size"], cancelled=cancelled,
-                        deadline=deadline, error_code="storePackageSizeMismatch",
-                        fetch_error="storePackageFetchFailed"):
-                    output.write(chunk)
-                    digest.update(chunk)
-                    loaded += len(chunk)
+        if resume_path is not None:
+            if os.path.lexists(package_path):
+                raise FileExistsError(package_path)
+            _download_resumable(
+                package, package_path, os.fspath(resume_path),
+                limit=limit, cancelled=cancelled, deadline=deadline,
+                on_progress=on_progress,
+            )
+            created.append(package_path)
+        else:
+            with _exclusive_output(package_path, created) as output:
+                with _open_response(package["url"], cancelled=cancelled, deadline=deadline,
+                                    error_code="storePackageFetchFailed") as response:
+                    digest = hashlib.sha256()
+                    loaded = 0
                     if on_progress is not None:
-                        on_progress(loaded, package["size"])
-                if digest.hexdigest() != package["sha256"]:
-                    _fail("storePackageHashMismatch", "package digest does not match the catalog")
+                        on_progress(0, package["size"])
+                    for chunk in _response_chunks(
+                            response, limit=limit, expected=package["size"], cancelled=cancelled,
+                            deadline=deadline, error_code="storePackageSizeMismatch",
+                            fetch_error="storePackageFetchFailed"):
+                        output.write(chunk)
+                        digest.update(chunk)
+                        loaded += len(chunk)
+                        if on_progress is not None:
+                            on_progress(loaded, package["size"])
+                    if digest.hexdigest() != package["sha256"]:
+                        _fail("storePackageHashMismatch", "package digest does not match the catalog")
         _check_active(cancelled, deadline)
         with _exclusive_output(signature_path, created) as output:
             output.write(signature)
@@ -600,10 +779,7 @@ def download_package(app, package_path, signature_path, *,
                 "sha256": package["sha256"]}
     except BaseException as exc:
         for path in reversed(created):
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                pass
+            _unlink_quiet(path)
         if isinstance(exc, OSError):
             raise StoreDownloadError("storePackageWriteFailed", "cannot stage the store package") from exc
         raise
