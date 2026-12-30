@@ -44,7 +44,7 @@ reCamera Pro 的固件（rkipc 主程序 + 官方推理 + Web 后端）通过一
 | **结果注入**（OSD+推送+旧规则录像） | 服务端/client 源码已恢复；Python `send_*` 已封装，待目标板回归 | `ResultSink` / C ABI `rc_ext_result_*`，`/run/recamera/result-in.sock` | 本文 §4 |
 | **托管应用触发录像** | manifest 校验、appmgr 过滤桥接、Vigil 按来源规则已实现，待目标板回归 | manifest v2 `record_trigger` → appmgr → 受保护的 `/run/recamera/record-in.sock` | [app-package-v2.md](./app-package-v2.md#managed-recording-triggers) |
 | **NPU 独占仲裁** | `inference-control@1` broker + Python lease + appmgr 路由已实现；host kill/HUP 测试通过，待目标板压力测试 | `InferenceLease` / `ExternalNpuLease`，`/run/recamera/inference-control.sock` | [python-ai-api.md](./python-ai-api.md#6-externalnpulease-与-rkipc-broker) |
-| **音频 PCM** | 现成可用 | `arecord -D ai_asr`（ALSA dsnoop 共享） | [audio-pcm.md](./audio-pcm.md) |
+| **音频 PCM** | 现成可用（v1.3.x 含共享 VQE/AEC） | v1.3.x `ai_asr_vqe` / `ai_kws_vqe`（带 AEC/BF/ANR/AGC）；旧版 `ai_asr`（原始 4ch）；扬声器 `hw:CARD=rockchiprv1126b,DEV=0` | [audio-pcm.md](./audio-pcm.md) |
 | **GPIO 结果触发** | 现成可用（组合现有零件） | notify WS + gmgr API，无需固件新功能 | [gpio-result-trigger.md](./gpio-result-trigger.md) |
 | **前端扩展挂载** | 现成可用 | `ext_<name>.conf` + `/extension/<name>/`（复用 JWT 会话） | [frontend-extension.md](./frontend-extension.md) |
 | **结果推送（notify）** | 现成可用 | 向 `/var/tmp/notify` 写 `InferenceResult`（仅分发，不上 OSD） | [result-push.md](./result-push.md) |
@@ -58,7 +58,9 @@ reCamera Pro 的固件（rkipc 主程序 + 官方推理 + Web 后端）通过一
 | **rkipc RPC / 配置类** | 走 HTTP API | entry.cgi HTTP API（`/var/tmp/rkipc` 是内部接口，勿直连） | [rkipc-rpc-status.md](./rkipc-rpc-status.md) |
 | **观测面（M3）** | 已实现（真机验证）；SDK client `ProbeSource`（v1.2.0） | `probe.sock`：preproc/npu.raw/postproc/metrics 采样 | 见本文 §4.8 与规格 §4 |
 | **应用打包、上架与发布自动化**（Manifest v2 / CI 自动发版 / 外部预构建包 / 权限与信任） | 现成可用 | manifest v2 + CI `.github/workflows/publish-app.yml` + 本地 Owner Key 登记 | [app-publishing-and-permissions-guide.md](./app-publishing-and-permissions-guide.md) · [上架总揽](./app-center-publishing.md) |
-| 控制面（M4）/ 显示（M5）/ 生态（M6）/ 沙箱分发 | 规划中 | — | 见本文 §8 与规格 |
+| **扩展控制面 API**（`/api/v1/ext/*` + 存量冻结子集） | `/api/v1/ext/capabilities` 与存量冻结子集可用；`/api/v1/ext/subscriptions` 暂返回 501 | `entry.cgi` HTTP 控制面（`system`/`model`/`video`/`osd`/`notify`/`network`/`audio`） | [control-api.md](./control-api.md) |
+| **B2B 私有 OTA 与自有云接入** | 现成可用 | Owner Key + `127.0.0.1:8130` 静默升级、正向回滚、模型/固件 OTA 边界、出站 Agent 与 `appdata_root()` 持久化 | [b2b-private-ota-and-cloud.md](./b2b-private-ota-and-cloud.md) |
+| 显示（M5）/ 生态（M6）/ 沙箱分发 | 规划中 | — | 见本文 §8 与规格 |
 
 > **当前发布边界**：本工作树现在可以从源码交叉构建
 > `librecamera_ext.so.1` 与带 frame/result/probe/inference-control 服务端的
@@ -652,12 +654,14 @@ Python 侧这些码经 `RuntimeError` 抛出（消息含 `err=` / `rc=`）；帧
 
 各自有专篇，此处一句话定位 + 链接：
 
-- **音频 PCM** — [audio-pcm.md](./audio-pcm.md)：`arecord -D ai_asr -r 16000 -c 4 -f S16_LE` 从预留的 ALSA `ai_asr` 通道取 4 通道麦克风原始 PCM（软件取 ch0，勿用 `-c 1`），dsnoop 共享、不与 rkipc 音频冲突、无 VQE（AEC/NS 自理）。
+- **音频 PCM 与扬声器输出** — [audio-pcm.md](./audio-pcm.md)：区分旧版固件（V1.0.10 及以前，`ai_asr` 原始 4 通道无 VQE）与 v1.3.x 固件（默认 `recamera_vqe` 共享带 AEC/BF/ANR/AGC 的 `ai_asr_vqe`/`ai_main_vqe`/`ai_kws_vqe`），并说明扬声器物理节点 `hw:CARD=rockchiprv1126b,DEV=0`（无 `dmix`）、音量控件与配置持久化路径。
+- **扩展控制面 API** — [control-api.md](./control-api.md)：`/api/v1/ext/*` 与 `entry.cgi` 存量冻结子集（含 `/network/*` STA 路由、`/audio/enhance` 及 v1.3.9 `/video/{id}/stream` 并存与 RTMP 约束）。
+- **B2B 私有 OTA 与自有云接入** — [b2b-private-ota-and-cloud.md](./b2b-private-ota-and-cloud.md)：Owner Key + `127.0.0.1:8130` 私有应用静默升级、防降级与正向回滚规范、纯模型 OTA、系统固件 OTA 边界与出站 Agent / `appdata_root()` 持久化规范。
 - **GPIO 结果触发** — [gpio-result-trigger.md](./gpio-result-trigger.md)：订阅 notify WS 拿结果 + gmgr API 写引脚（`GPIO3_B2`=pin106 / `GPIO3_B3`=pin107），检测到目标即拉高/拉低引脚。仅数字 0/1，无 PWM。不需改固件。
 - **前端扩展挂载** — [frontend-extension.md](./frontend-extension.md)：放一个 `ext_<name>.conf` 到 nginx 配置目录，把你的页面/后端挂到 `/extension/<name>/`，复用官方 dashboard 的 JWT 登录会话。
 - **AI 消息发送设置** — [output-settings.md](./output-settings.md)：结果输出配置、草稿预览和 HTTP/MQTT 发送测试，以及网页结果与实际投递状态的区别。
 - **结果推送（notify）** — [result-push.md](./result-push.md)：向 `/var/tmp/notify` 写 `<le32 len><InferenceResult>`，分发到 WS/MQTT/HTTP/UART。仅分发、不上 OSD、无鉴权、受全局限速。要叠加请改用本文 §4 的结果注入；托管应用要按结果启动录像则声明 [`record_trigger`](./app-package-v2.md#managed-recording-triggers)。
-- **rkipc RPC 现状** — [rkipc-rpc-status.md](./rkipc-rpc-status.md)：`/var/tmp/rkipc` 是 rkipc↔entry.cgi 的内部 RPC，不承诺稳定、勿直连；配置类需求走 entry.cgi HTTP API，等 M4 版本化控制面。
+- **rkipc RPC 现状** — [rkipc-rpc-status.md](./rkipc-rpc-status.md)：`/var/tmp/rkipc` 是 rkipc↔entry.cgi 的内部 RPC，不承诺稳定、勿直连；配置类需求走 `entry.cgi` HTTP 控制面（见 [control-api.md](./control-api.md)，`/api/v1/ext/capabilities` 与存量冻结子集已可用，`/api/v1/ext/subscriptions` 暂返回 501）。
 - **统一 AI 结果与软件叠加** — [result-hub-v2.md](./result-hub-v2.md) / [ai-result-overlay.md](./ai-result-overlay.md)：`/ws/ai/results/v2` 以稳定 v2 envelope 合并 builtin 与多 app，支持 raw/formatted、latest frame、status 保留与 event 短重放；8123/8124 只作 legacy 兼容。浏览器叠加不进码流。
 - **AI 结果叠加自定义** — [overlay-customization.md](./overlay-customization.md)（使用）/ [overlay-customization-design.md](./overlay-customization-design.md)（设计）/ [overlay-customization-handoff.md](./overlay-customization-handoff.md)（部署与交接）：用户在网页上按应用改框颜色映射、标签、线宽、字幕样式、事件显示方式（仅浏览器，不进码流）；应用作者用 `geometry[]` 画骨骼、文字面板、折线，示例 [examples/11-overlay-geometry](../../examples/11-overlay-geometry/)。
 - **应用自带叠加插件** — [overlay-plugins.md](./overlay-plugins.md)：应用随包交付一个自包含 `web/overlay.html`（manifest `ui.overlay{entry,sha256}`），宿主把它挂进 `sandbox="allow-scripts"` 的 srcdoc iframe，经 MessageChannel 投递本应用自己的 envelope；适合声明式画布表达不了的排版（胶囊、转录面板、状态条）。含安装期闸门、取数路由、消息契约、安全边界、失败回退与已知限制。
