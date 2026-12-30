@@ -282,6 +282,41 @@ def test_invalid_or_oversize_definition_cannot_be_activated(cloud, changes, code
         download.prepare_document(SETTINGS)
 
 
+def test_prepare_document_blocks_unsupported_runtime_blocks_with_reason(cloud, tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "VENVS_DIR", str(tmp_path / "venvs"))
+    catalog = (
+        tmp_path / "venvs" / APP / "current" / "lib" / "python3.11" / "site-packages"
+        / "inference" / "core" / "workflows" / "core_steps" / "catalog_rv1126b.py"
+    )
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text(
+        'BLOCK_TYPE_TO_MODULE = {"roboflow_core/roboflow_object_detection_model@v3": "m"}\n'
+        'UNAVAILABLE_DEPENDENCIES = {"formatters/csv": "pandas"}\n'
+    )
+    cloud[1].read.return_value = json.dumps({
+        "workflow": {"config": {"specification": {
+            **SPEC,
+            "steps": [
+                {"type": "roboflow_core/roboflow_object_detection_model@v3", "name": "det"},
+                {"type": "roboflow_core/glm_ocr@v1", "name": "ocr"},
+            ],
+        }}},
+    }).encode()
+    with pytest.raises(download.DownloadError) as exc:
+        download.prepare_document(SETTINGS, app_id=APP)
+    assert exc.value.code == "unsupported_workflow_block|reason=gpu_vlm|blocks=roboflow_core/glm_ocr@v1"
+
+    cloud[1].read.return_value = json.dumps({
+        "workflow": {"config": {"specification": {
+            **SPEC,
+            "steps": [{"type": "roboflow_core/csv_formatter@v1", "name": "csv"}],
+        }}},
+    }).encode()
+    with pytest.raises(download.DownloadError) as exc:
+        download.prepare_document(SETTINGS, app_id=APP)
+    assert exc.value.code == "unsupported_workflow_block|reason=missing_dep|blocks=roboflow_core/csv_formatter@v1"
+
+
 @pytest.fixture
 def snapshot(tmp_path, monkeypatch):
     root = tmp_path / "appdata"
