@@ -329,9 +329,9 @@ function connect() {
     data = JSON.parse(decoder.decode(raw.subarray(0, i)));
     heat = raw.subarray(i + 1);
     fusion.feed(data, heat);
-    if (data.state === "error") {
+    if (data.state === "error" || data.state === "detecting") {
       notice(data.code || "captureRetry");
-      status("failed");
+      status(data.state === "detecting" ? "connecting" : "failed");
     } else {
       notice();
       status(data.fps.toFixed(1) + " FPS", true);
