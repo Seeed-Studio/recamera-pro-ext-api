@@ -1,0 +1,216 @@
+{
+  "manifest_version": 2,
+  "x-example-notes": "Reference manifest template. Before packaging for a real product, customize id, author, release.sequence (app.py resolves id from manifest.json automatically), and build+stage the static ARM64 binary to app_wrapper/run via `make stage-app-wrapper` (installer sets 0755 on package-root `run`).",
+  "release": {
+    "sequence": 1,
+    "channel": "dev"
+  },
+  "compatibility": {
+    "platform_profile": "rv1126b-linux-gnu-cp311-rknn232-v1",
+    "arch": "aarch64",
+    "python": "==3.11.*",
+    "kit_api": ">=0.4,<1",
+    "sdk_abi": ">=1.3,<2"
+  },
+  "python": {
+    "runtime_profile": "recamera-ai-cp311-v1",
+    "isolation": "per-release",
+    "wheels": [],
+    "imports": []
+  },
+  "artifacts": [],
+  "resources": {
+    "claims": [
+      {
+        "name": "audio.capture",
+        "mode": "shared",
+        "required": true
+      }
+    ],
+    "limits": {
+      "memory_mb": 96,
+      "cpu_percent": 150,
+      "storage_mb": 32,
+      "shutdown_grace_sec": 10
+    }
+  },
+  "permissions": {
+    "sdk": [
+      "audio.read"
+    ],
+    "filesystem": {
+      "read": [
+        "app",
+        "appdata"
+      ],
+      "write": [
+        "appdata",
+        "tmp"
+      ]
+    },
+    "network": {
+      "listen": [
+        "webrtc.signaling"
+      ],
+      "outbound": [
+        "webrtc.media",
+        "rtsp.local",
+        "ai.result.hub"
+      ]
+    }
+  },
+  "health": {
+    "protocol": "kit-health-v1",
+    "startup_timeout_sec": 30,
+    "stabilization_sec": 2,
+    "liveness_interval_sec": 10,
+    "liveness_failures": 3,
+    "restart": {
+      "policy": "on-failure",
+      "max_attempts": 3,
+      "window_sec": 300,
+      "backoff_sec": [
+        1,
+        5,
+        15
+      ]
+    }
+  },
+  "instances": {
+    "max": 1,
+    "config_scope": "app",
+    "data_scope": "app",
+    "endpoint_mode": "allocated"
+  },
+  "id": "webrtc-intercom-demo",
+  "name": "WebRTC Intercom Demo",
+  "name_zh": "WebRTC 远程视频与双向对讲示例",
+  "version": "0.1.0",
+  "type": "self-hosted",
+  "description": "Reference zero-transcode WebRTC video, full-duplex G.711 intercom (ai_asr_vqe + hardware speaker), and Result Hub v2 AI DataChannel bridge.",
+  "description_zh": "跨公网零重编 WebRTC 视频、双向语音对讲（ai_asr_vqe + 物理扬声器）与 Result Hub v2 AI 结构化结果 DataChannel 透传参考示例。",
+  "author": "Seeed reCamera Pro",
+  "entry": "app.py",
+  "package": {
+    "exclude": [
+      "*.md",
+      "test_*.py"
+    ]
+  },
+  "capabilities": [],
+  "tags": [
+    "demo",
+    "webrtc",
+    "intercom",
+    "audio",
+    "cpu"
+  ],
+  "config_schema": {
+    "groups": [
+      {
+        "key": "media",
+        "title": "Media & AI Sources",
+        "title_zh": "音视频与 AI 来源",
+        "items": [
+          {
+            "key": "rtsp_url",
+            "title": "Local RTSP URL",
+            "title_zh": "本机 RTSP 地址",
+            "type": "string",
+            "default": "rtsp://127.0.0.1:5554/live/1",
+            "apply": "restart"
+          },
+          {
+            "key": "ai_ws_url",
+            "title": "Result Hub v2 WS URL",
+            "title_zh": "Result Hub v2 WebSocket 地址",
+            "type": "string",
+            "default": "ws://127.0.0.1:8125/ws/ai/results/v2",
+            "apply": "restart"
+          },
+          {
+            "key": "alsa_capture",
+            "title": "ALSA Capture Device",
+            "title_zh": "ALSA 拾音节点",
+            "type": "string",
+            "default": "ai_asr_vqe",
+            "apply": "restart"
+          },
+          {
+            "key": "alsa_playback",
+            "title": "ALSA Playback Device",
+            "title_zh": "ALSA 扬声器节点",
+            "type": "string",
+            "default": "hw:CARD=rockchiprv1126b,DEV=0",
+            "apply": "restart"
+          }
+        ]
+      },
+      {
+        "key": "signaling",
+        "title": "Signaling & NAT Traversal",
+        "title_zh": "信令与 NAT 穿透",
+        "items": [
+          {
+            "key": "listen_addr",
+            "title": "Signaling Listen Address",
+            "title_zh": "信令监听地址",
+            "type": "string",
+            "default": "127.0.0.1:8095",
+            "apply": "restart"
+          },
+          {
+            "key": "auth_token",
+            "title": "Signaling Bearer Token",
+            "title_zh": "信令 Bearer 鉴权令牌",
+            "type": "password",
+            "default": "",
+            "apply": "restart"
+          },
+          {
+            "key": "stun_urls",
+            "title": "STUN URLs (comma-separated)",
+            "title_zh": "STUN 服务器地址（逗号分隔）",
+            "type": "string",
+            "default": "",
+            "apply": "restart"
+          },
+          {
+            "key": "turn_url",
+            "title": "TURN URL",
+            "title_zh": "TURN 中继地址",
+            "type": "string",
+            "default": "",
+            "apply": "restart"
+          },
+          {
+            "key": "turn_username",
+            "title": "TURN Username",
+            "title_zh": "TURN 用户名",
+            "type": "string",
+            "default": "",
+            "apply": "restart"
+          },
+          {
+            "key": "turn_credential",
+            "title": "TURN Credential",
+            "title_zh": "TURN 密钥",
+            "type": "password",
+            "default": "",
+            "apply": "restart"
+          },
+          {
+            "key": "max_peers",
+            "title": "Max Concurrent Peers",
+            "title_zh": "最大并发连接数",
+            "type": "integer",
+            "default": 4,
+            "min": 1,
+            "max": 16,
+            "apply": "restart"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -25,6 +25,7 @@
 | [`09-declarative-output/`](./09-declarative-output/) | JSON/manifest | manifest `capabilities:["output"]` + `output` 块 | **可用/已实现**：声明式把结果发到 MQTT/HTTP/UART/WS + HA Discovery，app.py 零输出代码（`ConfigurableSink`，活样本 yolo-detector） |
 | [`10-video-backends/`](./10-video-backends/) | Python | kit `FrameSource` ABC + GStreamer/FFmpeg/OpenCV | 第三方视频框架旁路拉 RTSP 取帧，与 kit 原生 `frames()` 对照（取舍：丢 RGA 硬件 letterbox） |
 | [`11-overlay-geometry/`](./11-overlay-geometry/) | Python | kit `frames()` + `kit.geometry` + v2 `geometry[]` | 在浏览器叠加层自由绘制骨骼、文字面板、折线图（不进码流） |
+| [`13-webrtc-intercom/`](./13-webrtc-intercom/) | Go + Python 包装 | RTSP H.264 + ALSA `ai_asr_vqe`/speaker + Result Hub v2 WS | 零重编 WebRTC 视频 + G.711 双向语音对讲 + `ai-results` DataChannel 透传参考实现（纯 Go 零 CGO 静态 ARM64；宿主机单测与交叉编译通过，TURN 与真机待测） |
 
 建议阅读顺序：01 → 02 → 03（03 是"方案商自带流水线"的核心示例），04/05/06 按需。
 
