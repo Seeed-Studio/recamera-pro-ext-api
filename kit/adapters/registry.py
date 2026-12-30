@@ -248,9 +248,16 @@ def select_audio_source(prefer: str = "ai_asr", **kw):
          the caller opts into freeing it (which blips video). Prefer ai_asr,
          which shares the mic instead of fighting for it.
 
-    `prefer` selects the workaround backend when no official broker is present:
-    "ai_asr" (default) | "rtsp" | "alsa". The official broker, when present,
-    supersedes all three.
+    `prefer` selects the backend when no official broker is active:
+      * ``"ai_asr"`` (default, backward compatible): raw shared dsnoop PCM.
+      * ``"ai_vqe"`` / ``"ai_asr_vqe"`` / ``"ai_kws_vqe"`` / ``"ai_main_vqe"``:
+        v1.3.x firmware VQE/AEC shared PCMs via :class:`AiVqeAudioSource`
+        (defaults to ``ai_asr_vqe``; fails closed with ``AudioDeviceNotFound``
+        on older firmware unless ``fallback_raw=True`` is explicitly passed).
+      * ``"rtsp"``: rkipc RTSP audio demux via :class:`RtspAudioSource`.
+      * ``"alsa"``: direct ``hw:0,0`` takeover via :class:`AlsaTakeoverSource`.
+    An explicit ``RECAMERA_ADAPTER_PREFER=official`` or verified official audio
+    broker supersedes ``prefer``.
     """
     caps = capabilities()
     if _prefer_official(caps.get("audio")):
@@ -262,6 +269,11 @@ def select_audio_source(prefer: str = "ai_asr", **kw):
     if prefer == "alsa":
         from .audio_source import AlsaTakeoverSource
         return AlsaTakeoverSource(**kw)
+    if prefer in ("ai_vqe", "ai_asr_vqe", "ai_kws_vqe", "ai_main_vqe"):
+        from .audio_source import AiVqeAudioSource
+        if prefer != "ai_vqe":
+            kw.setdefault("device", prefer)
+        return AiVqeAudioSource(**kw)
     from .audio_source import AiAsrAudioSource
     return AiAsrAudioSource(**kw)
 
