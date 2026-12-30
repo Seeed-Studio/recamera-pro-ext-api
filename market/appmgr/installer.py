@@ -31,8 +31,10 @@ import time
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-from . import (config as appconfig, default_apps, durability, kitversion,
-               manifest as manifest_contract, paths, pythonenv, signing)
+from . import (capabilities as appcapabilities, config as appconfig,
+               default_apps, durability, kitversion,
+               manifest as manifest_contract, paths, pythonenv,
+               shared_pool, signing)
 
 
 class InstallError(Exception):
@@ -44,6 +46,13 @@ class FirmwareInstallError(InstallError):
         super().__init__(str(mismatch))
         self.code = mismatch.code
         self.details = mismatch.details
+
+
+class CompatibilityInstallError(InstallError):
+    def __init__(self, mismatch: manifest_contract.ManifestValidationError):
+        super().__init__(str(mismatch))
+        self.code = getattr(mismatch, "code", "compatibilityIncompatible")
+        self.details = dict(getattr(mismatch, "details", {}) or {})
 
 
 class InsufficientStorageError(InstallError):
@@ -689,6 +698,9 @@ def _inspect_open_tar(tar: tarfile.TarFile, sig_status: dict) -> dict:
         _validate_declared_overlay_payload(tar, manifest)
     except manifest_contract.FirmwareVersionMismatch as exc:
         raise FirmwareInstallError(exc) from exc
+    except (manifest_contract.FeatureIncompatible,
+            manifest_contract.RuntimeVersionMismatch) as exc:
+        raise CompatibilityInstallError(exc) from exc
     except manifest_contract.ManifestValidationError as exc:
         raise InstallError(f"invalid package contract: {exc}") from exc
 
@@ -728,6 +740,8 @@ def _preflight_summary(info: dict, *, allow_unsigned: bool) -> dict:
         "release_id": ((info.get("release_lock") or {}).get("release_id")
                        if version == manifest_contract.MANIFEST_VERSION else None),
         "compatibility": manifest.get("compatibility"),
+        "unsupported_optional_features": manifest_contract.unsupported_optional_features(
+            manifest, appcapabilities.supported_features()),
         "permissions": manifest.get("permissions"),
         "resources": manifest.get("resources"),
         "instances": manifest.get("instances"),
@@ -846,6 +860,92 @@ def installed_release_id(app_id: str) -> str | None:
     return _installed_v2_release_id(root) if os.path.isdir(root) else None
 
 
+def previous_release_info(app_id: str) -> dict:
+    """Return safe, non-mutating metadata for the retained ``.prev`` release."""
+    if not paths.valid_app_id(app_id):
+        return {"available": False}
+    dest = paths.app_dir(app_id)
+    prev = dest + ".prev"
+    if not os.path.isdir(prev):
+        return {"available": False}
+    version = None
+    release_id = None
+    try:
+        with open(os.path.join(prev, "manifest.json"), "rb") as source:
+            raw = json.load(source)
+        if isinstance(raw, dict) and isinstance(raw.get("version"), str):
+            version = raw["version"]
+    except (OSError, ValueError):
+        return {"available": False}
+    try:
+        release_id = _installed_v2_release_id(prev)
+        live_release = _installed_v2_release_id(dest) if os.path.isdir(dest) else None
+    except InstallError:
+        return {"available": False}
+    if live_release is not None and release_id != live_release:
+        rollback_record = os.path.join(paths.venv_dir(app_id), pythonenv.ROLLBACK_RECORD)
+        if not os.path.isfile(rollback_record):
+            return {"available": False}
+    return {
+        "available": True,
+        "previous_version": version,
+        "previous_release_id": release_id,
+    }
+
+
+def _deduplicate_content_artifacts(staging: str, manifest: dict) -> None:
+    """Deduplicate bundled v2 artifacts declared with ``share_scope: content``.
+
+    Runs inside :func:`prepare` before ``durability.seal_tree(staging)`` so the
+    sealed inventory records the final ``0o444`` hardlinked blob mode.
+    Cross-device (``EXDEV``) or unsupported-filesystem link errors gracefully
+    leave the regular extracted file in place without failing installation.
+    """
+    if (manifest_contract.manifest_version(manifest)
+            != manifest_contract.MANIFEST_VERSION):
+        return
+    app_id = manifest.get("id")
+    if not isinstance(app_id, str) or not paths.valid_app_id(app_id):
+        return
+    for artifact in manifest.get("artifacts") or ():
+        if not isinstance(artifact, dict):
+            continue
+        if (artifact.get("source") != "bundled"
+                or artifact.get("share_scope") != "content"):
+            continue
+        rel = artifact.get("mount") or artifact.get("file")
+        digest = artifact.get("sha256")
+        if not isinstance(rel, str) or not isinstance(digest, str):
+            continue
+        target = os.path.join(staging, rel)
+        if not os.path.isfile(target) or os.path.islink(target):
+            continue
+        ingested = shared_pool.ingest(
+            target,
+            digest,
+            owner_app_id=app_id,
+            kind=str(artifact.get("kind") or "artifact"),
+            filename=os.path.basename(rel),
+        )
+        blob_path = ingested["path"]
+        tmp_link = os.path.join(
+            os.path.dirname(target),
+            f".pool-link-{secrets.token_hex(6)}",
+        )
+        try:
+            os.link(blob_path, tmp_link)
+            os.replace(tmp_link, target)
+            tmp_link = None
+        except OSError:
+            pass
+        finally:
+            if tmp_link and os.path.exists(tmp_link):
+                try:
+                    os.unlink(tmp_link)
+                except OSError:
+                    pass
+
+
 def prepare(pkg_path: str, signature: Optional[str] = None, *,
             allow_unsigned: bool = False) -> PreparedInstall:
     """Authenticate and build every fallible candidate without touching live code.
@@ -876,6 +976,7 @@ def prepare(pkg_path: str, signature: Optional[str] = None, *,
                     staging, manifest, info["release_lock"])
             except pythonenv.PythonEnvError as exc:
                 raise InstallError(f"cannot stage Python environment: {exc}") from exc
+        _deduplicate_content_artifacts(staging, manifest)
         info["preflight"] = _preflight_summary(
             info, allow_unsigned=allow_unsigned)
         result = PreparedInstall(

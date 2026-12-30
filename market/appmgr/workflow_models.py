@@ -56,17 +56,27 @@ def requirements(manifest, app_id, available):
                 overrides = values.get("workflow_parameters", {})
                 params.update(json.loads(overrides) if isinstance(overrides, str) else overrides)
             required, unresolved = set(), set()
-            for step in spec.get("steps", []):
-                if not isinstance(step, dict) or "model_id" not in step:
-                    continue
-                identifier = step["model_id"]
-                if isinstance(identifier, str) and identifier.startswith("$inputs."):
-                    name = identifier[8:]
-                    identifier = params.get(name)
-                    if not isinstance(identifier, str) or identifier.startswith("$"):
-                        unresolved.add(name)
+
+            def _scan_steps(steps):
+                for step in steps or []:
+                    if not isinstance(step, dict):
                         continue
-                required.add(contract.model_id(identifier))
+                    if "model_id" in step:
+                        identifier = step["model_id"]
+                        if isinstance(identifier, str) and identifier.startswith("$inputs."):
+                            name = identifier[8:]
+                            identifier = params.get(name)
+                            if not isinstance(identifier, str) or identifier.startswith("$"):
+                                unresolved.add(name)
+                            else:
+                                required.add(contract.model_id(identifier))
+                        else:
+                            required.add(contract.model_id(identifier))
+                    nested = step.get("workflow_definition")
+                    if isinstance(nested, dict):
+                        _scan_steps(nested.get("steps"))
+
+            _scan_steps(spec.get("steps", []))
             result.append({**item, "models": sorted(required), "missing": sorted(required - available),
                            "unresolved": sorted(unresolved)})
         except (ValueError, TypeError, AttributeError):
@@ -262,7 +272,9 @@ class Manager:
                 if task["state"] not in {"awaiting_upload", "awaiting_login", "failed", "submission_uncertain"} and not (
                         task["state"] == "cancelled" and task["mode"] == "roboflow"):
                     raise ModelConflict("Task cannot be resumed in its current state")
-                if task["state"] == "cancelled" and not task["cloud_id"]:
+                if task["state"] in {"cancelled", "failed"} and task["mode"] == "roboflow" and not task["cloud_id"]:
+                    task.update(metadata=None, files={})
+                elif task["state"] == "cancelled" and not task["cloud_id"]:
                     task.update(metadata=None, files={})
                 if task["state"] == "submission_uncertain":
                     candidate = body.get("cloud_id", "")
@@ -279,7 +291,8 @@ class Manager:
 
     def _cleanup(self, task):
         directory = self._path(task["app_id"], task["id"])
-        for filename in ("source", "dataset", "model.part", "source.part", "dataset.part", "class_names.txt", "inference_config.json"):
+        for filename in ("source", "dataset", "model.part", "source.part", "dataset.part",
+                         "class_names.txt", "inference_config.json", "keypoints_metadata.json"):
             (directory / filename).unlink(missing_ok=True)
 
     def _register(self, task, asset):
@@ -342,7 +355,12 @@ class Manager:
                            resolved_model_id=prepared["resolved_model_id"], package_id=prepared["package_id"],
                            architecture=prepared["architecture"], state="queued")
             if task["mode"] == "auto" and not task.get("metadata"):
-                self._save(task, metadata=workflow_onnx.metadata(directory / "source", task["model_id"]))
+                doc = workflow_onnx.metadata(directory / "source", task["model_id"])
+                doc, rewritten = workflow_onnx.split_concat_output(directory / "source", doc)
+                updates = {"metadata": doc}
+                if rewritten is not None:
+                    updates["files"] = {**task.get("files", {}), "source": rewritten}
+                self._save(task, **updates)
             if task["mode"] == "rknn":
                 self._save(task, state="validating")
                 self._register(task, directory / "source")

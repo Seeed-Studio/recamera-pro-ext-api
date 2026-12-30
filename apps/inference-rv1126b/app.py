@@ -210,7 +210,7 @@ class InferenceEdgeApp(App):
             time.sleep(0.05)
         # Kit sends READY after this method returns. Only a successful result
         # from the selected deployment can satisfy that contract.
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + 45
         while True:
             deployment = self._deployment_status()
             video = application.state.video.status()
@@ -218,7 +218,7 @@ class InferenceEdgeApp(App):
                     and video["frames"] > 0):
                 return
             if time.monotonic() >= deadline:
-                raise RuntimeError("Workflow did not produce its first result within 30 seconds")
+                raise RuntimeError("Workflow did not produce its first result within 45 seconds")
             time.sleep(0.05)
 
     def _deployment_status(self):

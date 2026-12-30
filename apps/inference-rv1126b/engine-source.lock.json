@@ -2,6 +2,6 @@
   "schema_version": 1,
   "repository": "https://github.com/mjq2020/inference.git",
   "ref": "refs/heads/rv1126b",
-  "commit": "9e9bb67c7b4bc98cac47a1a797ac8262a90a920a",
+  "commit": "694c17ad42c854ec3d346423d7b22f48813451e0",
   "wheel_version": "0.3.8"
 }

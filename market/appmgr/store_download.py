@@ -21,13 +21,14 @@ import urllib.request
 from contextlib import contextmanager
 from typing import Callable, Optional
 
-from . import manifest, paths
+from . import capabilities, manifest, paths
 
 
 CATALOG_URL = "https://sensecraft-statics.seeed.cc/solution-app/recamera_pro/catalog.json"
 STORE_ROOT = CATALOG_URL.rsplit("/", 1)[0] + "/"
 MAX_CATALOG_BYTES = 2 * 1024 * 1024
 MAX_CATALOG_APPS = 500
+MAX_APP_RELEASES = 32
 MAX_PACKAGE_BYTES = paths.PACKAGE_SIZE_LIMIT_BYTES
 MAX_SIGNATURE_BYTES = 16 * 1024
 CHUNK_BYTES = 64 * 1024
@@ -143,13 +144,88 @@ def _image(value, prefix):
     return value if _IMAGE_FILE.fullmatch(value[len(prefix):]) else ""
 
 
-def _normalize_app(source, current_firmware):
+def _extract_compatibility(source):
+    compat = {}
+    raw = source.get("compatibility")
+    if isinstance(raw, dict):
+        for key in ("firmware_version", "kit_api", "sdk_abi", "rknn_runtime", "firmware_api"):
+            if key in raw:
+                compat[key] = raw[key]
+        for key in ("requires_features", "optional_features"):
+            if key in raw:
+                compat[key] = raw[key]
+    if "firmware_version" in source and "firmware_version" not in compat:
+        compat["firmware_version"] = source["firmware_version"]
+    if "requires_features" in source and "requires_features" not in compat:
+        compat["requires_features"] = source["requires_features"]
+    return compat
+
+
+def _normalize_release(app_id, source, caps):
+    if not isinstance(source, dict):
+        return None
+    version = _text(source.get("version"), 64)
+    arch = _text(source.get("arch"), 32)
+    kit = _text(source.get("kit"), 100)
+    models_raw = source.get("models", [])
+    compat = _extract_compatibility(source)
+    entry = {
+        "version": version,
+        "arch": arch,
+        "kit": kit,
+        "package": None,
+        "models": [],
+        "hasExternalModels": bool(models_raw) if isinstance(models_raw, list) else False,
+        "unavailableReason": "",
+        "compatibility_details": {},
+    }
+    if compat:
+        entry["compatibility"] = compat
+    if "firmware_version" in compat:
+        entry["firmware_version"] = compat["firmware_version"]
+        entry["device_firmware_version"] = caps.get("firmware_version")
+    try:
+        if (not _VERSION.fullmatch(version)
+                or not _ARCH.fullmatch(arch)
+                or not isinstance(models_raw, list)):
+            _fail("storePackageInvalid", "invalid app version, architecture or models")
+        entry["package"] = _package(
+            source.get("package"), f"{app_id}-{version}-{arch}.tar.gz")
+        for model in models_raw:
+            file = _file(model, f"models/{app_id}")
+            if model.get("target_path") != f"/userdata/local/models/{app_id}":
+                _fail("storePackageInvalid", "invalid external model target")
+            entry["models"].append({**file, "target_path": model["target_path"]})
+        if arch != "arm64":
+            _fail("storeArchitectureUnsupported", "application architecture is unsupported")
+        if entry["hasExternalModels"]:
+            _fail("storeExternalModelsUnsupported", "external models cannot be installed by this flow")
+        if entry["package"]["size"] > _package_limit():
+            _fail("storePackageTooLarge", "package exceeds the device limit")
+        if compat:
+            if "firmware_version" in compat and not isinstance(compat["firmware_version"], str):
+                raise manifest.ManifestValidationError("compatibility.firmware_version must be a string")
+            reason, details = capabilities.evaluate_compatibility(compat, caps=caps)
+            if reason:
+                entry["unavailableReason"] = reason
+                entry["compatibility_details"] = details
+    except manifest.ManifestValidationError:
+        entry["unavailableReason"] = "storePackageInvalid"
+    except StoreDownloadError as exc:
+        entry["unavailableReason"] = exc.code
+    return entry
+
+
+def _normalize_app(source, current_firmware, *, caps=None):
     if (not isinstance(source, dict) or not isinstance(source.get("id"), str)
             or not _ID.fullmatch(source["id"])):
         return None
+    effective_caps = dict(caps) if isinstance(caps, dict) else capabilities.snapshot()
+    effective_caps["firmware_version"] = current_firmware
+    app_id = source["id"]
     app = {
-        "id": source["id"],
-        "name": _text(source.get("name"), 200) or source["id"],
+        "id": app_id,
+        "name": _text(source.get("name"), 200) or app_id,
         "name_zh": _text(source.get("name_zh"), 200),
         "description": _text(source.get("description")),
         "description_zh": _text(source.get("description_zh")),
@@ -171,35 +247,77 @@ def _normalize_app(source, current_firmware):
         app["capabilities"] = [value for value in source["capabilities"]
                                if isinstance(value, str)
                                and re.fullmatch(r"[a-z][a-z0-9._-]{0,63}", value)][:32]
-    try:
-        if (not _VERSION.fullmatch(app["version"])
-                or not _ARCH.fullmatch(app["arch"])
-                or not isinstance(source.get("models", []), list)):
-            _fail("storePackageInvalid", "invalid app version, architecture or models")
-        app["package"] = _package(
-            source.get("package"), f"{app['id']}-{app['version']}-{app['arch']}.tar.gz")
-        for model in source.get("models", []):
-            file = _file(model, f"models/{app['id']}")
-            if model.get("target_path") != f"/userdata/local/models/{app['id']}":
-                _fail("storePackageInvalid", "invalid external model target")
-            app["models"].append({**file, "target_path": model["target_path"]})
-        if app["arch"] != "arm64":
-            _fail("storeArchitectureUnsupported", "application architecture is unsupported")
-        if app["hasExternalModels"]:
-            _fail("storeExternalModelsUnsupported", "external models cannot be installed by this flow")
-        if app["package"]["size"] > _package_limit():
-            _fail("storePackageTooLarge", "package exceeds the device limit")
-        if "firmware_version" in source:
-            try:
-                manifest.check_firmware_version(source["firmware_version"], current_firmware)
-            except manifest.FirmwareVersionMismatch as exc:
-                app["unavailableReason"] = exc.code
-            app["firmware_version"] = source["firmware_version"]
-            app["device_firmware_version"] = current_firmware
-    except manifest.ManifestValidationError:
-        app["unavailableReason"] = "storePackageInvalid"
-    except StoreDownloadError as exc:
-        app["unavailableReason"] = exc.code
+
+    raw_releases = source.get("releases")
+    if raw_releases is not None:
+        if not isinstance(raw_releases, list) or not raw_releases or len(raw_releases) > MAX_APP_RELEASES:
+            app["unavailableReason"] = "storePackageInvalid"
+            return app
+        evaluated = []
+        for raw_rel in raw_releases:
+            rel = _normalize_release(app_id, raw_rel, effective_caps)
+            if rel is not None:
+                evaluated.append(rel)
+        if not evaluated:
+            app["unavailableReason"] = "storePackageInvalid"
+            return app
+        compatible = [rel for rel in evaluated if not rel["unavailableReason"]]
+        selected = compatible[0] if compatible else evaluated[0]
+        newest = evaluated[0]
+        app.update({
+            "version": selected["version"],
+            "arch": selected["arch"],
+            "kit": selected["kit"],
+            "package": selected["package"],
+            "models": selected["models"],
+            "hasExternalModels": selected["hasExternalModels"],
+            "unavailableReason": selected["unavailableReason"],
+        })
+        if "firmware_version" in selected:
+            app["firmware_version"] = selected["firmware_version"]
+            app["device_firmware_version"] = selected["device_firmware_version"]
+        if selected.get("compatibility"):
+            app["compatibility"] = selected["compatibility"]
+        if selected.get("compatibility_details"):
+            app["compatibility_details"] = selected["compatibility_details"]
+        app["compatible_releases"] = [
+            {
+                "version": rel["version"],
+                "arch": rel["arch"],
+                "package": rel["package"],
+                "models": rel["models"],
+                **({"firmware_version": rel["firmware_version"],
+                    "device_firmware_version": rel["device_firmware_version"]}
+                   if "firmware_version" in rel else {}),
+                **({"compatibility": rel["compatibility"]} if rel.get("compatibility") else {}),
+            }
+            for rel in compatible
+        ]
+        if compatible and newest is not selected:
+            app["compatible_fallback"] = True
+            app["latest_version"] = newest["version"]
+            app["latest_unavailable_reason"] = newest["unavailableReason"]
+            if newest.get("compatibility_details"):
+                app["latest_compatibility_details"] = newest["compatibility_details"]
+        return app
+
+    single = _normalize_release(app_id, source, effective_caps)
+    app.update({
+        "version": single["version"],
+        "arch": single["arch"],
+        "kit": single["kit"],
+        "package": single["package"],
+        "models": single["models"],
+        "hasExternalModels": single["hasExternalModels"],
+        "unavailableReason": single["unavailableReason"],
+    })
+    if "firmware_version" in single:
+        app["firmware_version"] = single["firmware_version"]
+        app["device_firmware_version"] = single["device_firmware_version"]
+    if single.get("compatibility"):
+        app["compatibility"] = single["compatibility"]
+    if single.get("compatibility_details"):
+        app["compatibility_details"] = single["compatibility_details"]
     return app
 
 
@@ -209,9 +327,10 @@ def normalize_catalog(source):
             or len(source["apps"]) > MAX_CATALOG_APPS):
         _fail("storeCatalogInvalid", "invalid application catalog")
     apps = {}
-    current_firmware = manifest.read_firmware_version()
+    caps = capabilities.snapshot()
+    current_firmware = caps.get("firmware_version")
     for item in source["apps"]:
-        app = _normalize_app(item, current_firmware)
+        app = _normalize_app(item, current_firmware, caps=caps)
         if app is None:
             continue
         if app["id"] in apps:
@@ -360,6 +479,11 @@ def _require_available(app):
         mismatch = manifest.FirmwareVersionMismatch(
             app["firmware_version"], app.get("device_firmware_version"))
         raise StoreDownloadError(reason, str(mismatch), details=mismatch.details)
+    if reason in ("featureIncompatible", "kitIncompatible", "sdkIncompatible",
+                  "rknnIncompatible", "firmwareApiIncompatible"):
+        details = app.get("compatibility_details") or {}
+        raise StoreDownloadError(reason, f"application is incompatible ({reason})",
+                                 details=details or None)
     if reason:
         _fail(reason, "application is unavailable in the store")
 
@@ -370,14 +494,38 @@ def resolve_app(app_id, version, *, package_sha256, cancelled: Cancelled = None)
             or not isinstance(version, str) or not _VERSION.fullmatch(version)
             or not isinstance(package_sha256, str) or not _HASH.fullmatch(package_sha256)):
         _fail("storePackageInvalid", "invalid application selection")
+    wanted_hash = package_sha256.lower()
     catalog = fetch_catalog(cancelled=cancelled)
     for app in catalog["apps"]:
         if app["id"] != app_id:
             continue
         _require_available(app)
-        if app["version"] != version or app["package"]["sha256"] != package_sha256.lower():
-            _fail("storeCatalogChanged", "application changed; refresh the store")
-        return app
+        if app["version"] == version and app["package"]["sha256"] == wanted_hash:
+            return app
+        for rel in app.get("compatible_releases") or ():
+            pkg = rel.get("package") or {}
+            if rel.get("version") == version and pkg.get("sha256") == wanted_hash:
+                merged = dict(app)
+                merged.update({
+                    "version": rel["version"],
+                    "arch": rel["arch"],
+                    "package": pkg,
+                    "models": rel.get("models") or [],
+                    "unavailableReason": "",
+                })
+                if "firmware_version" in rel:
+                    merged["firmware_version"] = rel["firmware_version"]
+                    merged["device_firmware_version"] = rel.get("device_firmware_version")
+                else:
+                    merged.pop("firmware_version", None)
+                    merged.pop("device_firmware_version", None)
+                if "compatibility" in rel:
+                    merged["compatibility"] = rel["compatibility"]
+                else:
+                    merged.pop("compatibility", None)
+                merged.pop("releases", None)
+                return merged
+        _fail("storeCatalogChanged", "application changed; refresh the store")
     _fail("storeCatalogChanged", "application is no longer in the store")
 
 

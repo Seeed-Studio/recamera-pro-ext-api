@@ -71,7 +71,8 @@ def _identity(record):
 
 
 class _Request:
-    def __init__(self, record, values):
+    def __init__(self, record, values, app_id=None):
+        self.app_id = app_id
         self.identity = _identity(record)
         self.fingerprint = _fingerprint(values)
         self.done = threading.Event()
@@ -83,7 +84,7 @@ class _Request:
 
     def _download(self, values):
         try:
-            self.document = cloud.prepare_document(values)
+            self.document = cloud.prepare_document(values, app_id=self.app_id)
         except cloud.DownloadError as exc:
             self.error = exc.code
         except Exception:
@@ -124,7 +125,7 @@ class Startup:
             request = self.request
             if (request is None or request.identity != _identity(record)
                     or request.fingerprint != _fingerprint(values)):
-                request = self.request = _Request(record, values)
+                request = self.request = _Request(record, values, app_id=app_id)
             if not request.done.is_set():
                 if time.monotonic() >= request.deadline:
                     return _dependency("cloud_unavailable")

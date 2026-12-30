@@ -66,9 +66,10 @@ def resolve(model_id, api_key=None):
         try:
             model = json.loads(data)["modelMetadata"]
             architecture = workflow_onnx.normalize_architecture(model.get("modelArchitecture"))
-            if model.get("taskType") != "object-detection":
+            task_type = model.get("taskType")
+            if task_type not in contract.SUPPORTED_TASKS:
                 raise DownloadError("unsupported_model_task", architecture)
-            if architecture not in workflow_onnx.SUPPORTED_ARCHITECTURES:
+            if task_type != "classification" and architecture not in workflow_onnx.SUPPORTED_ARCHITECTURES:
                 raise DownloadError("unsupported_model_architecture", architecture)
             for package in model["modelPackages"]:
                 manifest = package.get("packageManifest", {})
@@ -124,12 +125,21 @@ def prepare(model_id, directory, api_key=None):
     source = _download(files["weights.onnx"], directory / "source", contract.MAX_MODEL)
     _download(files["class_names.txt"], directory / "class_names.txt", 128 * 1024)
     _download(files["inference_config.json"], directory / "inference_config.json", 128 * 1024)
+    keypoints_metadata = None
+    if "keypoints_metadata.json" in files:
+        _download(files["keypoints_metadata.json"], directory / "keypoints_metadata.json", 128 * 1024)
     try:
         labels = (directory / "class_names.txt").read_text().splitlines()
         configuration = contract.read_json(directory / "inference_config.json")
+        if "keypoints_metadata.json" in files:
+            keypoints_metadata = contract.read_json(directory / "keypoints_metadata.json")
         metadata = workflow_onnx.metadata(directory / "source", model_id,
-                                          architecture=model["modelArchitecture"], labels=labels,
-                                          configuration=configuration)
+                                          architecture=model.get("modelArchitecture"), labels=labels,
+                                          configuration=configuration, task=model.get("taskType", "object-detection"),
+                                          keypoints_metadata=keypoints_metadata)
+        metadata, rewritten = workflow_onnx.split_concat_output(directory / "source", metadata)
+        if rewritten is not None:
+            source = rewritten
     except (UnicodeError, ValueError) as exc:
         raise DownloadError(str(exc) if isinstance(exc, workflow_onnx.ModelFormatError) else "roboflow_download_invalid",
                             model.get("modelArchitecture")) from None

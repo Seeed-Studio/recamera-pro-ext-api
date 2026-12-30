@@ -1,4 +1,5 @@
 """Read Roboflow definitions and publish the managed snapshot before startup."""
+import ast
 import errno
 import hashlib
 import http.client
@@ -14,6 +15,103 @@ from secrets import token_hex
 from urllib.parse import urlencode, urlsplit
 
 from . import paths
+
+
+_BLOCK_ID_RE = re.compile(r"[A-Za-z0-9_./@-]{1,80}")
+_GPU_VLM_HINTS = (
+    "glm_ocr", "lmm", "vlm", "sam", "segment_anything", "clip", "florence",
+    "paligemma", "qwen", "moondream", "smolvlm", "cogvlm", "easy_ocr",
+    "doctr", "trocr", "pp_ocr", "google_vision_ocr", "ocr_model", "ocr@",
+    "yolo_world", "grounding_dino", "owlv2", "open_ai", "openai", "anthropic",
+    "claude", "google_gemini", "gemini", "depth_estimation", "rfdetr",
+    "semantic_segmentation", "action_recognition",
+)
+
+
+def installed_supported_blocks(app_id):
+    """Read supported block identifiers from the installed venv without importing it."""
+    if not isinstance(app_id, str) or not paths.valid_app_id(app_id):
+        return None, {}
+    base = Path(paths.venv_dir(app_id)) / "current"
+    if not base.is_dir():
+        return None, {}
+    catalog_path = None
+    for candidate in sorted(base.glob("lib/python*/site-packages/inference/core/workflows/core_steps/catalog_rv1126b.py")):
+        if candidate.is_file() and candidate.stat().st_size <= 512 * 1024:
+            catalog_path = candidate
+            break
+    if catalog_path is None:
+        return None, {}
+    try:
+        tree = ast.parse(catalog_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, SyntaxError):
+        return None, {}
+    supported, unavailable = None, {}
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+            continue
+        name = node.targets[0].id
+        if name == "BLOCK_TYPE_TO_MODULE":
+            try:
+                value = ast.literal_eval(node.value)
+                if isinstance(value, dict) and value:
+                    supported = frozenset(str(k) for k in value)
+            except (ValueError, TypeError):
+                pass
+        elif name == "UNAVAILABLE_DEPENDENCIES":
+            try:
+                value = ast.literal_eval(node.value)
+                if isinstance(value, dict):
+                    unavailable = {str(k).lower(): str(v) for k, v in value.items()}
+            except (ValueError, TypeError):
+                pass
+    return supported, unavailable
+
+
+def classify_unsupported_block(block_type, unavailable=None):
+    lower = str(block_type or "").lower()
+    for key in (unavailable or ()):
+        short = key.split("/", 1)[-1]
+        if key in lower or (short and short in lower):
+            return "missing_dep"
+    if any(hint in lower for hint in _GPU_VLM_HINTS):
+        return "gpu_vlm"
+    return "unsupported_block"
+
+
+def _collect_step_types(spec, found):
+    if not isinstance(spec, dict):
+        return
+    for step in spec.get("steps", []) or []:
+        if not isinstance(step, dict):
+            continue
+        step_type = step.get("type")
+        if isinstance(step_type, str) and step_type.strip():
+            found.append(step_type.strip())
+        nested = step.get("workflow_definition")
+        if isinstance(nested, dict):
+            _collect_step_types(nested, found)
+
+
+def validate_supported_blocks(spec, app_id):
+    supported, unavailable = installed_supported_blocks(app_id)
+    if not supported:
+        return
+    step_types = []
+    _collect_step_types(spec, step_types)
+    unsupported = []
+    for block_type in step_types:
+        if block_type not in supported and block_type not in unsupported:
+            unsupported.append(block_type)
+    if not unsupported:
+        return
+    safe_blocks = [b for b in unsupported if _BLOCK_ID_RE.fullmatch(b)][:3]
+    reasons = [classify_unsupported_block(b, unavailable) for b in unsupported]
+    reason = "gpu_vlm" if "gpu_vlm" in reasons else ("missing_dep" if "missing_dep" in reasons else "unsupported_block")
+    code = f"unsupported_workflow_block|reason={reason}"
+    if safe_blocks:
+        code += "|blocks=" + ",".join(safe_blocks)
+    raise DownloadError(code, 422)
 
 
 MAX_RESPONSE = 1024 * 1024
@@ -243,7 +341,7 @@ def _encode_document(doc):
     return raw
 
 
-def prepare_document(values):
+def prepare_document(values, *, app_id=None):
     """Download a definition without changing the active workflow or configuration."""
     workflow = fetch(values, validate_config(values))
     spec = workflow.get("specification")
@@ -259,9 +357,15 @@ def prepare_document(values):
         raise DownloadError("single_image_required", 422)
     if len(spec.get("steps", [])) > values.get("max_workflow_steps", 128):
         raise DownloadError("too_large", 413)
-    if spec.get("dynamic_blocks_definitions") or any(
-            not isinstance(step.get("type"), str) or not step["type"].strip() for step in spec.get("steps", [])):
+    if spec.get("dynamic_blocks_definitions"):
+        raise DownloadError(
+            "unsupported_workflow_block|reason=custom_python" if app_id else "unsupported_workflow",
+            422,
+        )
+    if any(not isinstance(step.get("type"), str) or not step["type"].strip() for step in spec.get("steps", [])):
         raise DownloadError("unsupported_workflow", 422)
+    if app_id:
+        validate_supported_blocks(spec, app_id)
     try:
         doc = {"id": ACTIVE_ID, "name": workflow["name"], "config": _json({"specification": spec})}
     except (KeyError, TypeError, ValueError, RecursionError):
