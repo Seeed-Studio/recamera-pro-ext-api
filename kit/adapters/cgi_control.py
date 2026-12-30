@@ -35,8 +35,9 @@ from __future__ import annotations
 import http.client
 import json
 import math
+import re
 import ssl
-from typing import Optional
+from typing import Any, Optional
 
 from .official import ControlPlane
 from kit.errors import (
@@ -70,6 +71,78 @@ def _parse_loopback_redirect(location: str, fallback_target: str):
     return tls, port, target
 
 INFERENCE_PATH = "/model/inference"
+DEVICE_INFO_PATH = "/system/device-info"
+RESOURCE_INFO_PATH = "/system/resource-info"
+REBOOT_PATH = "/system/reboot"
+LAN_INFO_PATH = "/network/lan"
+WLAN_INFO_PATH = "/network/wlan"
+WIFI_STATUS_PATH = "/network/wifi-status"
+WIFI_LIST_PATH = "/network/wifi-list"
+WIFI_CONNECT_PATH = "/network/wifi"
+WIFI_INTERNET_PATH = "/network/wifi-internet"
+AUDIO_ENHANCE_PATH = "/audio/enhance"
+CAPTURE_START_PATH = "/record/capture/start"
+CAPTURE_STATUS_PATH = "/record/capture/status"
+
+_CAPTURE_FORMATS = frozenset({"JPG", "RAW", "MP4"})
+_SECRET_TEXT_RE = re.compile(
+    r'("(?:s?password|token|secret|api_?key|jwt)"\s*:\s*")([^"]*)(")',
+    re.IGNORECASE,
+)
+
+
+def _redact_path(path: str) -> str:
+    """Redact secret query parameters in an entry.cgi path for logs/errors."""
+    if "?" not in path:
+        return path
+    redacted = redact_url("http://localhost" + path)
+    prefix = "http://localhost"
+    return redacted[len(prefix):] if redacted.startswith(prefix) else path
+
+
+def _safe_excerpt(raw: bytes, *, sensitive: bool) -> str:
+    if sensitive:
+        return "<redacted>"
+    text = raw[:200].decode("utf-8", "replace")
+    return _SECRET_TEXT_RE.sub(r"\1***\3", text)
+
+
+class _PreSendConnectError(OSError):
+    """Wraps a TCP/TLS connect failure guaranteed to occur before request bytes are sent."""
+
+
+def _is_safe_http_fallback_error(method: str, exc: BaseException) -> bool:
+    """Return True only when falling back from HTTPS to HTTP :80 cannot replay a mutation.
+
+    For non-idempotent methods, only connection-establishment failures
+    (``_PreSendConnectError`` / ``ConnectionRefusedError``) guarantee that zero
+    request bytes were transmitted; post-connect TLS/timeout errors are ambiguous.
+    """
+    if method.upper() in ("GET", "HEAD"):
+        return True
+    return isinstance(exc, (_PreSendConnectError, ConnectionRefusedError))
+
+
+def _make_transport_error(
+    method: str,
+    safe_path: str,
+    exc: BaseException,
+    *,
+    operation: str,
+    message: str,
+    details: dict[str, Any],
+) -> TransportError:
+    """Classify a transport error uniformly across initial, fallback, and redirect hops."""
+    is_read = method.upper() in ("GET", "HEAD")
+    pre_send = isinstance(exc, (_PreSendConnectError, ConnectionRefusedError))
+    ambiguous = (not is_read) and (not pre_send)
+    return TransportError(
+        message,
+        operation=operation,
+        code="ambiguous_transport" if ambiguous else "transport_error",
+        retryable=not ambiguous,
+        details=details,
+    )
 
 
 class CgiControl(ControlPlane):
@@ -140,6 +213,12 @@ class CgiControl(ControlPlane):
             conn = http.client.HTTPConnection(self.host, port,
                                               timeout=self.timeout)
         try:
+            connect = getattr(conn, "connect", None)
+            if callable(connect):
+                try:
+                    connect()
+                except (OSError, ssl.SSLError) as exc:
+                    raise _PreSendConnectError(str(exc)) from exc
             conn.request(method, target, body=body, headers=headers)
             resp = conn.getresponse()
             get_header = getattr(resp, "getheader", None)
@@ -148,15 +227,37 @@ class CgiControl(ControlPlane):
         finally:
             conn.close()
 
-    def _request(self, method: str, path: str,
-                 body: Optional[bytes] = None) -> dict:
-        """Send one HTTP request to entry.cgi and return the parsed JSON dict.
+    def _follow_redirect(self, method: str, safe_path: str, location: str,
+                         target: str, body: Optional[bytes], headers: dict):
+        try:
+            tls, port, new_target = _parse_loopback_redirect(location, target)
+        except ValueError as err:
+            log.error("entry.cgi invalid redirect method=%s path=%s", method, safe_path)
+            raise TransportError(
+                f"entry.cgi {method} {safe_path} returned malformed redirect",
+                operation="control.http.redirect",
+                code="invalid_response",
+                details={"method": method, "path": safe_path},
+            ) from err
+        try:
+            status, raw, _ = self._do_http(tls, port, method, new_target, body, headers)
+            return tls, port, status, raw
+        except (OSError, ssl.SSLError, http.client.HTTPException) as err:
+            log.error("entry.cgi redirect failed method=%s path=%s: %s",
+                      method, safe_path, err)
+            raise _make_transport_error(
+                method, safe_path, err,
+                operation="control.http.redirect",
+                message=f"entry.cgi {method} {safe_path} redirect failed: {err}",
+                details={"method": method, "path": safe_path, "port": port, "tls": tls},
+            ) from err
 
-        Raises a typed :class:`TransportError` or
-        :class:`DeviceControlError` on transport, protocol, HTTP, or device
-        failures.  ``error.operation``, ``error.code``, and ``error.details``
-        are safe to include in application diagnostics.
-        """
+    def _request(self, method: str, path: str,
+                 body: Optional[bytes] = None,
+                 *, sensitive: bool = False,
+                 allow_list: bool = False) -> dict:
+        """Send one HTTP request to entry.cgi and return the parsed JSON dict."""
+        safe_path = _redact_path(path)
         headers = {"Host": "localhost", "Connection": "close"}
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -166,14 +267,12 @@ class CgiControl(ControlPlane):
             status, raw, location = self._do_http(tls, port, method, target,
                                                   body, headers)
         except (OSError, ssl.SSLError, http.client.HTTPException) as first_error:
-            # TLS side unreachable (cert missing / 443 not listening / handshake
-            # failure): fall back to plain :80 once, otherwise re-raise.
-            if not tls:
-                raise TransportError(
-                    f"entry.cgi {method} {path} transport failed: {first_error}",
+            if not tls or not _is_safe_http_fallback_error(method, first_error):
+                raise _make_transport_error(
+                    method, safe_path, first_error,
                     operation="control.http",
-                    retryable=True,
-                    details={"method": method, "path": path,
+                    message=f"entry.cgi {method} {safe_path} transport failed: {first_error}",
+                    details={"method": method, "path": safe_path,
                              "host": self.host, "port": port},
                 ) from first_error
             try:
@@ -182,82 +281,86 @@ class CgiControl(ControlPlane):
             except (OSError, ssl.SSLError,
                     http.client.HTTPException) as fallback_error:
                 log.error("entry.cgi transport failed method=%s path=%s: %s",
-                          method, path, fallback_error)
-                raise TransportError(
-                    f"entry.cgi {method} {path} was unreachable over HTTPS and HTTP",
+                          method, safe_path, fallback_error)
+                raise _make_transport_error(
+                    method, safe_path, fallback_error,
                     operation="control.http",
-                    retryable=True,
-                    details={"method": method, "path": path,
+                    message=f"entry.cgi {method} {safe_path} was unreachable over HTTPS and HTTP",
+                    details={"method": method, "path": safe_path,
                              "host": self.host, "https_port": port,
                              "http_port": 80},
                 ) from fallback_error
             tls, port = False, 80
-        # Firmware HTTPS toggle (entry.cgi /system/secure sEnable=false): nginx
-        # then answers 443 with `307 http://$host$request_uri` and serves
-        # entry.cgi on plain :80 (and vice versa when enabled: 80 -> 307 https).
-        # http.client never follows redirects, so follow exactly one hop and
-        # remember where we landed so later calls go straight there.
         if status in (301, 302, 307, 308) and location:
-            tls, port, target = _parse_loopback_redirect(location, target)
-            try:
-                status, raw, _ = self._do_http(
-                    tls, port, method, target, body, headers)
-            except (OSError, ssl.SSLError,
-                    http.client.HTTPException) as redirect_error:
-                log.error(
-                    "entry.cgi redirect failed method=%s path=%s: %s",
-                    method, path, redirect_error,
-                )
-                raise TransportError(
-                    f"entry.cgi {method} {path} redirect was unreachable",
-                    operation="control.http.redirect",
-                    retryable=True,
-                    details={"method": method, "path": path,
-                             "port": port, "tls": tls},
-                ) from redirect_error
+            tls, port, status, raw = self._follow_redirect(
+                method, safe_path, location, target, body, headers
+            )
         if 200 <= status < 300:
             self.use_tls, self.port = tls, port
 
         if not (200 <= status < 300):
-            excerpt = raw[:200].decode("utf-8", "replace")
+            excerpt = _safe_excerpt(raw, sensitive=sensitive)
             log.error("entry.cgi rejected method=%s path=%s status=%d response=%s",
-                      method, path, status, excerpt)
+                      method, safe_path, status, excerpt)
+            is_read = method.upper() in ("GET", "HEAD")
             raise TransportError(
                 "entry.cgi %s %s -> HTTP %d: %s"
-                % (method, path, status, excerpt),
+                % (method, safe_path, status, excerpt),
                 operation="control.http",
                 code="http_error",
-                retryable=status >= 500,
-                details={"method": method, "path": path, "status": status},
+                retryable=is_read and status >= 500,
+                details={"method": method, "path": safe_path, "status": status},
             )
+        return self._decode_response(
+            method, safe_path, raw, sensitive=sensitive, allow_list=allow_list
+        )
 
+    def _decode_response(self, method: str, safe_path: str, raw: bytes,
+                         *, sensitive: bool, allow_list: bool = False) -> dict:
         try:
             data = json.loads(raw.decode("utf-8"))
         except Exception as e:
-            excerpt = raw[:200].decode("utf-8", "replace")
+            excerpt = _safe_excerpt(raw, sensitive=sensitive)
             log.error("entry.cgi invalid JSON method=%s path=%s response=%s",
-                      method, path, excerpt)
+                      method, safe_path, excerpt)
             raise TransportError(
                 "entry.cgi %s %s -> non-JSON response (%s): %s"
-                % (method, path, e, excerpt),
+                % (method, safe_path, e, excerpt),
                 operation="control.decode",
                 code="invalid_response",
-                details={"method": method, "path": path},
+                details={"method": method, "path": safe_path},
             ) from e
 
-        # entry.cgi envelope: {"code":0,"message":"success", ...payload...}.
-        if isinstance(data, dict) and data.get("code", 0) != 0:
-            log.error("entry.cgi API error method=%s path=%s code=%s message=%s",
-                      method, path, data.get("code"), data.get("message"))
-            raise DeviceControlError(
-                "entry.cgi %s %s -> code=%s message=%s"
-                % (method, path, data.get("code"), data.get("message")),
-                operation="control.request",
-                details={"method": method, "path": path,
-                         "native_code": data.get("code"),
-                         "message": data.get("message")},
+        allowed_types = (dict, list) if allow_list else (dict,)
+        if not isinstance(data, allowed_types):
+            log.error("entry.cgi unexpected JSON type method=%s path=%s type=%s",
+                      method, safe_path, type(data).__name__)
+            raise TransportError(
+                "entry.cgi %s %s -> unexpected JSON type %s"
+                % (method, safe_path, type(data).__name__),
+                operation="control.decode",
+                code="invalid_response",
+                details={"method": method, "path": safe_path,
+                         "json_type": type(data).__name__},
             )
-        log.debug("entry.cgi request succeeded method=%s path=%s", method, path)
+
+        # entry.cgi envelope: {"code":0,"message":"success", ...payload...}.
+        if isinstance(data, dict) and "code" in data:
+            code = data["code"]
+            if type(code) is not int or code != 0:
+                safe_code = code if type(code) is int else ("<redacted>" if sensitive else code)
+                msg = "<redacted>" if sensitive else data.get("message")
+                log.error("entry.cgi API error method=%s path=%s code=%s message=%s",
+                          method, safe_path, safe_code, msg)
+                raise DeviceControlError(
+                    "entry.cgi %s %s -> code=%s message=%s"
+                    % (method, safe_path, safe_code, msg),
+                    operation="control.request",
+                    details={"method": method, "path": safe_path,
+                             "native_code": safe_code,
+                             "message": msg},
+                )
+        log.debug("entry.cgi request succeeded method=%s path=%s", method, safe_path)
         return data if isinstance(data, dict) else {"data": data}
 
     def _inference_query(self) -> str:
@@ -319,6 +422,190 @@ class CgiControl(ControlPlane):
         {"iEnable","sModel","iFPS","iActualFPS","sStatus", ...}.
         """
         return self._request("GET", self._inference_query())
+
+    # -- System info & operations ------------------------------------------- #
+    def get_device_info(self) -> dict[str, Any]:
+        """Read device hardware/firmware identity (GET /system/device-info)."""
+        return self._request("GET", DEVICE_INFO_PATH)
+
+    def get_resource_info(self) -> dict[str, Any]:
+        """Read CPU, NPU, memory, and storage utilization (GET /system/resource-info)."""
+        return self._request("GET", RESOURCE_INFO_PATH)
+
+    def reboot(self) -> dict[str, Any]:
+        """Request a device reboot (POST /system/reboot)."""
+        return self._request("POST", REBOOT_PATH)
+
+    # -- Network & Wi-Fi ---------------------------------------------------- #
+    def get_lan_info(self) -> dict[str, Any]:
+        """Read wired Ethernet configuration/status (GET /network/lan)."""
+        return self._request("GET", LAN_INFO_PATH)
+
+    def get_wlan_info(self) -> dict[str, Any]:
+        """Read wireless interface configuration/status (GET /network/wlan)."""
+        return self._request("GET", WLAN_INFO_PATH)
+
+    def get_wifi_status(self) -> dict[str, Any]:
+        """Read Wi-Fi radio and association status (GET /network/wifi-status)."""
+        return self._request("GET", WIFI_STATUS_PATH)
+
+    def set_wifi_power(self, enabled: bool) -> dict[str, Any]:
+        """Toggle Wi-Fi radio power (POST /network/wifi-status?power=on|off)."""
+        if not isinstance(enabled, bool):
+            raise InputValidationError(
+                "enabled must be bool",
+                operation="control.set_wifi_power",
+                details={"enabled": repr(enabled)},
+            )
+        state = "on" if enabled else "off"
+        return self._request("POST", f"{WIFI_STATUS_PATH}?power={state}")
+
+    def scan_wifi(self) -> list[dict[str, Any]]:
+        """Scan visible Wi-Fi networks (GET /network/wifi-list)."""
+        resp = self._request("GET", WIFI_LIST_PATH, allow_list=True)
+        items: Any = None
+        for key in ("data", "list", "wifiList"):
+            candidate = resp.get(key)
+            if isinstance(candidate, list):
+                items = candidate
+                break
+        if items is None or not all(isinstance(entry, dict) for entry in items):
+            raise TransportError(
+                "entry.cgi GET /network/wifi-list -> expected a JSON list of Wi-Fi entries",
+                operation="control.scan_wifi",
+                code="invalid_response",
+                details={"path": WIFI_LIST_PATH},
+            )
+        return items
+
+    def connect_wifi(
+        self,
+        ssid: str,
+        password: str = "",
+        *,
+        bssid: Optional[str] = None,
+        extra: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Connect the device to a Wi-Fi network (POST /network/wifi).
+
+        Credentials are never logged or embedded in error messages.
+        """
+        if not isinstance(ssid, str) or not ssid.strip():
+            raise InputValidationError(
+                "ssid must be a non-empty string",
+                operation="control.connect_wifi",
+            )
+        if not isinstance(password, str):
+            raise InputValidationError(
+                "password must be a string",
+                operation="control.connect_wifi",
+            )
+        payload: dict[str, Any] = {"sSsid": ssid, "sPassword": password}
+        if bssid is not None:
+            if not isinstance(bssid, str) or not bssid.strip():
+                raise InputValidationError(
+                    "bssid must be a non-empty string when provided",
+                    operation="control.connect_wifi",
+                )
+            payload["sBssid"] = bssid
+        if extra is not None:
+            if not isinstance(extra, dict):
+                raise InputValidationError(
+                    "extra must be a dict when provided",
+                    operation="control.connect_wifi",
+                )
+            for key, value in extra.items():
+                if not isinstance(key, str):
+                    raise InputValidationError(
+                        "extra keys must be strings",
+                        operation="control.connect_wifi",
+                    )
+                if key not in ("sSsid", "sPassword", "sBssid"):
+                    payload[key] = value
+        try:
+            body = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise InputValidationError(
+                "connect_wifi payload is not JSON-serializable",
+                operation="control.connect_wifi",
+            ) from exc
+        return self._request("POST", WIFI_CONNECT_PATH, body=body, sensitive=True)
+
+    def check_internet(self, refresh: bool = False) -> dict[str, Any]:
+        """Check Internet reachability (GET /network/wifi-internet?refresh=0|1)."""
+        if not isinstance(refresh, bool):
+            raise InputValidationError(
+                "refresh must be bool",
+                operation="control.check_internet",
+                details={"refresh": repr(refresh)},
+            )
+        flag = 1 if refresh else 0
+        return self._request("GET", f"{WIFI_INTERNET_PATH}?refresh={flag}")
+
+    # -- Audio enhancement -------------------------------------------------- #
+    def get_audio_enhance(self) -> dict[str, Any]:
+        """Read firmware audio enhancement (VQE/AEC) state (GET /audio/enhance)."""
+        return self._request("GET", AUDIO_ENHANCE_PATH)
+
+    def set_audio_enhance(self, enabled: bool) -> dict[str, Any]:
+        """Enable or disable firmware audio enhancement (POST /audio/enhance)."""
+        if not isinstance(enabled, bool):
+            raise InputValidationError(
+                "enabled must be bool",
+                operation="control.set_audio_enhance",
+                details={"enabled": repr(enabled)},
+            )
+        body = json.dumps({"iEnable": 1 if enabled else 0}).encode("utf-8")
+        return self._request("POST", AUDIO_ENHANCE_PATH, body=body)
+
+    # -- Storage & capture -------------------------------------------------- #
+    def trigger_capture(
+        self,
+        *,
+        output: Optional[str] = None,
+        format: str = "JPG",
+        video_length_seconds: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Trigger a firmware-managed capture (POST /record/capture/start)."""
+        if not isinstance(format, str) or not format.strip():
+            raise InputValidationError(
+                "format must be a non-empty string",
+                operation="control.trigger_capture",
+                details={"format": repr(format)},
+            )
+        fmt = format.strip().upper()
+        if fmt not in _CAPTURE_FORMATS:
+            raise InputValidationError(
+                f"format must be one of {sorted(_CAPTURE_FORMATS)}, got {format!r}",
+                operation="control.trigger_capture",
+                details={"format": format, "allowed": sorted(_CAPTURE_FORMATS)},
+            )
+        payload: dict[str, Any] = {"sFormat": fmt}
+        if output is not None:
+            if (not isinstance(output, str) or not output.strip()
+                    or "\x00" in output or not output.startswith("/")):
+                raise InputValidationError(
+                    "output must be a non-empty absolute on-device path",
+                    operation="control.trigger_capture",
+                    details={"output": repr(output)},
+                )
+            payload["sOutput"] = output
+        if video_length_seconds is not None:
+            if (isinstance(video_length_seconds, bool)
+                    or not isinstance(video_length_seconds, int)
+                    or video_length_seconds <= 0):
+                raise InputValidationError(
+                    "video_length_seconds must be a positive integer",
+                    operation="control.trigger_capture",
+                    details={"video_length_seconds": repr(video_length_seconds)},
+                )
+            payload["iVideoLengthSeconds"] = video_length_seconds
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        return self._request("POST", CAPTURE_START_PATH, body=body)
+
+    def get_capture_status(self) -> dict[str, Any]:
+        """Read firmware capture pipeline status (GET /record/capture/status)."""
+        return self._request("GET", CAPTURE_STATUS_PATH)
 
     def snapshot(self) -> bytes:
         """Grab one frame via the kit FrameSource and return JPEG bytes.
