@@ -3,12 +3,12 @@
   "id": "acoustic-camera",
   "name": "Acoustic Camera",
   "name_zh": "声学相机",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "self-hosted",
   "entry": "app.py",
   "author": "reCamera Pro Demo",
   "release": {
-    "sequence": 1,
+    "sequence": 2,
     "channel": "stable"
   },
   "compatibility": {
@@ -110,8 +110,8 @@
     "media_type": "image/png"
   },
   "image": "/appcenter/apps/acoustic-camera.png",
-  "description": "Locate sound sources with the Seeed Studio 16 Mic Array (XU316, 96 kHz v0.0.3 firmware) on reCamera Pro. 96 kHz wideband MUSIC compares phase across 16 microphones to find the strongest direction in a selectable 0.5-40 kHz band, reads its frequency and level, and overlays the heatmap on live video (go2rtc main / FFmpeg RTSP preview). Sound map works without video. Requires one 16 Mic Array connected over USB 2.0 High Speed; the 48 kHz firmware is incompatible. Bilingual EN/中文 web UI on port 8093. Trusted LAN only: no login or transport encryption. Source repository: https://github.com/respeaker/16micarray_acoustic_camera",
-  "description_zh": "在 reCamera Pro 上用 Seeed Studio 16 Mic Array（XU316，96 kHz v0.0.3 固件）定位声源。96 kHz 宽带 MUSIC 比较 16 路麦克风的相位关系，在可选的 0.5-40 kHz 频段内找出最强方向，读取其频率与电平，并把热力图叠加到实时视频（go2rtc 主码流 / FFmpeg RTSP 预览）。声场图无需视频即可工作。需通过 USB 2.0 High Speed 连接一块 16 Mic Array；48 kHz 固件不兼容。端口 8093 提供中英双语 Web 界面。仅限可信局域网：无登录与传输加密。源码仓库：https://github.com/respeaker/16micarray_acoustic_camera",
+  "description": "Locate sound sources with the Seeed Studio 16 Mic Array (XU316, 96 kHz v0.0.3 firmware) on reCamera Pro. 96 kHz wideband MUSIC compares phase across 16 microphones to find the strongest direction in a selectable 0.5-40 kHz band, reads its frequency and level, and overlays the heatmap on live video (go2rtc main / FFmpeg RTSP preview). Sound map works without video. Requires one 16 Mic Array connected over USB 2.0 High Speed; the 48 kHz firmware is incompatible. Bilingual EN/中文 web UI on port 8093. Requires the development boot.img (USB audio kernel); the app enables USB host mode automatically at startup. Trusted LAN only: no login or transport encryption. Source repository: https://github.com/respeaker/16micarray_acoustic_camera",
+  "description_zh": "在 reCamera Pro 上用 Seeed Studio 16 Mic Array（XU316，96 kHz v0.0.3 固件）定位声源。96 kHz 宽带 MUSIC 比较 16 路麦克风的相位关系，在可选的 0.5-40 kHz 频段内找出最强方向，读取其频率与电平，并把热力图叠加到实时视频（go2rtc 主码流 / FFmpeg RTSP 预览）。声场图无需视频即可工作。需通过 USB 2.0 High Speed 连接一块 16 Mic Array；48 kHz 固件不兼容。端口 8093 提供中英双语 Web 界面。需研发 boot.img（USB audio 内核）支持，App 启动时自动启用 USB host。仅限可信局域网：无登录与传输加密。源码仓库：https://github.com/respeaker/16micarray_acoustic_camera",
   "scene": "Interaction & Control",
   "scene_zh": "交互控制",
   "webui": {
