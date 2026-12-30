@@ -15,9 +15,49 @@ from mic16.usb_identity import ArrayError, alsa_device
 
 BLOCK = SAMPLES * 16 * 4
 
+# After the wrapper forces USB host, the array needs ~8-10s to enumerate and
+# create its ALSA card. Retry detection with a bounded window before reporting
+# a real error; the UI shows a "detecting" notice meanwhile.
+DETECT_TOTAL_S = 30.0
+DETECT_INTERVAL_S = 2.0
+ARRAY_USB_IDS = {("2886", "0201"), ("2886", "0202")}
+
 
 def device():
     return alsa_device(fs=FS)
+
+
+def usb_array_present():
+    """lsusb-equivalent sysfs check: is the array visible on the USB bus?"""
+    try:
+        entries = list(Path("/sys/bus/usb/devices").iterdir())
+    except OSError:
+        return False
+    for dev in entries:
+        try:
+            vid = (dev / "idVendor").read_text().strip().lower()
+            pid = (dev / "idProduct").read_text().strip().lower()
+        except OSError:
+            continue
+        if (vid, pid) in ARRAY_USB_IDS:
+            return True
+    return False
+
+
+def classify(exc):
+    """arrayMissing + array visible on USB but no ALSA card => the kernel has
+    no USB audio support (factory boot.img). Identification logic itself stays
+    in mic16/usb_identity.py, untouched."""
+    if (
+        isinstance(exc, ArrayError)
+        and exc.code == "arrayMissing"
+        and usb_array_present()
+    ):
+        return ArrayError(
+            "kernelNoUsbAudio",
+            "当前内核缺少 USB audio 支持，请刷入研发 boot.img 后重试",
+        )
+    return exc
 
 
 def counters():
@@ -66,13 +106,13 @@ class Service:
         }
         self.laststats = now
 
-    async def capture(self, q):
+    async def capture(self, q, dev):
         proc = await asyncio.create_subprocess_exec(
             "arecord",
             "-q",
             "--fatal-errors",
             "-D",
-            device(),
+            dev,
             "-c",
             "16",
             "-r",
@@ -93,10 +133,15 @@ class Service:
                     async with asyncio.timeout(2):
                         raw = await proc.stdout.readexactly(BLOCK)
                 except asyncio.IncompleteReadError:
+                    err = (await proc.stderr.read(512)).decode(errors="replace")
+                    if "busy" in err.lower():
+                        raise ArrayError(
+                            "arrayBusy",
+                            "阵列正被其他程序占用（如系统声学服务），请停止占用后重试",
+                        ) from None
                     raise ArrayError(
                         "inputInterrupted",
-                        (await proc.stderr.read(512)).decode(errors="replace")
-                        or "16 Mic Array 输入中断",
+                        err or "16 Mic Array 输入中断",
                     ) from None
                 if q.full():
                     q.get_nowait()
@@ -139,16 +184,39 @@ class Service:
             )
             self.publish(data, pixels)
 
+    async def detect_device(self):
+        """Bounded retry (<=30s, every 2s) while the array enumerates."""
+        deadline = time.monotonic() + DETECT_TOTAL_S
+        while True:
+            try:
+                return await asyncio.to_thread(device)
+            except ArrayError as exc:
+                exc = classify(exc)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or exc.code == "arrayMultiple":
+                    raise exc
+                self.publish(
+                    {
+                        "state": "detecting",
+                        "code": "arrayDetecting",
+                        "message": str(exc)[:180],
+                        "errors": self.errors,
+                    }
+                )
+                await asyncio.sleep(min(DETECT_INTERVAL_S, remaining))
+
     async def run(self):
         while True:
-            q = asyncio.Queue(maxsize=1)
-            engine = await asyncio.to_thread(Engine)
-            await asyncio.to_thread(engine.warm, self.settings)
-            tasks = [
-                asyncio.create_task(self.capture(q)),
-                asyncio.create_task(self.process(q, engine)),
-            ]
+            tasks = []
             try:
+                dev = await self.detect_device()
+                q = asyncio.Queue(maxsize=1)
+                engine = await asyncio.to_thread(Engine)
+                await asyncio.to_thread(engine.warm, self.settings)
+                tasks = [
+                    asyncio.create_task(self.capture(q, dev)),
+                    asyncio.create_task(self.process(q, engine)),
+                ]
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for t in done:
                     t.result()
