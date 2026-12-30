@@ -51,6 +51,7 @@ const i18n = (() => {
     quiet: ["Below threshold", "低于触发阈值"],
     active: ["Located", "已定位"],
     error: ["Capture error", "采集异常"],
+    detecting: ["Detecting array", "正在检测阵列"],
     paused: ["Paused", "已暂停"],
     measured: ["Measured", "实测"],
     learning: ["Keep quiet", "保持安静"],
@@ -70,6 +71,15 @@ const i18n = (() => {
     subResolution: ["Preview · 640 × 360", "兼容 · 640 × 360"],
     videoLag: ["Video delayed…", "视频延迟…"],
     captureRetry: ["Capture failed. Retrying…", "采集失败，正在重试…"],
+    arrayDetecting: ["Detecting 16 Mic Array…", "正在检测阵列…"],
+    kernelNoUsbAudio: [
+      "The current kernel lacks USB audio support. Flash the development boot.img and retry.",
+      "当前内核缺少 USB audio 支持，请刷入研发 boot.img 后重试。",
+    ],
+    arrayBusy: [
+      "The array is in use by another program (e.g. the system acoustics service). Stop it and retry.",
+      "阵列正被其他程序占用（如系统声学服务），请停止占用后重试。",
+    ],
     captureTimeout: [
       "Audio capture timed out. Retrying…",
       "采集超时，正在重试…",
