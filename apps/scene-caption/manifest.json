@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 9,
+    "sequence": 11,
     "channel": "stable"
   },
   "compatibility": {
@@ -30,11 +30,6 @@
         "required": true
       },
       {
-        "name": "npu.rknn",
-        "mode": "exclusive",
-        "required": true
-      },
-      {
         "name": "rga",
         "mode": "shared",
         "required": true
@@ -46,7 +41,7 @@
       }
     ],
     "limits": {
-      "memory_mb": 896,
+      "memory_mb": 768,
       "cpu_percent": 300,
       "storage_mb": 8,
       "shutdown_grace_sec": 90
@@ -103,7 +98,7 @@
   "id": "scene-caption",
   "name": "Scene Caption",
   "name_zh": "VLM 画面描述",
-  "version": "0.4.1",
+  "version": "0.4.3",
   "type": "self-hosted",
   "entry": "app.py",
   "author": "reCamera",

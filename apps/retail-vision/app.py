@@ -29,11 +29,15 @@ from kit.app import App, run_app
 from kit.logic.recording import request_configured_recording
 from kit.runtime.postprocess.detect import postprocess
 from kit import events as E
-from kit.logic.tracker import Tracker, TrackerConfig
 from kit.logic.zones import (
-    ZoneCounter, LineCounter, Dwell, DwellConfig, RollingWindow,
+    ZoneCounter, Dwell, DwellConfig, RollingWindow,
     StateCount, ENGAGED, ASSISTANCE,
 )
+# Copies of kit/logic/, because the kit in released firmware (0.4.0) counts a person
+# who stands on the line again and again. Once firmware with kit 0.4.1 is common,
+# import both from kit.logic, delete the copies and require kit_api >=0.4.1.
+from line_crossing import LineCounter
+from tracker import Tracker, TrackerConfig
 
 PERSON_CLS = 0  # COCO 'person'
 
@@ -176,7 +180,8 @@ class RetailVisionApp(App):
 
             # -- 4. entry/exit: line crossings if configured, else appearance #
             if self.line.enabled:
-                for ev in self.line.update(tracks):
+                for ev in self.line.update(self.tracker.all_tracks(), frame.pts,
+                                           self.tracker.removed_ids):
                     events.append({"kind": "line_cross", **ev})
                 entry, exit_ = self.line.entry_count, self.line.exit_count
             else:

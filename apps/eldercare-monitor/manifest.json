@@ -1,14 +1,14 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 6,
+    "sequence": 13,
     "channel": "stable"
   },
   "compatibility": {
     "platform_profile": "rv1126b-linux-gnu-cp311-rknn232-v1",
     "arch": "aarch64",
     "python": "==3.11.*",
-    "kit_api": ">=0.3,<1",
+    "kit_api": ">=0.4,<1",
     "sdk_abi": ">=1.3,<2",
     "rknn_runtime": "==2.3.2"
   },
@@ -203,7 +203,7 @@
       }
     ],
     "limits": {
-      "memory_mb": 768,
+      "memory_mb": 512,
       "cpu_percent": 400,
       "storage_mb": 256,
       "shutdown_grace_sec": 15
@@ -261,7 +261,7 @@
   "id": "eldercare-monitor",
   "name": "Elder Care Monitor",
   "name_zh": "居家养老监控",
-  "version": "0.1.0",
+  "version": "0.1.8",
   "image": "/appcenter/apps/eldercare-monitor.png",
   "icon": {
     "path": "icon.png",
@@ -306,7 +306,7 @@
   "ui": {
     "overlay": {
       "entry": "web/overlay.html",
-      "sha256": "cea642f39092b63ac9831a4ffe4282629cbf827cac4cacbfd257d63881f0b62f"
+      "sha256": "84b033be7a8b82684536af5ea0fb59012f3eb0ecfa41a8bb55e3c45e5ecbafeb"
     }
   },
   "render": {

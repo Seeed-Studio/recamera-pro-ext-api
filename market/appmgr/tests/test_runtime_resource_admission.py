@@ -392,6 +392,24 @@ def test_runtime_status_reports_memory_uncapped_but_storage_reserved_by_default(
     assert policy["managed_storage_cap_mb"] == 8192
 
 
+def test_default_system_memory_headroom_is_96_mb(tmp_path, monkeypatch):
+    monkeypatch.delenv("APPMGR_SYSTEM_MEMORY_HEADROOM_MB", raising=False)
+    sample = {"mem_available_mb": 415, "storage_free_mb": 9999,
+              "temperature_c": 50.0}
+    manager = resources.ResourceManager(
+        str(tmp_path / "resources.json"), runtime_probe=lambda: dict(sample))
+
+    assert manager.runtime_status()["policy"]["system_memory_headroom_mb"] == 96
+
+    plan = resources.plan_manifest(_manifest("headroom-check", memory=320))
+    with pytest.raises(resources.ResourceBusy, match="96 MiB system headroom") as caught:
+        manager.reserve("headroom-check", "instance-a", 1, plan)
+    assert caught.value.resource == "memory.available-mb"
+
+    sample["mem_available_mb"] = 416
+    assert manager.reserve("headroom-check", "instance-a", 1, plan)
+
+
 def test_explicit_zero_disables_storage_declared_budget_cap(
         tmp_path, monkeypatch):
     monkeypatch.setenv("APPMGR_MANAGED_STORAGE_CAP_MB", "0")

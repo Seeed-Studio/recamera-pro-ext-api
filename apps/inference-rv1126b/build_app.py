@@ -216,8 +216,8 @@ def build_app(sdk_root, wheelhouse, model_root, out, *, engine_root, source_lock
     with tempfile.TemporaryDirectory(prefix="inference-app-") as temporary:
         app = Path(temporary) / "app"
         app.mkdir()
-        shutil.copyfile(Path(__file__).parent / "app.py", app / "app.py")
-        shutil.copyfile(Path(__file__).parent / "icon.jpg", app / "icon.jpg")
+        for name in ("app.py", "workflow_startup.py", "icon.jpg"):
+            shutil.copyfile(Path(__file__).parent / name, app / name)
         if source_lock is not None:
             (app / "engine-source.json").write_text(
                 json.dumps(source_lock, indent=2) + "\n"

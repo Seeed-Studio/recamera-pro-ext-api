@@ -598,6 +598,8 @@ for m in app.models:
   （模型 URL 与 catalog 里 `models[]` 的 url 逐字对齐）。
 - **传后回校**：每个对象 `ossutil cp` 上传后**下载回来比对 sha256**——`ossutil` 报成功 ≠ 字节真能从 CDN 取到。
 - **顺序**：先包、再共享模型、**catalog.json 最后传**（等所有包/模型确认 live，目录才不会指向尚未落地的包）。
+- **catalog.json 的类型固定为 `application/octet-stream`**：`application/json` 可能被 OSS 或 CDN 压缩成 gzip，
+  设备拒收压缩的目录，应用商店打不开。手动上传或回滚目录时也要带上这个类型。
 - **`.sig` 不上传**：签名嵌在 catalog 里，设备用内置公钥验，边车文件无需上 CDN。
 - **闸门**：默认 dry-run 只打印计划；**只有带 `--yes` 才真推**（生产 CDN 难撤回）。前提是
   `ossutil` 已配 + 包已 build+sign+catalog 已用 CDN base-url 重新生成。

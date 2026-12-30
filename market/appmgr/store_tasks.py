@@ -16,11 +16,19 @@ import threading
 import time
 import uuid
 
-from . import operations, paths, signing, store_download, uploads
+from . import operations, paths, signing, store_cache, store_download, uploads
 
 
 TERMINAL = frozenset(("succeeded", "failed", "cancelled"))
 DOWNLOADING = frozenset(("queued", "downloading", "preflighting"))
+_NON_RETRYABLE_INSTALL_ERRORS = frozenset((
+    "firmwareIncompatible", "firmwareVersionUnknown",
+    "featureIncompatible", "kitIncompatible", "sdkIncompatible",
+    "rknnIncompatible", "firmwareApiIncompatible",
+    "storeSignatureUnverified", "storeManifestMismatch",
+    "storeManifestUnsupported", "storeExternalModelsUnsupported",
+    "storePackageHashMismatch", "storePackageInvalid",
+))
 MAX_HISTORY = 50
 MAX_ACTIVE = 4
 MAX_JOURNAL_BYTES = 2 * 1024 * 1024
@@ -148,6 +156,10 @@ class StoreTaskManager:
             if changed:
                 record.update(status=status, operation_id=operation["id"],
                               error=error, updated_at=time.time())
+                if status == "succeeded":
+                    store_cache.discard(record["package_sha256"])
+                elif status == "failed" and (error or {}).get("code") in _NON_RETRYABLE_INSTALL_ERRORS:
+                    store_cache.discard(record["package_sha256"])
             return changed
         if record["status"] in TERMINAL:
             return False
@@ -265,6 +277,7 @@ class StoreTaskManager:
                 # The v1 cancellation callback shares its finalize lock with
                 # POST /apps, including callers outside the store UI.
                 self.discard(record["upload_id"])
+            store_cache.discard(record["package_sha256"])
             record.update(status="cancelled", updated_at=time.time(), error=None)
             self._save()
             return self._public(record)
@@ -279,6 +292,24 @@ class StoreTaskManager:
             self._sync(record)
             if record["status"] not in {"awaiting_confirmation", "installing", "succeeded"}:
                 raise StoreTaskConflict("store task is not ready for installation")
+            if record["status"] == "awaiting_confirmation" and record.get("upload_id"):
+                # Snapshot the verified package into the bounded store-cache
+                # (zero-copy hardlink on the same filesystem) before finalize
+                # submits the single-use upload, so transient install failures
+                # can retry without re-downloading. Never caches tampered bytes.
+                try:
+                    staged = uploads.load(record["upload_id"])
+                    if staged.get("status") == "preflighted":
+                        store_cache.store_complete(
+                            record["package_sha256"],
+                            staged["package_path"],
+                            app_id=record["app_id"],
+                            version=record["version"],
+                            filename=staged["filename"],
+                            size=staged["size"],
+                        )
+                except (OSError, ValueError):
+                    pass
             # do_v1_install re-verifies bytes, permissions, signature identity,
             # upgrade confirmations and idempotent request fingerprints.
             result = self.finalize({**body, "upload_id": record["upload_id"]})
@@ -312,12 +343,24 @@ class StoreTaskManager:
         app = store_download.resolve_app(record["app_id"], record["version"],
             package_sha256=record["package_sha256"], cancelled=cancelled)
         package = app["package"]
+        store_cache.evict_for_space(package["size"], keep_sha256=package["sha256"])
         self._progress(task_id, 0, package["size"])
-        upload = uploads.receive_download(package["filename"], package["size"], package["sha256"],
-            lambda package_path, signature_path: store_download.download_package(
+
+        def acquire(package_path, signature_path):
+            if store_cache.restore_verified(
+                    package["sha256"], package["size"], package["signature"],
+                    package_path, signature_path):
+                self._progress(task_id, package["size"], package["size"])
+                return
+            resume = store_cache.partial_path(package["sha256"])
+            store_download.download_package(
                 app, package_path, signature_path, max_package_bytes=paths.MAX_PKG_BYTES,
                 max_signature_bytes=uploads.MAX_SIGNATURE_BYTES, cancelled=cancelled,
-                on_progress=lambda loaded, total: self._progress(task_id, loaded, total)),
+                on_progress=lambda loaded, total: self._progress(task_id, loaded, total),
+                resume_path=resume)
+
+        upload = uploads.receive_download(package["filename"], package["size"], package["sha256"],
+            acquire,
             on_reserved=lambda upload_id: self._update(task_id, upload_id=upload_id))
         if cancelled():
             raise StoreTaskError("store_cancelled", "Download cancelled")
@@ -354,6 +397,7 @@ class StoreTaskManager:
             except BaseException as exc:
                 with self._lock:
                     record = self._find(task_id)
+                    failed_phase = record["status"]
                     self._discard(record)
                     cancelled = event.is_set() and not self._closed
                     error_code = getattr(exc, "code", None)
@@ -363,7 +407,9 @@ class StoreTaskManager:
                         elif isinstance(exc, (uploads.StagingQuotaError, OSError)):
                             error_code = "storePackageWriteFailed"
                         else:
-                            error_code = "storePreflightFailed" if record["status"] == "preflighting" else "storeDownloadFailed"
+                            error_code = "storePreflightFailed" if failed_phase == "preflighting" else "storeDownloadFailed"
+                    if cancelled or failed_phase == "preflighting" or error_code in _NON_RETRYABLE_INSTALL_ERRORS:
+                        store_cache.discard(record["package_sha256"])
                     record.update(status="cancelled" if cancelled else "failed", updated_at=time.time(),
                         error=None if cancelled else {"code": "storeInterrupted" if self._closed else error_code,
                                                      "message": str(exc)[:1000],

@@ -12,7 +12,7 @@ import os
 import tempfile
 from typing import Any
 
-from . import operations, paths
+from . import operations, paths, workflow_ui
 
 
 SCHEMA_VERSION = 1
@@ -46,6 +46,35 @@ def _revision(value: Any) -> bool:
 
 def _app_id(value: Any) -> bool:
     return isinstance(value, str) and paths.valid_app_id(value)
+
+
+def supports_browser_drawing(manifest: dict) -> bool:
+    """Match the drawing switch offered by App Center for this package."""
+    if workflow_ui.supported(manifest):
+        return True
+    render = manifest.get("render")
+    if isinstance(render, dict):
+        if any(isinstance(render.get(key), dict) for key in ("boxes", "quads", "keypoints", "geometry")):
+            return True
+        if not isinstance(render.get("schema_version"), bool) and render.get("schema_version") == 1:
+            return False
+
+    # Older renderers use direct output fields with an unambiguous coordinate space.
+    output = manifest.get("output")
+    if (not isinstance(output, dict) or output.get("contract_version") != 2
+            or not isinstance(output.get("fields"), list)):
+        return False
+    for path, allowed in (
+        ("results[].box", ("pixel_xyxy", "normalized_xyxy")),
+        ("results[].quad", ("pixel_quad", "normalized_quad")),
+        ("results[].keypoints", ("pixel_points", "normalized_points")),
+    ):
+        coords = [field.get("coord") for field in output["fields"]
+                  if isinstance(field, dict) and field.get("from") == path
+                  and field.get("derived") is not True]
+        if coords and coords[0] in allowed and all(coord == coords[0] for coord in coords):
+            return True
+    return False
 
 
 def validate_request(incoming: Any) -> tuple[bool, int]:
@@ -139,8 +168,8 @@ def replace(app_id: str, enabled: bool, expected_revision: int) -> dict:
     return _update(document, app_id, enabled)
 
 
-def reset_for_lifecycle(app_id: str) -> dict:
-    """Under busy gate, fence a fresh install or record a completed uninstall."""
+def reset_for_lifecycle(app_id: str, *, enabled: bool = False) -> dict:
+    """Under busy gate, persist an installation default or an uninstall tombstone."""
     if not _app_id(app_id):
         raise BrowserOverlayError("app_id", "invalid app id")
-    return _update(load(), app_id, False)
+    return _update(load(), app_id, enabled)

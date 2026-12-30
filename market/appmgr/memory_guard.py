@@ -25,13 +25,13 @@ class MemoryPressureError(RuntimeError):
 
 @dataclass(frozen=True)
 class Policy:
-    warning_mb: float = 320
-    low_mb: float = 256
-    critical_mb: float = 128
-    recovery_mb: float = 384
+    warning_mb: float = 224
+    low_mb: float = 160
+    critical_mb: float = 96
+    recovery_mb: float = 256
     warning_seconds: float = 30
     low_seconds: float = 10
-    recovery_seconds: float = 60
+    recovery_seconds: float = 30
     warmup_seconds: float = 120
     growth_window_seconds: float = 300
     growth_mb: float = 64

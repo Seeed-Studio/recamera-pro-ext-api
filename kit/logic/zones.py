@@ -8,7 +8,8 @@ operate on `Track` objects (or any object exposing `.foot`, `.prev_foot`,
 
   ZoneCounter  -- occupancy inside a normalised polygon (foot-point test).
   LineCounter  -- directed entry/exit counting across a normalised segment
-                  (cross-product sign decides in vs out), one count per crossing.
+                  (cross-product sign decides in vs out), one count per person
+                  who walks across.
   Dwell        -- per-track stationary state machine (browsing / engaged /
                   assistance) with the C++ decay-tolerant stationary counter.
   RollingWindow-- occupancy median-smoothing + peak / averages over a time window.
@@ -22,7 +23,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Deque, Dict, List, Optional, Sequence, Tuple
 
-from kit.logic.geometry import point_in_polygon, segment_crossing
+from kit.logic.geometry import point_in_polygon
+from kit.logic.line_crossing import LineCounter  # noqa: F401 - callers import it from here
 
 # Dwell states (retail semantics). BROWSING = transient/dwelling, ENGAGED =
 # stationary past the engaged threshold (驻足), ASSISTANCE = stationary long
@@ -65,64 +67,6 @@ class ZoneCounter:
 
     def count(self, tracks: Sequence) -> int:
         return len(self.inside(tracks))
-
-
-# --------------------------------------------------------------------------- #
-# Entry / exit line
-# --------------------------------------------------------------------------- #
-class LineCounter:
-    """Directed entry/exit counting across a finite normalised segment a->b.
-
-    Each frame, a track's previous foot -> current foot segment is tested for a
-    genuine crossing of a->b (both segments must strictly straddle). A left->right
-    crossing (cross-product sign +1) counts as an ENTRY when `ab_in` is True,
-    else an EXIT; the sign flips for the opposite direction. Because it compares
-    consecutive foot points, each physical crossing is counted exactly once."""
-
-    def __init__(self, a: Optional[Sequence[float]] = None,
-                 b: Optional[Sequence[float]] = None, ab_in: bool = True) -> None:
-        self.a: Optional[Tuple[float, float]] = None
-        self.b: Optional[Tuple[float, float]] = None
-        self.ab_in = bool(ab_in)
-        self.entry_count = 0
-        self.exit_count = 0
-        if a is not None and b is not None:
-            self.set_line(a, b, ab_in)
-
-    def set_line(self, a: Sequence[float], b: Sequence[float],
-                 ab_in: bool = True) -> None:
-        self.a = (float(a[0]), float(a[1]))
-        self.b = (float(b[0]), float(b[1]))
-        self.ab_in = bool(ab_in)
-
-    @property
-    def enabled(self) -> bool:
-        return self.a is not None and self.b is not None
-
-    def update(self, tracks: Sequence) -> List[dict]:
-        """Test every track for a crossing this frame. Returns a list of
-        {"track_id","dir"} events ("in"/"out") and updates the counters."""
-        events: List[dict] = []
-        if not self.enabled:
-            return events
-        ax, ay = self.a
-        bx, by = self.b
-        for tr in tracks:
-            p0 = tr.prev_foot
-            p1 = tr.foot
-            if p0 == p1:
-                continue
-            d = segment_crossing(ax, ay, bx, by, p0[0], p0[1], p1[0], p1[1])
-            if d == 0:
-                continue
-            is_in = (d > 0) == self.ab_in
-            if is_in:
-                self.entry_count += 1
-            else:
-                self.exit_count += 1
-            events.append({"track_id": tr.track_id,
-                           "dir": "in" if is_in else "out"})
-        return events
 
 
 # --------------------------------------------------------------------------- #

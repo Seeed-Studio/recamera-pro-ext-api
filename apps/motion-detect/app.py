@@ -124,13 +124,23 @@ class MotionDetectApp(App):
     def _report(self, active, result, now, *, edge):
         scalars = {key: result[key] for key in
                    ("score", "changed_ratio", "changed_pixels")}
-        events = ([{"kind": "motion", **scalars}] if edge and active else [])
-        events.append({"kind": "motion_state", "motion": bool(active), **scalars})
+        state = {"kind": "motion_state", "motion": bool(active), **scalars}
+        mqtt_events = [state]
+        hub_events = [state]
+        if edge and active:
+            mqtt_events.insert(0, {"kind": "motion", **scalars})
+            hub_events.insert(0, {
+                "kind": "motion",
+                "edge": True,
+                "strength": scalars["score"],
+                "changed_ratio": scalars["changed_ratio"],
+                "changed_pixels": scalars["changed_pixels"],
+            })
         # HA keeps the original MqttSink formatter, topics, discovery and IDs.
         # Hub uses its own authenticated app envelope; it never reformats HA.
         if self._mqtt is not None:
-            self._mqtt.emit(events, now)
-        self._publish_hub(active, result, now, events=events)
+            self._mqtt.emit(mqtt_events, now)
+        self._publish_hub(active, result, now, events=hub_events)
 
     def _publish_hub(self, active, result, now, *, events=None):
         scalars = {key: result[key] for key in

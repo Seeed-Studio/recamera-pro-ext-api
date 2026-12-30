@@ -90,12 +90,13 @@ def _bootstrap_release_dependencies():
 _bootstrap_release_dependencies()
 
 from kit.app import App, run_app
+from workflow_startup import ACTIVE_ID, disable_editor, prepare_snapshot, validate_config
 
 
 def managed_access_config(config):
     """Persist a per-device credential before opening the LAN listener.
 
-    AppMgr's editor/results bridge reads this same managed configuration. Use
+    AppMgr's results bridge reads this same managed configuration. Use
     its atomic merge writer so the generated credential survives upgrades and
     is visible in the existing password field, without a firmware change.
     """
@@ -144,14 +145,14 @@ class InferenceEdgeApp(App):
         kit_app.open_result_sink = select_sink
 
     def setup(self, config):
-        config = managed_access_config(config)
+        config = managed_access_config(validate_config(config))
         super().setup(config)
         from kit.config import appdata_root, app_dir_of
 
         from inference.edge.settings import EdgeSettings
 
         self._edge_settings = EdgeSettings.from_app_config(
-            config,
+            {**config, "workflow_id": ACTIVE_ID},
             model_root=Path(app_dir_of(self)) / "models",
             storage_root=Path(appdata_root()).resolve() / self.id,
         )
@@ -160,6 +161,9 @@ class InferenceEdgeApp(App):
         self._http_error = None
 
     def prepare_runtime(self):
+        settings = self._edge_settings
+        prepare_snapshot(self.config, settings.storage_root)
+
         import cv2
         import uvicorn
 
@@ -168,11 +172,11 @@ class InferenceEdgeApp(App):
         from appmgr.workflow_model_contract import bindings
 
         cv2.setNumThreads(1)
-        settings = self._edge_settings
         store = RegisteredModelStore(settings.model_root, bindings(self.id, verify=True))
         manager = EdgeModelManager(store)
         store.validate(manager)
         application = create_app(settings, manager=manager)
+        disable_editor(application)
         self._application = application
         self._server = uvicorn.Server(
             uvicorn.Config(
@@ -204,25 +208,32 @@ class InferenceEdgeApp(App):
             if time.monotonic() >= deadline:
                 raise RuntimeError("Inference HTTP server startup exceeded 20 seconds")
             time.sleep(0.05)
-        # A selected Workflow is the app's deployed workload. READY requires
-        # its first successful frame, rather than just an open HTTP listener.
-        if settings.workflow_autostart:
-            deadline = time.monotonic() + 30
-            while application.state.video.status()["frames"] == 0:
-                state = application.state.deployment.status()
-                if state.get("error"):
-                    raise RuntimeError(state["error"]["message"])
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("Workflow did not produce its first result within 30 seconds")
-                time.sleep(0.05)
+        # Kit sends READY after this method returns. Only a successful result
+        # from the selected deployment can satisfy that contract.
+        deadline = time.monotonic() + 45
+        while True:
+            deployment = self._deployment_status()
+            video = application.state.video.status()
+            if (deployment["pipeline_id"] and deployment["pipeline_id"] == video["pipeline_id"]
+                    and video["frames"] > 0):
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Workflow did not produce its first result within 45 seconds")
+            time.sleep(0.05)
+
+    def _deployment_status(self):
+        if not self._http_thread.is_alive():
+            raise RuntimeError("Inference HTTP server exited") from self._http_error
+        state = self._application.state.deployment.status()
+        if state.get("error"):
+            raise RuntimeError(state["error"]["message"])
+        if state["status"] in {"stopped", "failed", "disabled"}:
+            raise RuntimeError("The deployed Workflow stopped")
+        return state
 
     def run(self):
         while not self._stop_flag:
-            if not self._http_thread.is_alive():
-                raise RuntimeError("Inference HTTP server exited") from self._http_error
-            state = self._application.state.deployment.status()
-            if self._edge_settings.workflow_autostart and state.get("error"):
-                raise RuntimeError(state["error"]["message"])
+            self._deployment_status()
             self.tick()
             time.sleep(0.1)
 

@@ -82,7 +82,7 @@ def test_first_preinstall_is_a_normal_installed_stopped_application(layout, monk
     listing = server.do_v1_apps()["apps"]
     motion = [item for item in listing if item["id"] == "motion-detect"]
     assert len(motion) == 1
-    assert motion[0]["version"] == "1.1.0"
+    assert motion[0]["version"] == info["version"]
     assert motion[0]["status"] == "stopped"
     assert motion[0].get("system") is not True
     settings = server.do_get_config("motion-detect")
@@ -211,7 +211,7 @@ def test_store_signed_upgrade_preserves_config_and_ignores_older_firmware(layout
     manifest_path = source / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["version"] = "1.2.0"
-    manifest["release"]["sequence"] = 3
+    manifest["release"]["sequence"] += 1
     manifest_path.write_text(json.dumps(manifest))
     package = build(str(source), str(root / "uploads"))
     private, public = root / "private.pem", root / "public.pem"

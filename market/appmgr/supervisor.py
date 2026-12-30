@@ -32,7 +32,7 @@ import threading
 import time
 from typing import Callable, Dict, List, Optional
 
-from . import kitversion, mqtt as mqttcfg, paths, pythonenv, voiceruntime
+from . import device_gateway, kitversion, mqtt as mqttcfg, paths, pythonenv, voiceruntime
 
 
 class SupervisorError(Exception):
@@ -919,10 +919,28 @@ def _build_env(app_id: str, manifest: dict, *, npu_managed: bool = False,
     env.pop("RECAMERA_RESULT_OSD", None)
     env.pop("RECAMERA_APP_INSTANCE", None)
     env.pop("RECAMERA_APP_GENERATION", None)
+    env.pop("RECAMERA_APP_TOKEN", None)
+    env.pop("RECAMERA_DEVICE_GATEWAY_URL", None)
     # Always canonicalise the app id for extension clients.  Previously every
     # Python process without a hand-written override announced itself as
     # ``python`` to the NPU broker.
     env["RECAMERA_APP_ID"] = app_id
+    device_api_scopes = (
+        (manifest.get("permissions") or {}).get("device_api")
+        if isinstance(manifest, dict) and isinstance(manifest.get("permissions"), dict)
+        else None
+    )
+    if isinstance(device_api_scopes, list) and device_api_scopes:
+        token = device_gateway.default_store().issue(
+            app_id,
+            device_api_scopes,
+            generation=int(instance_generation or 0),
+        )
+        env["RECAMERA_APP_TOKEN"] = token
+        env["RECAMERA_DEVICE_GATEWAY_URL"] = (
+            f"http://{paths.HTTP_HOST}:{paths.HTTP_PORT}"
+            "/api/app-center/v1/device-gateway"
+        )
     if normalise_managed_frame_stream_contract(
             frame_stream_contract)["kind"] == "frame.sock":
         # Dedicated frame-only opt-in: using the global adapter preference here
@@ -1389,15 +1407,21 @@ def start(app_id: str, *, wait_ready: bool = True,
     _clear_ready(app_id)
     env["APPMGR_READY_FILE"] = ready_path
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=d,
-        env=env,
-        stdout=write_fd,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        start_new_session=True,     # setsid: child is session+group leader, pgid == pid
-    )
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=d,
+            env=env,
+            stdout=write_fd,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,     # setsid: child is session+group leader, pgid == pid
+        )
+    except BaseException:
+        os.close(write_fd)
+        os.close(read_fd)
+        device_gateway.default_store().revoke(app_id)
+        raise
     os.close(write_fd)             # parent must not hold the write end
     pump = threading.Thread(
         target=_app_log_pump,
@@ -1426,6 +1450,7 @@ def start(app_id: str, *, wait_ready: bool = True,
     except Exception as e:
         # A run we cannot identify persistently is not supervisable.  Tear the
         # whole group down before surfacing the storage error.
+        device_gateway.default_store().revoke(app_id)
         _terminate_proc(app_id, proc, grace=0.0,
                         before_force_kill=before_force_kill)
         raise SupervisorError("failed to commit spawned run identity for %r: %s" %
@@ -1439,6 +1464,7 @@ def start(app_id: str, *, wait_ready: bool = True,
     # Startup failed: capture the cause, then guarantee teardown (no orphan) so
     # the caller's transactional rollback starts from a clean slate.
     reason = _startup_failure(app_id, proc, timeout)
+    device_gateway.default_store().revoke(app_id)
     _terminate_proc(app_id, proc,
                     before_force_kill=before_force_kill)
     raise SupervisorError(reason)
@@ -1658,6 +1684,7 @@ def stop(app_id: str, grace: float = 5.0,
     # a system-wide `pkill -x ffmpeg` added nothing for THIS app while killing
     # every unrelated ffmpeg on the box (another user's transcode, a debug pull).
     _clear_ready(app_id)
+    device_gateway.default_store().revoke(app_id)
     with _RUN_RECORD_LOCK:
         _clear_pidfile(app_id, pid)
         _clear_pgidfile(app_id, saved_pgid)

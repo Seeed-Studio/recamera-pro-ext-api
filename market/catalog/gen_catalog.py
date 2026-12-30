@@ -309,11 +309,59 @@ def with_firmware_notice(entry: dict) -> dict:
     }
 
 
+def _compatibility_summary(man: dict) -> dict | None:
+    if man.get("manifest_version") != 2 or not isinstance(man.get("compatibility"), dict):
+        return None
+    compat = man["compatibility"]
+    summary = {}
+    for key in ("firmware_version", "kit_api", "sdk_abi", "rknn_runtime", "firmware_api"):
+        if isinstance(compat.get(key), str) and compat[key]:
+            summary[key] = compat[key]
+    for key in ("requires_features", "optional_features"):
+        if isinstance(compat.get(key), list) and compat[key]:
+            summary[key] = list(compat[key])
+    return summary or None
+
+
+def _release_sort_key(entry: dict) -> tuple:
+    seq = entry.get("release_sequence")
+    seq_num = seq if isinstance(seq, int) and not isinstance(seq, bool) else -1
+    raw_ver = str(entry.get("version") or "")
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?", raw_ver)
+    if m:
+        core = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        is_stable = 1 if not m.group(4) else 0
+    else:
+        core = (0, 0, 0)
+        is_stable = 0
+    return (core, is_stable, seq_num, raw_ver)
+
+
+def _release_record(entry: dict) -> dict:
+    record = {
+        "version": entry["version"],
+        "arch": entry["arch"],
+        "package": entry["package"],
+        "models": entry["models"],
+    }
+    if "release_sequence" in entry:
+        record["release_sequence"] = entry["release_sequence"]
+    if "firmware_version" in entry:
+        record["firmware_version"] = entry["firmware_version"]
+    if "kit" in entry:
+        record["kit"] = entry["kit"]
+    if "compatibility" in entry:
+        record["compatibility"] = entry["compatibility"]
+    return record
+
+
 def build_catalog(dist_dir: str, base_url: str, models_dir: str = DEFAULT_MODELS_DIR,
                   models_spec_path: str = DEFAULT_MODELS_SPEC,
                   models_base_url: str | None = None,
                   runtimes_dir: str = DEFAULT_RUNTIMES_DIR,
-                  icons_dir: str = DEFAULT_ICONS_DIR, *, firmware_notices: bool = True) -> dict:
+                  icons_dir: str = DEFAULT_ICONS_DIR, *,
+                  firmware_notices: bool = True,
+                  multi_version: bool = False) -> dict:
     pkgs = sorted(glob.glob(os.path.join(dist_dir, "*.tar.gz")))
     if not pkgs:
         raise SystemExit(f"no *.tar.gz packages found in {dist_dir}")
@@ -326,6 +374,7 @@ def build_catalog(dist_dir: str, base_url: str, models_dir: str = DEFAULT_MODELS
     models_spec = _load_models_spec(models_spec_path)
     apps = []
     seen: dict[str, str] = {}   # id -> filename, to catch dup ids
+    grouped: dict[str, list[dict]] = {}
     for pkg in pkgs:
         filename = os.path.basename(pkg)
         try:
@@ -338,7 +387,7 @@ def build_catalog(dist_dir: str, base_url: str, models_dir: str = DEFAULT_MODELS
             print(f"skip  {filename}: manifest id {app_id!r} not in [a-z0-9-]{{1,64}}",
                   file=sys.stderr)
             continue
-        if app_id in seen:
+        if not multi_version and app_id in seen:
             print(f"skip  {filename}: duplicate id {app_id!r} (already from {seen[app_id]})",
                   file=sys.stderr)
             continue
@@ -364,10 +413,14 @@ def build_catalog(dist_dir: str, base_url: str, models_dir: str = DEFAULT_MODELS
                   f"(run sign.py; device refuses unsigned installs by default)",
                   file=sys.stderr)
         compatibility = man.get("compatibility")
-        apps.append({
+        compat_summary = _compatibility_summary(man)
+        entry = {
             "id": app_id,
             "name": man.get("name", app_id),
             "version": man.get("version"),
+            **({"release_sequence": man["release"]["sequence"]}
+               if man.get("manifest_version") == 2 and isinstance(man.get("release"), dict)
+               and "sequence" in man["release"] else {}),
             "description": man.get("description", ""),
             # Gallery presentation + i18n, passed through RAW from the manifest
             # (RENDER_DECLARATION_SPEC §5 P0-1/P0-2). The catalog is what the
@@ -403,14 +456,26 @@ def build_catalog(dist_dir: str, base_url: str, models_dir: str = DEFAULT_MODELS
             **({"firmware_version": compatibility["firmware_version"]}
                if man.get("manifest_version") == 2
                and isinstance(compatibility, dict) and "firmware_version" in compatibility else {}),
+            **({"compatibility": compat_summary} if compat_summary else {}),
             "arch": "arm64",
             "package": package,
             # Shared models the browser drops into target_path before install.
             # Empty for the common case (model bundled inside the package).
             "models": _build_models(app_id, models_spec, models_dir, models_base),
-        })
+        }
+        if multi_version:
+            grouped.setdefault(app_id, []).append(entry)
+        else:
+            apps.append(entry)
         print(f"add   {app_id:20s} v{man.get('version','?'):8s} "
               f"{size/1024:8.1f} KiB  {sha[:12]}…", file=sys.stderr)
+
+    if multi_version:
+        for app_id, variants in grouped.items():
+            ordered = sorted(variants, key=_release_sort_key, reverse=True)
+            primary = dict(ordered[0])
+            primary["releases"] = [_release_record(item) for item in ordered]
+            apps.append(primary)
 
     out = {
         "schema": 1,
@@ -449,11 +514,15 @@ def main(argv=None) -> int:
     ap.add_argument("--runtimes-dir", default=DEFAULT_RUNTIMES_DIR,
                     help="dir holding on-demand runtime bundles, e.g. "
                          f"voice-runtime-<ver>.tar.gz (default: {DEFAULT_RUNTIMES_DIR})")
+    ap.add_argument("--multi-version", action="store_true",
+                    help="keep multiple versions per app_id and emit releases[] "
+                         "so older firmware can resolve compatible releases")
     args = ap.parse_args(argv)
 
     catalog = build_catalog(args.dist, args.base_url, args.models_dir,
                             args.models_spec, args.models_base_url,
-                            args.runtimes_dir, args.icons_dir)
+                            args.runtimes_dir, args.icons_dir,
+                            multi_version=args.multi_version)
     with open(args.out, "w") as f:
         json.dump(catalog, f, indent=2, ensure_ascii=False)
         f.write("\n")

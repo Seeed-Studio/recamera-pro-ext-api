@@ -178,6 +178,15 @@ MAX_STAGED_UPLOADS = int(os.environ.get("APPMGR_MAX_STAGED_UPLOADS", "8"))
 UPLOAD_TTL_SEC = int(os.environ.get("APPMGR_UPLOAD_TTL_SEC", str(24 * 60 * 60)))
 MIN_UPLOAD_FREE_BYTES = int(os.environ.get(
     "APPMGR_MIN_UPLOAD_FREE_BYTES", str(128 * 1024 * 1024)))
+# Short-lived, bounded cache for verified store packages (for retry after a
+# transient install/update failure) and partial downloads (for HTTP Range
+# resume after transient network loss). Kept separate from single-use uploads.
+STORE_CACHE_TTL_SEC = int(os.environ.get(
+    "APPMGR_STORE_CACHE_TTL_SEC", str(30 * 60)))
+STORE_CACHE_MAX_ENTRIES = int(os.environ.get(
+    "APPMGR_STORE_CACHE_MAX_ENTRIES", "2"))
+STORE_CACHE_MAX_BYTES = int(os.environ.get(
+    "APPMGR_STORE_CACHE_MAX_BYTES", str(min(MAX_PKG_BYTES, 2 * 1024 * 1024 * 1024))))
 # Bound both an idle socket read and the complete multipart receive.  nginx has
 # its own edge timeouts, but appmgr also accepts loopback API clients directly;
 # one stalled client must not retain a reservation forever.
@@ -278,6 +287,14 @@ def venv_dir(app_id: str) -> str:
 def appdata_dir(app_id: str) -> str:
     """Per-app user-data dir (survives install/upgrade/uninstall)."""
     return os.path.join(APPDATA_DIR, app_id)
+
+
+def shared_pool_dir() -> str:
+    """Content-addressed shared asset pool (wheels & models)."""
+    return os.environ.get(
+        "APPMGR_POOL_DIR",
+        os.path.join(os.path.dirname(APPS_DIR.rstrip("/")), "pool"),
+    )
 
 
 def icon_file(app_id: str):
@@ -397,6 +414,10 @@ def uploads_dir() -> str:
     return os.path.join(APPSTAGE_DIR, "uploads")
 
 
+def store_cache_dir() -> str:
+    return os.path.join(APPSTAGE_DIR, "store-cache")
+
+
 def ensure_dirs() -> None:
     for d in (APPS_DIR, APPMGR_DIR):
         os.makedirs(d, exist_ok=True)
@@ -409,5 +430,12 @@ def ensure_appstage() -> str:
 
 def ensure_uploads() -> str:
     directory = uploads_dir()
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    return directory
+
+
+def ensure_store_cache() -> str:
+    ensure_appstage()
+    directory = store_cache_dir()
     os.makedirs(directory, mode=0o700, exist_ok=True)
     return directory

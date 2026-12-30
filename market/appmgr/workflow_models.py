@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 
 from . import config, paths, state, workflow_ui, workflow_cloud as cloud
+from . import workflow_download, workflow_start
 from . import workflow_model_contract as contract
 from . import workflow_roboflow as roboflow, workflow_onnx
 
@@ -39,7 +40,11 @@ def requirements(manifest, app_id, available):
     values = config.effective_values(manifest, app_id)
     result = []
     for item in workflow_ui.workflows(manifest, app_id, include_documents=True)["workflows"]:
+        if workflow_start.enabled(manifest, app_id) and item["id"] != workflow_download.ACTIVE_ID:
+            # Old editor documents remain on disk, outside the deployment.
+            continue
         doc = item.pop("document")
+        item["selected"] = item["id"] == values.get("workflow_id")
         try:
             spec = doc.get("config", doc)
             if isinstance(spec, str):
@@ -47,23 +52,33 @@ def requirements(manifest, app_id, available):
             spec = spec.get("specification", spec)
             params = {i["name"]: i["default_value"] for i in spec.get("inputs", [])
                       if isinstance(i, dict) and "name" in i and "default_value" in i}
-            if item["id"] == values.get("workflow_id"):
+            if item["selected"]:
                 overrides = values.get("workflow_parameters", {})
                 params.update(json.loads(overrides) if isinstance(overrides, str) else overrides)
             required, unresolved = set(), set()
-            for step in spec.get("steps", []):
-                if not isinstance(step, dict) or "model_id" not in step:
-                    continue
-                identifier = step["model_id"]
-                if isinstance(identifier, str) and identifier.startswith("$inputs."):
-                    name = identifier[8:]
-                    identifier = params.get(name)
-                    if not isinstance(identifier, str) or identifier.startswith("$"):
-                        unresolved.add(name)
+
+            def _scan_steps(steps):
+                for step in steps or []:
+                    if not isinstance(step, dict):
                         continue
-                required.add(contract.model_id(identifier))
+                    if "model_id" in step:
+                        identifier = step["model_id"]
+                        if isinstance(identifier, str) and identifier.startswith("$inputs."):
+                            name = identifier[8:]
+                            identifier = params.get(name)
+                            if not isinstance(identifier, str) or identifier.startswith("$"):
+                                unresolved.add(name)
+                            else:
+                                required.add(contract.model_id(identifier))
+                        else:
+                            required.add(contract.model_id(identifier))
+                    nested = step.get("workflow_definition")
+                    if isinstance(nested, dict):
+                        _scan_steps(nested.get("steps"))
+
+            _scan_steps(spec.get("steps", []))
             result.append({**item, "models": sorted(required), "missing": sorted(required - available),
-                           "unresolved": sorted(unresolved), "selected": item["id"] == values.get("workflow_id")})
+                           "unresolved": sorted(unresolved)})
         except (ValueError, TypeError, AttributeError):
             result.append({**item, "error": "workflow_model_inputs_invalid"})
     return result
@@ -116,7 +131,7 @@ class Manager:
         validation = {}
         if (state.get_app(app_id) or {}).get("pid"):
             try:
-                response, _ = workflow_ui._request(config.effective_values(manifest, app_id), "/app-center/models")
+                response = workflow_ui._request(config.effective_values(manifest, app_id), "/app-center/models")
                 validation = response.get("validation", {})
             except RuntimeError:
                 pass
@@ -257,7 +272,9 @@ class Manager:
                 if task["state"] not in {"awaiting_upload", "awaiting_login", "failed", "submission_uncertain"} and not (
                         task["state"] == "cancelled" and task["mode"] == "roboflow"):
                     raise ModelConflict("Task cannot be resumed in its current state")
-                if task["state"] == "cancelled" and not task["cloud_id"]:
+                if task["state"] in {"cancelled", "failed"} and task["mode"] == "roboflow" and not task["cloud_id"]:
+                    task.update(metadata=None, files={})
+                elif task["state"] == "cancelled" and not task["cloud_id"]:
                     task.update(metadata=None, files={})
                 if task["state"] == "submission_uncertain":
                     candidate = body.get("cloud_id", "")
@@ -274,7 +291,8 @@ class Manager:
 
     def _cleanup(self, task):
         directory = self._path(task["app_id"], task["id"])
-        for filename in ("source", "dataset", "model.part", "source.part", "dataset.part", "class_names.txt", "inference_config.json"):
+        for filename in ("source", "dataset", "model.part", "source.part", "dataset.part",
+                         "class_names.txt", "inference_config.json", "keypoints_metadata.json"):
             (directory / filename).unlink(missing_ok=True)
 
     def _register(self, task, asset):
@@ -302,11 +320,11 @@ class Manager:
                     raise ModelConflict("model_limit_reached")
                 if shutil.disk_usage(asset).free < size + 128 * 1024 * 1024:
                     raise ModelConflict("insufficient_storage")
-                from .inference_auth import estimate_model_memory_mb
+                from .inference_auth import MAX_APP_NPU_MEMORY_MB, estimate_model_memory_mb
                 installed = contract.read_json(Path(paths.app_dir(task["app_id"])) / "manifest.json")
                 reserved = sum(estimate_model_memory_mb(a["size"]) for a in installed.get("artifacts", []) if a.get("kind") == "rknn")
                 reserved += sum(estimate_model_memory_mb(m["size"]) for m in items) + estimate_model_memory_mb(size)
-                limit = min(768, installed.get("resources", {}).get("limits", {}).get("memory_mb", 768))
+                limit = min(MAX_APP_NPU_MEMORY_MB, installed.get("resources", {}).get("limits", {}).get("memory_mb", MAX_APP_NPU_MEMORY_MB))
                 if reserved > limit:
                     raise ModelConflict("model_memory_limit")
                 contract.private_directory(destination)
@@ -337,7 +355,12 @@ class Manager:
                            resolved_model_id=prepared["resolved_model_id"], package_id=prepared["package_id"],
                            architecture=prepared["architecture"], state="queued")
             if task["mode"] == "auto" and not task.get("metadata"):
-                self._save(task, metadata=workflow_onnx.metadata(directory / "source", task["model_id"]))
+                doc = workflow_onnx.metadata(directory / "source", task["model_id"])
+                doc, rewritten = workflow_onnx.split_concat_output(directory / "source", doc)
+                updates = {"metadata": doc}
+                if rewritten is not None:
+                    updates["files"] = {**task.get("files", {}), "source": rewritten}
+                self._save(task, **updates)
             if task["mode"] == "rknn":
                 self._save(task, state="validating")
                 self._register(task, directory / "source")
@@ -425,17 +448,31 @@ class Manager:
         if not workflow_ui.supported(manifest):
             return None
         available = {m["model_id"] for m in bundled(app_id) + contract.bindings(app_id)}
-        for workflow in requirements(manifest, app_id, available):
-            if workflow.get("selected") and (workflow.get("missing") or workflow.get("unresolved") or workflow.get("error")):
-                self.wake.set()
-                return {"available": False, "socket": "workflow-models", "error": "workflow_models_preparing", "retryable": True}
+        selected = next((w for w in requirements(manifest, app_id, available) if w["selected"]), None)
+        blocked = {"available": False, "socket": "workflow-models", "retryable": False}
+        if workflow_start.enabled(manifest, app_id):
+            if not selected or selected.get("error") or selected.get("unresolved"):
+                return {**blocked, "error": "workflow_model_inputs_invalid"}
+            if selected["missing"]:
+                # Schedule only after this start has published the new snapshot.
+                # A login or conversion in progress is a wait, an exhausted
+                # model budget or failed job must not wait indefinitely.
+                self.discover(manifest, app_id)
+                pending = {t["model_id"] for t in self._jobs(app_id) if t["state"] not in TERMINAL}
+                missing = set(selected["missing"]) - pending
+                if missing and missing - {m["model_id"] for m in contract.bindings(app_id)}:
+                    return {**blocked, "error": "workflow_models_unavailable"}
+        if selected and (selected.get("missing") or selected.get("unresolved") or selected.get("error")):
+            self.wake.set()
+            return {**blocked, "error": "workflow_models_preparing", "retryable": True}
         return None
 
     def _discover_installed(self):
         for path in Path(paths.APPS_DIR).glob("*/manifest.json"):
             try:
                 manifest = contract.read_json(path)
-                if workflow_ui.supported(manifest):
+                if (workflow_ui.supported(manifest)
+                        and not workflow_start.enabled(manifest, path.parent.name)):
                     self.discover(manifest, path.parent.name)
             except (OSError, ValueError, TypeError):
                 continue

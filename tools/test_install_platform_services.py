@@ -70,12 +70,12 @@ def test_real_platform_sources_stage_without_test_or_cache_payload(tmp_path):
     assert (oem / "etc/nginx/ext_appmgr.conf").is_file()
     edge = (oem / "etc/nginx/ext_appmgr.conf").read_text()
     locations = re.findall(
-        r"^\s*location\s+(?:=\s+)?([^\s{]+)", edge, re.MULTILINE)
+        r"^\s*location\s+(?:(?:=|\^~|~\*?)\s+)?([^\s{]+)", edge, re.MULTILINE)
     assert "/api/app-center/v1/" in locations
     assert "/ws/ai/results/v2" in locations
     assert "/api/v1/" not in locations
     assert len(locations) == len(set(locations))
-    assert edge.count("$recamera_appcenter_origin_ok = 0") == 5
+    assert edge.count("$recamera_appcenter_origin_ok = 0") == 6
     assert "/api/app-center/v1/uploads" in locations
     assert edge.count("$recamera_ai_results_origin_ok = 0") == 1
     assert "proxy_pass http://127.0.0.1:8125;" in edge

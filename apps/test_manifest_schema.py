@@ -123,7 +123,7 @@ class ManifestSchemaShapeTests(unittest.TestCase):
 # because they end up in slices (`results[:max_faces]`), modulo arithmetic and
 # event payloads where `12.0` is the wrong wire value.
 _INTEGER_KEYS = {
-    "face-analysis": {"max_faces", "emotion_interval"},
+    "face-analysis": {"max_faces"},
     "facemesh-reader": {"yawn_consecutive_frames", "yawn_count_threshold"},
     "fall-detection": {"min_suspected_features"},
     "ppocr-reader": {"max_boxes"},

@@ -9,10 +9,12 @@ import json
 import os
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import Mock
 
 import pytest
@@ -354,6 +356,138 @@ def test_network_and_certificate_failures_cleanup(monkeypatch, tmp_path, error, 
     assert list(tmp_path.iterdir()) == []
 
 
+VALIDITY = {
+    "valid": ("20200101000000Z", "20900101000000Z"),
+    "not yet valid": ("20900101000000Z", "20910101000000Z"),
+    "expired": ("20200101000000Z", "20210101000000Z"),
+}
+
+
+def make_certificate(directory, validity, host="localhost"):
+    """Create a self-signed certificate with explicit dates."""
+    start, end = VALIDITY[validity]
+    config, key, request, cert = (directory / name for name in (
+        "ca.cnf", "key.pem", "request.pem", "cert.pem"))
+    (directory / "index.txt").touch()
+    config.write_text(f"""
+[ca]
+default_ca = test
+[test]
+database = {directory}/index.txt
+new_certs_dir = {directory}
+rand_serial = yes
+default_md = sha256
+policy = policy
+x509_extensions = extensions
+[policy]
+commonName = supplied
+[extensions]
+subjectAltName = DNS:{host}
+[req]
+distinguished_name = name
+[name]
+""")
+    for command in (
+            ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={host}",
+             "-keyout", key, "-out", request],
+            ["ca", "-batch", "-notext", "-selfsign", "-keyfile", key, "-in", request,
+             "-out", cert, "-startdate", start, "-enddate", end]):
+        subprocess.run(["openssl", command[0], "-config", config, *command[1:]],
+                       check=True, capture_output=True, timeout=30)
+    return cert, key
+
+
+@pytest.fixture
+def tls_store(monkeypatch, tmp_path):
+    """Serve the store over real TLS, keeping the production verification code."""
+    servers = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = (b"abc" if self.path.startswith("/packages/")
+                    else json.dumps({"schema": 1, "apps": [app_entry()]}).encode())
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    class Server(HTTPServer):
+        def handle_error(self, *_args):  # Rejected handshakes are expected.
+            pass
+
+    def start(validity, *, host="localhost", trusted=True):
+        directory = tmp_path / "tls"
+        directory.mkdir()
+        cert, key = make_certificate(directory, validity, host)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server = Server(("127.0.0.1", 0), Handler)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02},
+                         daemon=True).start()
+        servers.append(server)
+        # create_default_context() reads its trusted roots from here.
+        monkeypatch.setenv("SSL_CERT_FILE", str(cert if trusted else directory / "none.pem"))
+        monkeypatch.setenv("SSL_CERT_DIR", str(directory / "none"))
+        root = f"https://localhost:{server.server_port}/"
+        monkeypatch.setattr(store, "STORE_ROOT", root)
+        monkeypatch.setattr(store, "CATALOG_URL", root + "catalog.json")
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+def tls_download(tmp_path):
+    output = tmp_path / "output"
+    output.mkdir()
+    try:
+        return store.download_package(app_entry(), output / "package", output / "signature")
+    except store.StoreDownloadError:
+        assert list(output.iterdir()) == []
+        raise
+
+
+def test_store_works_over_tls_when_the_certificate_is_valid(tls_store, tmp_path):
+    tls_store("valid")
+    assert store.fetch_catalog()["apps"][0]["id"] == "demo"
+    assert tls_download(tmp_path)["size"] == 3
+
+
+@pytest.mark.parametrize("validity", ["not yet valid", "expired"])
+def test_certificate_dates_have_their_own_error(tls_store, tmp_path, validity):
+    tls_store(validity)
+    assert_error("storeCertificateTimeInvalid", store.fetch_catalog)
+    assert_error("storeCertificateTimeInvalid", lambda: tls_download(tmp_path))
+
+
+@pytest.mark.parametrize("options", [
+    {"validity": "valid", "trusted": False},
+    {"validity": "valid", "host": "other.example"},
+    # A clock hint must not hide that the certificate is not trusted at all.
+    {"validity": "expired", "trusted": False},
+    {"validity": "expired", "host": "other.example"},
+])
+def test_other_certificate_failures_keep_the_connection_error(tls_store, tmp_path, options):
+    tls_store(**options)
+    assert_error("storeCatalogFetchFailed", store.fetch_catalog)
+    assert_error("storePackageFetchFailed", lambda: tls_download(tmp_path))
+
+
+def test_refused_connection_keeps_the_connection_error(monkeypatch, tmp_path):
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        root = f"https://127.0.0.1:{unused.getsockname()[1]}/"
+        monkeypatch.setattr(store, "STORE_ROOT", root)
+        monkeypatch.setattr(store, "CATALOG_URL", root + "catalog.json")
+        assert_error("storeCatalogFetchFailed", store.fetch_catalog)
+        assert_error("storePackageFetchFailed", lambda: tls_download(tmp_path))
+
+
 def test_http_redirect_is_refused_and_error_response_closed(monkeypatch, tmp_path):
     body = io.BytesIO(b"redirect")
     error = urllib.error.HTTPError(app_entry()["package"]["url"], 302, "redirect",
@@ -424,3 +558,81 @@ def test_revalidation_blocks_mutated_package_urls(monkeypatch, tmp_path):
     assert_error("storePackageInvalid", lambda: store.download_package(
         app, tmp_path / "package", tmp_path / "signature"))
     opener.open.assert_not_called()
+
+
+def test_resumable_download_keeps_partial_on_network_drop_and_resumes_with_range(monkeypatch, tmp_path):
+    data = b"0123456789abcdef" * 4
+    app = app_entry(data)
+    resume = tmp_path / "partial.part"
+
+    # Attempt 1: drops connection halfway through -> partial bytes preserved
+    first_resp = Response([data[:24], OSError("connection reset")], url=app["package"]["url"],
+                          headers={"Content-Length": str(len(data))})
+    serve(monkeypatch, first_resp)
+    assert_error("storePackageFetchFailed", lambda: store.download_package(
+        app, tmp_path / "pkg1.tar.gz", tmp_path / "sig1", resume_path=resume))
+    assert resume.read_bytes() == data[:24]
+    assert not (tmp_path / "pkg1.tar.gz").exists()
+
+    # Attempt 2: sends Range: bytes=24-, receives 206 Partial Content, completes & verifies sha256
+    second_resp = Response(
+        [data[24:]], url=app["package"]["url"], status=206,
+        headers={"Content-Length": str(len(data) - 24),
+                 "Content-Range": f"bytes 24-{len(data) - 1}/{len(data)}"},
+    )
+    opener = serve(monkeypatch, second_resp)
+    progress = []
+    result = store.download_package(
+        app, tmp_path / "pkg2.tar.gz", tmp_path / "sig2",
+        resume_path=resume, on_progress=lambda l, t: progress.append((l, t)),
+    )
+    req = opener.open.call_args.args[0]
+    assert req.get_header("Range") == "bytes=24-"
+    assert result["sha256"] == hashlib.sha256(data).hexdigest()
+    assert (tmp_path / "pkg2.tar.gz").read_bytes() == data
+    assert not resume.exists()
+    assert progress[0] == (24, len(data)) and progress[-1] == (len(data), len(data))
+
+
+def test_resumable_download_falls_back_on_200_or_416_and_cleans_on_corrupt_or_cancel(monkeypatch, tmp_path):
+    data = b"hello-world-resumable-test"
+    app = app_entry(data)
+    resume = tmp_path / "partial.part"
+
+    # 416 Range Not Satisfiable -> discards stale partial and retries full 200
+    resume.write_bytes(b"stale")
+    err_416 = urllib.error.HTTPError(app["package"]["url"], 416, "Range Not Satisfiable", {}, None)
+    full_resp = Response([data], url=app["package"]["url"], status=200,
+                         headers={"Content-Length": str(len(data))})
+    opener = Mock()
+    opener.open.side_effect = [err_416, full_resp]
+    monkeypatch.setattr(store, "_make_opener", lambda: opener)
+    store.download_package(app, tmp_path / "pkg.tar.gz", tmp_path / "sig", resume_path=resume)
+    assert (tmp_path / "pkg.tar.gz").read_bytes() == data
+    assert opener.open.call_count == 2
+    assert not resume.exists()
+
+    # Corrupted prefix -> final sha256 mismatch -> deletes partial
+    resume.write_bytes(b"WRONG")
+    resp_206 = Response(
+        [data[5:]], url=app["package"]["url"], status=206,
+        headers={"Content-Length": str(len(data) - 5),
+                 "Content-Range": f"bytes 5-{len(data) - 1}/{len(data)}"},
+    )
+    serve(monkeypatch, resp_206)
+    assert_error("storePackageHashMismatch", lambda: store.download_package(
+        app, tmp_path / "pkg2.tar.gz", tmp_path / "sig2", resume_path=resume))
+    assert not resume.exists()
+
+    # Explicit cancel -> deletes partial immediately
+    cancel_flag = {"set": False}
+    def trigger_cancel():
+        cancel_flag["set"] = True
+    resp_cancel = Response([data[:4], data[4:]], url=app["package"]["url"],
+                           headers={"Content-Length": str(len(data))},
+                           before_read=trigger_cancel)
+    serve(monkeypatch, resp_cancel)
+    assert_error("store_cancelled", lambda: store.download_package(
+        app, tmp_path / "pkg3.tar.gz", tmp_path / "sig3",
+        resume_path=resume, cancelled=lambda: cancel_flag["set"]))
+    assert not resume.exists()

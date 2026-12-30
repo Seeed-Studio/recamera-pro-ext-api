@@ -112,8 +112,11 @@ curl -s "https://sensecraft-statics.seeed.cc/solution-app/recamera_pro/catalog.j
 脚本打印的回滚命令即重新上传上架前的 catalog：
 
 ```bash
-ossutil cp -f <staging>/catalog.prev.json oss://sensecraft-statics/solution-app/recamera_pro/catalog.json
+# ossutil 2.x；1.x 把选项换成 --meta Content-Type:application/octet-stream
+ossutil cp -f --content-type application/octet-stream <staging>/catalog.prev.json oss://sensecraft-statics/solution-app/recamera_pro/catalog.json
 ```
+
+必须带上类型。省略时会按扩展名变回 `application/json`，CDN 可能返回 gzip，设备会拒收，应用商店打不开。
 
 默认 staging 在 `/tmp/recamera-publish-<时间戳>-*`，重启会清空；需要长期保留时把 `catalog.prev.json` 复制到别处。已上传的包和图标不删除（旧 catalog 不引用它们）。
 

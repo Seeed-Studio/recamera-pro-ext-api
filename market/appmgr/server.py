@@ -74,17 +74,19 @@ from contextlib import contextmanager
 from typing import Optional
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
-from . import workflow_models
+from . import workflow_models, workflow_download, workflow_start
 
-from . import (acousticslab, assets, builtin, browser_overlay as appbrowseroverlay,
+from . import (acousticslab, app_proxy, appdata_backup, assets, builtin,
+               browser_overlay as appbrowseroverlay,
+               capabilities as appcapabilities,
                config as appconfig,
-               coordinator as appcoordinator, gateway as resultgateway,
+               coordinator as appcoordinator, device_gateway, gateway as resultgateway,
                inference_auth, installer, kitversion, manifest as appmanifest, modelstore,
                memory_guard, memory_control, default_apps,
                mqtt as mqttcfg, operations as appoperations, paths,
                recording as apprecording, recording_migration,
                result_hub as canonical_results,
-               resources as appresources, state, supervisor,
+               resources as appresources, shared_pool, state, supervisor,
                signing as appsigning, trust as apptrust,
                store_download, store_tasks,
                uploads as appuploads, visualization as appvisualization,
@@ -110,6 +112,7 @@ _reconcile_stop = None
 _reconcile_thread = None
 _service_stopping = False
 _memory_controller = None
+_log_stream_semaphore = threading.BoundedSemaphore(8)
 
 
 def add_result_observer(callback):
@@ -481,19 +484,18 @@ def do_set_browser_overlay(app_id: str, incoming: dict, *,
         return document
 
 
-def _reset_browser_overlay(app_id: str, *, reason: str) -> None:
-    # Lifecycle callers already hold busy_gate. Fresh installs MUST persist
-    # before publishing a new package; completed uninstalls use best effort.
-    document = appbrowseroverlay.reset_for_lifecycle(app_id)
+def _reset_browser_overlay(app_id: str, *, reason: str, enabled: bool = False) -> None:
+    # Lifecycle callers already hold busy_gate. Every change fences older clients.
+    document = appbrowseroverlay.reset_for_lifecycle(app_id, enabled=enabled)
     _audit("v1_browser_overlay", id=app_id, op="reset", reason=reason,
-           revision=document["revision"], enabled=False)
+           revision=document["revision"], enabled=enabled)
     _publish_browser_overlay(app_id, document, action=reason)
 
 
 def _restore_browser_overlay_after_failed_install(app_id: str, enabled: bool) -> None:
     """Restore prior intent only when no failed new package remains installed."""
     if os.path.isdir(paths.app_dir(app_id)):
-        return
+        enabled = False
     try:
         current = appbrowseroverlay.load()["preferences"].get(app_id, {})
         if current.get("enabled", False) == enabled:
@@ -661,6 +663,22 @@ def _is_loopback_authority(host: str) -> bool:
         return False
 
 
+_workflow_startup = workflow_start.Startup()
+
+
+def _application_dependency(app_id, manifest):
+    pending = _workflow_startup.probe(app_id, manifest)
+    if pending:
+        return pending
+    try:
+        return workflow_models.manager.dependency(app_id, manifest)
+    except (OSError, ValueError, TypeError, RecursionError):
+        if not workflow_start.enabled(manifest, app_id):
+            raise
+        return {"available": False, "socket": "workflow-models", "retryable": False,
+                "error": "workflow_model_inputs_invalid"}
+
+
 def _coordinator() -> appcoordinator.AppCoordinator:
     """Return a coordinator bound to the currently selected test/device layout."""
     global _coordinator_instance, _coordinator_layout
@@ -672,7 +690,7 @@ def _coordinator() -> appcoordinator.AppCoordinator:
             resource_manager=appresources.ResourceManager(layout[1]),
             result_gateway_sock=layout[2], inference_service_sock=layout[3],
             inference_registry=inference_auth.InferenceAuthorizationRegistry(
-                layout[4]), application_dependency_probe=workflow_models.manager.dependency)
+                layout[4]), application_dependency_probe=_application_dependency)
         _coordinator_layout = layout
     return _coordinator_instance
 
@@ -728,6 +746,49 @@ def _managed_launch(app_id: str, operation: str, manifest: dict):
     return launch
 
 
+def _workflow_result(app_id, manifest, result, *, locked=False):
+    """Finish a user start without holding the mutation gate during cloud I/O.
+
+    The normal reconciler deliberately yields to queued operations. Resume the
+    exact admission attempt ourselves before reporting the operation outcome.
+    Upgrade/rollback transactions must retain their existing exclusive gate.
+    """
+    if not workflow_start.enabled(manifest, app_id):
+        return result
+    if (result.get("observed_state") == "waiting_dependency"
+            and "workflow_download:downloading" in (result.get("reason") or "")):
+        _workflow_startup.wait(result)
+
+        def resume():
+            record = state.get_app(app_id) or {}
+            if (record.get("desired_state") != "running" or
+                    any(record.get(k) != result.get(k) for k in ("instance_id", "generation"))):
+                raise supervisor.SupervisorError("Workflow start cancelled")
+            if record.get("observed_state") not in ("waiting_dependency", "waiting_resource"):
+                return appcoordinator.AppCoordinator._result(app_id, record, record.get("pid"))
+            current = _read_manifest(app_id) or {}
+            if not workflow_start.enabled(current, app_id) or current.get("version") != manifest.get("version"):
+                raise supervisor.SupervisorError("Workflow application changed during startup")
+            mode = record.get("launch_mode", "managed")
+            launch = (_legacy_launch(app_id, "reconcile_wait") if mode == "legacy" else
+                      _managed_launch(app_id, "reconcile_wait", current))
+            resumed = _coordinator().start(app_id, manifest=current, operation="reconcile_wait",
+                                           launch_mode=mode, launch=launch)
+            _refresh_result_manifest(app_id, current, resumed)
+            return resumed
+
+        if locked:
+            result = resume()
+        else:
+            with busy_gate(wait_timeout=paths.V1_LIFECYCLE_BUSY_TIMEOUT_SEC):
+                result = resume()
+    if result.get("observed_state") in ("waiting_resource", "waiting_dependency"):
+        return {**result, "started": False, "pending": True}
+    if not result.get("pid") or result.get("observed_state") not in ("ready", "running"):
+        raise supervisor.SupervisorError(result.get("reason") or "Workflow did not reach READY")
+    return {**result, "started": True}
+
+
 def _activate_workflow_models(app_id):
     """Refresh exact NPU grants through normal lifecycle, respecting a user stop."""
     if _queued_mutation_pending():
@@ -741,17 +802,19 @@ def _activate_workflow_models(app_id):
         manifest = _read_manifest(app_id) or {}
         if not workflow_ui.supported(manifest):
             return True
-        if workflow_models.manager.dependency(app_id, manifest):
-            return False
         if not record.get("pid"):
             # The normal reconciler resumes the user's waiting start request.
             return True
+        if workflow_models.manager.dependency(app_id, manifest):
+            return False
         snapshot = workflow_models.manager.snapshot(manifest, app_id)
         if all(m["status"] in {"ready", "bundled", "validation_failed"} for m in snapshot["models"]):
             return True
         result = _coordinator().restart(
             app_id, manifest=manifest, launch=_managed_launch(app_id, "models_ready", manifest))
         _refresh_result_manifest(app_id, manifest, result)
+        if not result.get("pid"):
+            return False
         _audit("workflow_models_activated", id=app_id, pid=result.get("pid"))
         return True
 
@@ -1420,7 +1483,8 @@ def do_list() -> dict:
                            if isinstance(man.get("render"), dict)
                            else man.get("render")),
                 "installed": True,
-                "running": pid is not None,
+                "running": pid is not None and not (
+                    workflow_start.enabled(man, name) and observed_state == "starting"),
                 "pid": pid,
                 # ★Crash visibility★: last recorded process exit, e.g.
                 # {"code": -11, "signal": "SIGSEGV", "at": 1765..., "pid": 4009}.
@@ -1693,6 +1757,7 @@ def _rollback_upgrade(app_id: str, restore_active: bool,
             managed = _coordinator().start(
                 app_id, manifest=man, operation="upgrade_rollback",
                 launch=_managed_launch(app_id, "upgrade_rollback", man))
+            managed = _workflow_result(app_id, man, managed, locked=True)
             if managed.get("pid") is None:
                 raise supervisor.SupervisorError(
                     "rollback app is not runnable: %s" % managed.get("reason"))
@@ -1900,6 +1965,7 @@ def do_install(pkg_path: str, signature: str = None, *,
                                 launch=_managed_launch(
                                     app_id, "upgrade_publish_rollback",
                                     old_manifest))
+                            result = _workflow_result(app_id, old_manifest, result, locked=True)
                             if result.get("pid") is None:
                                 raise supervisor.SupervisorError(
                                     "previous app is not runnable: %s" %
@@ -1949,6 +2015,12 @@ def do_install(pkg_path: str, signature: str = None, *,
                 # never leave its partial quarantine rewrite attached to the
                 # retained/new code generation.
                 appconfig.revalidate_user_config(manifest, app_id)
+                if (workflow_start.enabled(manifest, app_id)
+                        and workflow_start.config_error(appconfig.effective_values(manifest, app_id))):
+                    # An editor-only installation has no deployable workload.
+                    # Leave the upgrade stopped until its owner configures it.
+                    desired_after = state.DESIRED_STOPPED
+                    restart_previous = False
                 state.reset_for_installed_release(
                     app_id, manifest.get("version"), desired=desired_after,
                     launch_mode=launch_mode,
@@ -1965,6 +2037,7 @@ def do_install(pkg_path: str, signature: str = None, *,
                             launch=_managed_launch(
                                 app_id, "upgrade_restart", manifest),
                             reset_restart_history=True)
+                        managed = _workflow_result(app_id, manifest, managed, locked=True)
                         if managed.get("pid") is None:
                             raise supervisor.SupervisorError(
                                 "upgraded app is not runnable: %s" %
@@ -1983,8 +2056,11 @@ def do_install(pkg_path: str, signature: str = None, *,
                     "installed": True, "restarted": restarted,
                     "auto_started": restarted,
                     "requires_manual_start": unsigned_install, "signature": sig}
+                if not pre_installed and appbrowseroverlay.supports_browser_drawing(manifest):
+                    _reset_browser_overlay(app_id, reason="installed", enabled=True)
                 installer.mark_install_transaction(candidate, "ready", result=install_result)
                 installer.mark_install_transaction(candidate, "committed")
+                prior_browser_overlay = None  # Post-commit reporting cannot roll back the default.
             except Exception as exc:
                 transaction = installer.load_install_transaction()
                 if transaction is not None and transaction["phase"] in ("ready", "committed"):
@@ -2102,7 +2178,8 @@ def do_install(pkg_path: str, signature: str = None, *,
             installer.discard_prepared(candidate)
 
 
-def do_uninstall(app_id: str, *, _busy_timeout: float = 0.0) -> dict:
+def do_uninstall(app_id: str, *, purge_data: bool = False,
+                 _busy_timeout: float = 0.0) -> dict:
     """Remove an installed app. Shared by the CLI (`uninstall <id>`) and the HTTP
     POST /api/appMgr/uninstall route.
 
@@ -2145,7 +2222,18 @@ def do_uninstall(app_id: str, *, _busy_timeout: float = 0.0) -> dict:
         if rec and rec.get("instance_id"):
             _coordinator().resources.release(
                 rec["instance_id"], int(rec.get("generation", 0)))
-        installer.uninstall(app_id)
+        if purge_data:
+            installer.uninstall(app_id, purge_config=True)
+        else:
+            installer.uninstall(app_id)
+        try:
+            device_gateway.default_store().revoke(app_id)
+        except Exception:
+            pass
+        try:
+            shared_pool.release_owner(app_id)
+        except Exception:
+            pass
         state.remove_app(app_id)
         try:
             _reset_browser_overlay(app_id, reason="uninstall")
@@ -2172,9 +2260,69 @@ def do_uninstall(app_id: str, *, _busy_timeout: float = 0.0) -> dict:
                    reason="uninstall", error=str(exc))
             print("[appmgr] visualization policy cleanup failed for %s: %r" %
                   (app_id, exc), flush=True)
-        _audit("uninstall", id=app_id, stopped=stopped, was_active=was_active)
+        _audit("uninstall", id=app_id, stopped=stopped, was_active=was_active,
+               purged_data=bool(purge_data))
         return {"id": app_id, "uninstalled": True,
-                "stopped": stopped, "was_active": was_active}
+                "stopped": stopped, "was_active": was_active,
+                "purged_data": bool(purge_data)}
+
+
+def do_rollback(app_id: str, *, _busy_timeout: float = 0.0) -> dict:
+    """Restore an app's retained ``.prev`` release and Python environment."""
+    if app_id in (builtin.BUILTIN_ID, acousticslab.AL_ID):
+        raise ValueError("a firmware system application cannot be rolled back")
+    if not paths.valid_app_id(app_id):
+        raise ValueError(f"invalid app id {app_id!r}")
+    _require_installed(app_id)
+    prev_info = installer.previous_release_info(app_id)
+    if not prev_info.get("available"):
+        raise FileNotFoundError(f"no previous release available for rollback: {app_id}")
+    was_running = False
+    with busy_gate(wait_timeout=_busy_timeout):
+        _require_installed(app_id)
+        rec = state.get_app(app_id)
+        if supervisor.is_running(app_id) is not None:
+            was_running = True
+            if rec and rec.get("launch_mode") == "managed":
+                try:
+                    _coordinator().stop(app_id)
+                finally:
+                    _invalidate_result_if_inactive(app_id)
+            else:
+                _stop_external(app_id)
+        restored = installer.restore_prev(app_id)
+        if not restored:
+            raise FileNotFoundError(f"no previous release available for rollback: {app_id}")
+        manifest = _read_manifest(app_id) or {}
+        if (_result_hub_instance is not None
+                and hasattr(_result_hub_instance, "invalidate_app_manifest")):
+            _result_hub_instance.invalidate_app_manifest(app_id)
+        try:
+            apprenderoverride.stage_upgrade(app_id, manifest)
+            if apprenderoverride.commit_upgrade(app_id):
+                _publish_render_override(app_id, manifest)
+        except Exception as exc:
+            _audit("v1_render_override_rollback_revalidate_failed",
+                   id=app_id, error=str(exc))
+        _audit("rollback", id=app_id,
+               version=manifest.get("version"), was_running=was_running)
+    restarted = False
+    restart_error = None
+    if was_running:
+        try:
+            do_start(app_id, _busy_timeout=_busy_timeout)
+            restarted = True
+        except Exception as exc:
+            restart_error = str(exc)
+    manifest = _read_manifest(app_id) or {}
+    return {
+        "id": app_id,
+        "rolled_back": True,
+        "version": manifest.get("version"),
+        "was_running": was_running,
+        "restarted": restarted,
+        **({"restart_error": restart_error} if restart_error else {}),
+    }
 
 
 def _stop_builtin_for_external(operation: str, app_id: str) -> dict:
@@ -2253,6 +2401,7 @@ def _coordinated_legacy_start(app_id: str, operation: str, proof=None, *,
         launch=_legacy_launch(app_id, operation, proof),
         launch_mode="legacy",
         reset_restart_history=reset_restart_history)
+    result = _workflow_result(app_id, manifest, result, locked=True)
     if result.get("pid") is None:
         raise supervisor.SupervisorError(
             "%s could not start %s: %s" %
@@ -2360,7 +2509,7 @@ def do_start(app_id: str, *, _busy_timeout: float = 0.0) -> dict:
                desired=result.get("desired_state"),
                observed=result.get("observed_state"),
                reason=result.get("reason"))
-        return result
+    return _workflow_result(app_id, manifest, result)
 
 
 def do_restart(app_id: str, *, _busy_timeout: float = 0.0) -> dict:
@@ -2412,7 +2561,7 @@ def do_restart(app_id: str, *, _busy_timeout: float = 0.0) -> dict:
                generation=result.get("generation"),
                observed=result.get("observed_state"),
                reason=result.get("reason"))
-        return result
+    return _workflow_result(app_id, manifest, result)
 
 
 def do_switch(app_id: str) -> dict:
@@ -2578,6 +2727,281 @@ def do_stop(app_id: str = None, *, _busy_timeout: float = 0.0) -> dict:
         return {"stopped": target, "detail": res}
 
 
+_DYNAMIC_OPTIONS_SOURCES = frozenset(("running_apps", "installed_apps"))
+
+_COCO80_LABELS = (
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train",
+    "truck", "boat", "traffic light", "fire hydrant", "stop sign",
+    "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow",
+    "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag",
+    "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball", "kite",
+    "baseball bat", "baseball glove", "skateboard", "surfboard",
+    "tennis racket", "bottle", "wine glass", "cup", "fork", "knife", "spoon",
+    "bowl", "banana", "apple", "sandwich", "orange", "broccoli", "carrot",
+    "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant",
+    "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote",
+    "keyboard", "cell phone", "microwave", "oven", "toaster", "sink",
+    "refrigerator", "book", "clock", "vase", "scissors", "teddy bear",
+    "hair drier", "toothbrush",
+)
+
+
+def _split_label_tokens(raw) -> list:
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        parts = [str(x).strip() for x in raw]
+    elif isinstance(raw, str):
+        parts = [p.strip() for p in re.split(r"[,，\n]+", raw)]
+    else:
+        return []
+    out = []
+    seen = set()
+    for part in parts:
+        if not part:
+            continue
+        low = part.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(part)
+    return out
+
+
+def _app_supported_labels(aid: str) -> list:
+    """Resolve the upstream model's supported class/prompt labels for one source app."""
+    labels = []
+    seen = set()
+
+    def _add(items):
+        for item in _split_label_tokens(items):
+            low = item.lower()
+            if low not in seen:
+                seen.add(low)
+                labels.append(item)
+
+    if aid == builtin.BUILTIN_ID:
+        try:
+            model_name = builtin.current_model()
+            info = builtin.get_model_info(model_name)
+            if isinstance(info, dict):
+                _add(info.get("classes"))
+        except Exception:
+            pass
+        return labels
+
+    if not paths.valid_app_id(aid):
+        return labels
+    app_root = paths.app_dir(aid)
+    if not os.path.isdir(app_root):
+        return labels
+    man = _read_manifest(aid) or {}
+
+    # 1. Dynamic prompt/vocabulary config (e.g. open-vocabulary)
+    try:
+        eff_vals = appconfig.effective_values(man, aid) or {}
+    except Exception:
+        eff_vals = {}
+    for cfg_key in ("vocabulary", "target_classes"):
+        if cfg_key in eff_vals:
+            _add(eff_vals.get(cfg_key))
+
+    # 2. Manifest models[].classes (inline list, "coco80", or relative label file)
+    for model in (man.get("models") or []):
+        if not isinstance(model, dict):
+            continue
+        cls_spec = model.get("classes")
+        if isinstance(cls_spec, list):
+            _add(cls_spec)
+        elif isinstance(cls_spec, str):
+            spec_str = cls_spec.strip()
+            if spec_str.lower() == "coco80":
+                _add(_COCO80_LABELS)
+            elif spec_str and not os.path.isabs(spec_str) and ".." not in spec_str.split("/"):
+                cand = os.path.realpath(os.path.join(app_root, spec_str))
+                root_real = os.path.realpath(app_root)
+                if cand.startswith(root_real + os.sep) and os.path.isfile(cand):
+                    try:
+                        with open(cand, "r", encoding="utf-8", errors="ignore") as f:
+                            _add(f.read(65536).splitlines())
+                    except OSError:
+                        pass
+
+    # 3. Manifest record_trigger.signals[].classes
+    rt = man.get("record_trigger")
+    if isinstance(rt, dict):
+        for sig in (rt.get("signals") or []):
+            if isinstance(sig, dict):
+                _add(sig.get("classes"))
+
+    return labels
+
+
+def _app_result_labels(app: dict, labels: list) -> Optional[list]:
+    """Return result options for non-object sources, or None for object sources."""
+    aid = app.get("id")
+    manifest = app.get("manifest")
+    if aid in (builtin.BUILTIN_ID, acousticslab.AL_ID) or not isinstance(manifest, dict):
+        return None
+
+    tasks = {str(model.get("task") or "").lower()
+             for model in (manifest.get("models") or []) if isinstance(model, dict)}
+    tasks.discard("")
+    if tasks & {"detect", "detection"}:
+        return None
+
+    signals = [signal for signal in
+               ((manifest.get("record_trigger") or {}).get("signals") or [])
+               if isinstance(signal, dict)]
+    if not tasks and any(signal.get("type") == "detection" for signal in signals):
+        return None
+    if not signals and not manifest.get("output"):
+        return None
+
+    results = []
+    for signal in signals:
+        if signal.get("type") == "event":
+            results.extend(_split_label_tokens(signal.get("event_kind")))
+        elif signal.get("type") == "classification":
+            results.extend(_split_label_tokens(signal.get("classes")))
+    if tasks & {"classify", "classification"}:
+        results.extend(labels)
+    if manifest.get("postproc") == "motion":
+        results.append("motion")
+    render_events = (manifest.get("render") or {}).get("events")
+    if isinstance(render_events, dict):
+        results.extend(render_events)
+    return _split_label_tokens(results)
+
+
+def _app_attribute_fields(app: dict, labels: list) -> list:
+    """Expose selectable scalar keys from individual Hub results and events."""
+    manifest = app.get("manifest") or {}
+    fields = (manifest.get("output") or {}).get("fields") or []
+    types = {
+        "string": "string", "bool": "boolean", "boolean": "boolean",
+        "int": "number", "integer": "number", "float": "number", "number": "number",
+    }
+    options = {}
+    for field in fields:
+        if not isinstance(field, dict):
+            continue
+        field_type = types.get(str(field.get("type") or "").lower())
+        match = re.fullmatch(
+            r"(?:results\[\]|events\[kind=[^\]]+\])\.([A-Za-z_][A-Za-z0-9_]*)",
+            str(field.get("from") or ""),
+        )
+        if field_type and match and not field.get("derived"):
+            key = match.group(1)
+            option = {"key": key, "type": field_type}
+            enum = field.get("enum")
+            if field_type == "string" and isinstance(enum, list):
+                values = [value for value in enum if isinstance(value, str) and value]
+                if values:
+                    option["values"] = list(dict.fromkeys(values))
+            elif key in ("label", "cls_name", "class_name") and labels:
+                option["values"] = labels
+            options.setdefault(key, option)
+    return list(options.values())
+
+
+def _decorate_dynamic_options(app_id: str, payload: dict) -> dict:
+    """Inject live app options (and upstream model labels) for `x-options_source` fields."""
+    schema = payload.get("config_schema")
+    if not isinstance(schema, dict):
+        return payload
+    groups = schema.get("groups")
+    if not isinstance(groups, list):
+        return payload
+    needs_apps = any(
+        isinstance(field, dict)
+        and field.get("x-options_source") in _DYNAMIC_OPTIONS_SOURCES
+        for group in groups if isinstance(group, dict)
+        for field in (group.get("items") or [])
+    )
+    if not needs_apps:
+        return payload
+
+    payload = json.loads(json.dumps(payload))
+    listed_apps = (do_v1_apps().get("apps") or [])
+    values = payload.get("values") or {}
+    needs_attributes = any(
+        isinstance(field, dict) and field.get("key") == "attribute_rules"
+        for group in groups if isinstance(group, dict)
+        for field in (group.get("items") or [])
+    )
+    labels_cache = {}
+
+    def _option(aid: str, entry: dict, en: str, zh: str, include_attributes: bool) -> dict:
+        if aid not in labels_cache:
+            if aid == acousticslab.AL_ID:
+                head = (entry.get("acousticslab") or {}).get("head") or {}
+                labels_cache[aid] = [
+                    label for label in _split_label_tokens(head.get("labels"))
+                    if label.strip("_").lower() != "background_noise"
+                ]
+            else:
+                labels_cache[aid] = _app_supported_labels(aid)
+        labels = list(labels_cache[aid])
+        option = {"value": aid, "label": en, "label_zh": zh, "labels": labels}
+        result_labels = _app_result_labels(entry, labels)
+        if result_labels is not None:
+            option["result_labels"] = result_labels
+        if include_attributes:
+            attribute_fields = _app_attribute_fields(entry, labels)
+            if attribute_fields:
+                option["attribute_fields"] = attribute_fields
+        return option
+
+    for group in payload["config_schema"].get("groups", []):
+        if not isinstance(group, dict):
+            continue
+        for field in group.get("items") or []:
+            if not isinstance(field, dict):
+                continue
+            source_kind = field.get("x-options_source")
+            if source_kind not in _DYNAMIC_OPTIONS_SOURCES:
+                continue
+            include_attributes = needs_attributes and field.get("key") == "source_filter"
+            options = []
+            by_id = {}
+            for app_entry in listed_apps:
+                aid = str(app_entry.get("id") or "").strip()
+                if not aid or aid == app_id:
+                    continue
+                is_running = (
+                    str(app_entry.get("status") or "").lower() == "running"
+                    or bool(app_entry.get("running"))
+                )
+                label_en = str(app_entry.get("name") or aid).strip() or aid
+                label_zh = str(app_entry.get("name_zh") or label_en).strip() or label_en
+                by_id[aid] = (app_entry, label_en, label_zh)
+                if source_kind == "running_apps" and not is_running:
+                    continue
+                options.append(_option(aid, app_entry, label_en, label_zh, include_attributes))
+
+            saved = values.get(field.get("key"))
+            if isinstance(saved, list):
+                seen_values = {opt["value"] for opt in options}
+                for raw_val in saved:
+                    if not isinstance(raw_val, str) or not raw_val or raw_val in seen_values:
+                        continue
+                    if raw_val in by_id:
+                        entry, en, zh = by_id[raw_val]
+                        options.append(_option(raw_val, entry, f"{en} (stopped)", f"{zh}（已停止）",
+                                               include_attributes))
+                    else:
+                        options.append({
+                            "value": raw_val,
+                            "label": f"{raw_val} (stopped)",
+                            "label_zh": f"{raw_val}（已停止）",
+                            "labels": [],
+                        })
+                    seen_values.add(raw_val)
+
+            field["options"] = options
+    return payload
+
+
 def do_get_config(app_id: str) -> dict:
     if app_id == builtin.BUILTIN_ID:
         return builtin.get_config()          # driver-backed, app-isomorphic shape
@@ -2587,8 +3011,9 @@ def do_get_config(app_id: str) -> dict:
         raise ValueError(f"invalid app id {app_id!r}")
     if not os.path.isdir(paths.app_dir(app_id)):
         raise ValueError(f"app not installed: {app_id}")
-    man = _read_manifest(app_id) or {}
-    return workflow_ui.decorate_config(man, app_id, appconfig.get_config(man, app_id))
+    man = workflow_start.config_manifest(_read_manifest(app_id) or {}, app_id)
+    payload = workflow_ui.decorate_config(man, app_id, appconfig.get_config(man, app_id))
+    return _decorate_dynamic_options(app_id, payload)
 
 
 def _apply_mode(manifest: dict, keys) -> str:
@@ -2655,6 +3080,10 @@ def _config_delta(manifest: dict, app_id: str, clean: dict):
             desired_overlay[key] = requested
     desired_effective = appconfig.effective_values_from_overlay(
         manifest, desired_overlay)
+    if workflow_start.enabled(manifest, app_id):
+        error = workflow_start.config_error(desired_effective)
+        if error:
+            raise ValueError("workflow_download:" + error)
     persist = {}
     changed = []
     for key, requested in clean.items():
@@ -2706,14 +3135,19 @@ def do_set_config(app_id: str, incoming: dict, *,
         raise ValueError(f"invalid app id {app_id!r}")
     if not os.path.isdir(paths.app_dir(app_id)):
         raise ValueError(f"app not installed: {app_id}")
+    workflow_restart = None
     with busy_gate(wait_timeout=_busy_timeout):
         # Read and validate under the same mutation fence as the effective-value
         # comparison. An install/rollback must not swap the schema between
         # validation and persistence.
-        man = _read_manifest(app_id) or {}
+        man = workflow_start.config_manifest(_read_manifest(app_id) or {}, app_id)
+        is_workflow = workflow_start.enabled(man, app_id)
         clean, errors = appconfig.validate_config(man, incoming)
         if errors:
             raise ValueError("; ".join(errors))
+        if is_workflow:
+            clean = {k: v.strip() if k.startswith("roboflow_") and isinstance(v, str) else v
+                     for k, v in clean.items()}
         persist, changed_keys = _config_delta(man, app_id, clean)
         mode = _apply_mode(man, changed_keys) if changed_keys else "none"
         # Persist first (survives even if a restart hiccups), then apply.
@@ -2736,32 +3170,39 @@ def do_set_config(app_id: str, incoming: dict, *,
                 rec = state.get_app(app_id)
                 if rec and rec.get("launch_mode") == "managed":
                     try:
-                        _coordinator().restart(
+                        result = _coordinator().restart(
                             app_id, manifest=man,
                             launch=_managed_launch(app_id, "config_restart", man))
                     except Exception:
                         _invalidate_result_if_inactive(app_id)
                         raise
-                    restarted = True
+                    if is_workflow:
+                        workflow_restart = result
+                    else:
+                        restarted = True
                 elif state.get_active() == app_id:
                     _stop_external(app_id)
                     proof = _prepare_external_start("config_restart", app_id)
                     _coordinated_legacy_start(
                         app_id, "config_restart", proof)
                     restarted = True
-        _audit("config", id=app_id, keys=sorted(changed_keys),
-               submitted_keys=sorted(clean.keys()), applied=mode,
-               restarted=restarted, reloaded=reloaded,
-               noop=not changed_keys)
         # Config writes can restart into a new generation; refresh from the
         # installed manifest/state once here rather than consulting it for each
         # result.  Live-only output/template changes retain the same identity.
         if changed_keys:
             _refresh_result_manifest(app_id, man)
-        return {"id": app_id, "saved": bool(persist), "applied": mode,
-                "restarted": restarted, "reloaded": reloaded,
-                "noop": not changed_keys, "changed_keys": sorted(changed_keys),
-                "config": clean}
+    if workflow_restart is not None:
+        restarted = _workflow_result(app_id, man, workflow_restart)["started"]
+    _audit("config", id=app_id, keys=sorted(changed_keys),
+           submitted_keys=sorted(clean.keys()), applied=mode,
+           restarted=restarted, reloaded=reloaded,
+           noop=not changed_keys)
+    if is_workflow:
+        clean.pop("roboflow_api_key", None)
+    return {"id": app_id, "saved": bool(persist), "applied": mode,
+            "restarted": restarted, "reloaded": reloaded,
+            "noop": not changed_keys, "changed_keys": sorted(changed_keys),
+            "config": clean}
 
 
 def _read_first_line(path: str) -> str:
@@ -2969,6 +3410,9 @@ def do_set_mqtt(incoming: dict) -> dict:
                     _invalidate_result_if_inactive(app_id)
                     raise
                 _refresh_result_manifest(app_id, manifest, restarted_result)
+                if (workflow_start.enabled(manifest, app_id)
+                        and not _workflow_result(app_id, manifest, restarted_result, locked=True)["started"]):
+                    continue
                 restarted_apps.append(app_id)
             elif app_id == active:
                 _stop_external(app_id)
@@ -3003,6 +3447,67 @@ UNSIGNED_WARNING_MESSAGE = (
     "code runs with root privileges. Installation leaves the application "
     "stopped; starting it requires a separate explicit action."
 )
+
+
+def do_v1_storage(app_id: str | None = None) -> dict:
+    """Return disk usage breakdown for one app or all installed apps."""
+    if app_id is not None:
+        if _is_firmware_system_app(app_id):
+            return {
+                "app_id": app_id,
+                "app_bytes": 0,
+                "prev_bytes": 0,
+                "venv_bytes": 0,
+                "appdata_bytes": 0,
+                "total_bytes": 0,
+            }
+        _require_installed(app_id)
+        return appdata_backup.app_storage_usage(app_id)
+    app_ids = []
+    try:
+        for name in sorted(os.listdir(paths.APPS_DIR)):
+            if paths.valid_app_id(name) and os.path.isdir(paths.app_dir(name)):
+                app_ids.append(name)
+    except OSError:
+        pass
+    return appdata_backup.all_storage_usage(app_ids, pool_stats=shared_pool.stats())
+
+
+def do_v1_appdata_export(app_id: str) -> bytes:
+    if _is_firmware_system_app(app_id):
+        raise ValueError("a firmware system application does not support appdata export")
+    _require_installed(app_id)
+    return appdata_backup.export_appdata_archive(app_id)
+
+
+def do_v1_appdata_import(app_id: str, archive_bytes: bytes) -> dict:
+    if _is_firmware_system_app(app_id):
+        raise ValueError("a firmware system application does not support appdata import")
+    _require_installed(app_id)
+    with busy_gate(wait_timeout=paths.V1_OPERATION_BUSY_TIMEOUT_SEC):
+        _require_installed(app_id)
+        result = appdata_backup.import_appdata_archive(app_id, archive_bytes)
+        _audit("v1_appdata_import", id=app_id, file_count=result.get("file_count"),
+               payload_bytes=result.get("payload_bytes"))
+        _operation_manager().events.publish("app", app_id=app_id, action="appdata_imported")
+        return result
+
+
+def do_v1_pool_stats() -> dict:
+    return shared_pool.stats()
+
+
+def do_v1_pool_gc() -> dict:
+    with busy_gate(wait_timeout=paths.V1_OPERATION_BUSY_TIMEOUT_SEC):
+        result = shared_pool.gc()
+        _audit("v1_pool_gc", removed_blobs=result.get("removed_blobs"),
+               reclaimed_bytes=result.get("reclaimed_bytes"))
+        return result
+
+
+def do_v1_capabilities() -> dict:
+    """Return the unified device capabilities and runtime version snapshot."""
+    return appcapabilities.snapshot()
 
 
 def do_v1_policy() -> dict:
@@ -3242,6 +3747,12 @@ def do_v1_apps() -> dict:
             manifest["render"] = appvisualization.effective_render(
                 manifest, override=apprenderoverride.load_override(app_id))
         status = _v1_status(raw)
+        if workflow_start.enabled(manifest, app_id):
+            manifest = workflow_start.config_manifest(manifest, app_id)
+            error = workflow_start.config_error(appconfig.effective_values(manifest, app_id))
+            item.update(workflow_configured=not error, workflow_config_error=error)
+            if raw.get("observed_state") in ("waiting_resource", "waiting_dependency"):
+                status = raw["observed_state"]
         active_operation = operations.active_for(app_id)
         if active_operation:
             operation_type = active_operation.get("type")
@@ -3251,9 +3762,18 @@ def do_v1_apps() -> dict:
                 status = "stopping"
             elif operation_type in ("start", "restart"):
                 status = "starting"
+        webui = manifest.get("webui") if isinstance(manifest, dict) else None
+        webui_proxy_url = (
+            f"/api/app-center/v1/apps/{app_id}/proxy/"
+            if isinstance(webui, dict) and isinstance(webui.get("port"), int)
+            and webui.get("proxy", True) is not False
+            and (webui.get("scheme") or "http") == "http"
+            else None
+        )
         item.update({
             "status": status,
             "manifest": manifest,
+            **({"webui_proxy_url": webui_proxy_url} if webui_proxy_url else {}),
             "runtime": {
                 "status": status,
                 "desired_state": raw.get("desired_state"),
@@ -3269,6 +3789,7 @@ def do_v1_apps() -> dict:
             } if raw.get("instance_id") else None,
             "reason": raw.get("state_reason"),
             "error": (raw.get("state_reason") if status == "failed" else None),
+            "rollback": installer.previous_release_info(app_id),
             "resource_conflicts": ([{
                 "resource": (state.get_app(app_id) or {}).get("blocked_resource"),
                 "owners": list((state.get_app(app_id) or {}).get(
@@ -3437,11 +3958,24 @@ def _preflight_v1_upload_record(upload: dict) -> dict:
              "message": (signature.get("detail") or signature["status"])},
         ]
         unsigned = signature["status"] == "unsigned"
+        unsupported_optional = list(
+            (info.get("preflight") or {}).get("unsupported_optional_features") or ()
+        )
         warnings = ([{
             "code": UNSIGNED_WARNING_CODE,
             "severity": "critical",
             "message": UNSIGNED_WARNING_MESSAGE,
         }] if unsigned else [])
+        if unsupported_optional:
+            warnings.append({
+                "code": "optional_features_unsupported",
+                "severity": "warning",
+                "features": unsupported_optional,
+                "message": (
+                    "This device does not support optional feature(s): "
+                    + ", ".join(unsupported_optional)
+                ),
+            })
         # Preserve the warning and confirmation envelope for already-open old
         # Web clients. These describe their legacy UI, not an extra admission
         # gate. New clients confirm installation/permissions without this bit.
@@ -3462,6 +3996,7 @@ def _preflight_v1_upload_record(upload: dict) -> dict:
             "manifest_version": version,
             "release_id": (info.get("preflight") or {}).get("release_id"),
             "compatibility": manifest.get("compatibility"),
+            "unsupported_optional_features": unsupported_optional,
             "permissions": manifest.get("permissions") or {},
             "resources": manifest.get("resources") or {},
             "dependencies": manifest.get("dependencies") or {},
@@ -3857,6 +4392,43 @@ def do_v1_app_webui_launch(app_id: str, host_header) -> str:
     return url
 
 
+def do_v1_app_action(app_id: str, action_id: str, params: dict | None = None) -> dict:
+    """Invoke a manifest-declared action against a running app's loopback API."""
+    _require_installed(app_id)
+    if supervisor.is_running(app_id) is None:
+        raise BusyError(f"app is not running: {app_id}")
+    manifest = _read_manifest(app_id) or {}
+    return app_proxy.invoke_declared_action(
+        app_id,
+        manifest,
+        action_id,
+        params or {},
+        token_reader=_read_webui_token,
+    )
+
+
+def do_v1_app_proxy(app_id: str, *, method: str, subpath: str, query: str = "",
+                    headers=None, body: bytes = b"", prefix: str = "",
+                    forwarded_proto: str = "http"):
+    """Reverse proxy an HTTP request to a running app's loopback webui."""
+    _require_installed(app_id)
+    if supervisor.is_running(app_id) is None:
+        raise BusyError(f"app is not running: {app_id}")
+    manifest = _read_manifest(app_id) or {}
+    return app_proxy.proxy_http(
+        app_id,
+        manifest,
+        method=method,
+        subpath=subpath,
+        query=query,
+        headers=headers,
+        body=body,
+        prefix=prefix,
+        forwarded_proto=forwarded_proto,
+        token_reader=_read_webui_token,
+    )
+
+
 def do_v1_lifecycle(app_id: str, action: str) -> dict:
     # Firmware system apps are backed by services rather than
     # /userdata/local/apps/<id>, so only self-hosted applications participate
@@ -3868,6 +4440,14 @@ def do_v1_lifecycle(app_id: str, action: str) -> dict:
     if callback is None:
         raise ValueError("unsupported lifecycle action")
     if action in ("start", "restart"):
+        if app_id == workflow_start.APP_ID:
+            # Reject an incomplete configuration before queueing a restart
+            # that could otherwise stop a still-running older installation.
+            manifest = _read_manifest(app_id) or {}
+            if workflow_start.enabled(manifest, app_id):
+                error = workflow_start.config_error(appconfig.effective_values(manifest, app_id))
+                if error:
+                    raise ValueError("workflow_download:" + error)
         memory_guard.check_admission()
 
     def lifecycle_job():
@@ -3880,19 +4460,127 @@ def do_v1_lifecycle(app_id: str, action: str) -> dict:
     return {"operation": operation}
 
 
-def do_v1_delete(app_id: str) -> dict:
+def do_v1_delete(app_id: str, *, purge_data: bool = False) -> dict:
     if _is_firmware_system_app(app_id):
         raise ValueError("a firmware system application cannot be uninstalled")
     _require_installed(app_id)
 
     def delete_job():
         result = do_uninstall(
-            app_id, _busy_timeout=paths.V1_OPERATION_BUSY_TIMEOUT_SEC)
+            app_id, purge_data=bool(purge_data),
+            _busy_timeout=paths.V1_OPERATION_BUSY_TIMEOUT_SEC)
         _operation_manager().events.publish("app", app_id=app_id, action="deleted")
         return result
 
     operation = _operation_manager().submit("delete", app_id, delete_job)
     return {"operation": operation}
+
+
+def do_v1_rollback(app_id: str) -> dict:
+    if _is_firmware_system_app(app_id):
+        raise ValueError("a firmware system application cannot be rolled back")
+    _require_installed(app_id)
+    prev_info = installer.previous_release_info(app_id)
+    if not prev_info.get("available"):
+        raise FileNotFoundError(
+            f"no previous release available for rollback: {app_id}")
+
+    def rollback_job():
+        result = do_rollback(
+            app_id, _busy_timeout=paths.V1_OPERATION_BUSY_TIMEOUT_SEC)
+        _operation_manager().events.publish("app", app_id=app_id, action="rollback")
+        return result
+
+    operation = _operation_manager().submit("rollback", app_id, rollback_job)
+    return {"operation": operation}
+
+
+_SECRET_KEY_TOKENS = ("password", "secret", "token", "api_key", "apikey", "private_key")
+
+
+def _redact_value(key: str, value, *, secret_keys: set[str]):
+    lowered = str(key).lower()
+    if key in secret_keys or any(tok in lowered for tok in _SECRET_KEY_TOKENS):
+        return "***REDACTED***" if value not in (None, "") else value
+    if isinstance(value, dict):
+        return {k: _redact_value(k, v, secret_keys=secret_keys)
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [
+            _redact_value("", item, secret_keys=secret_keys)
+            if isinstance(item, dict) else item
+            for item in value
+        ]
+    return value
+
+
+def do_v1_diagnostics(app_id: str, tail: int = 300) -> dict:
+    """Return a redacted diagnostic snapshot for support and troubleshooting."""
+    if not _is_firmware_system_app(app_id):
+        _require_installed(app_id)
+    apps_payload = do_v1_apps()
+    app_entry = next(
+        (item for item in apps_payload.get("apps") or [] if item.get("id") == app_id),
+        None,
+    )
+    if app_entry is None:
+        raise FileNotFoundError(f"app not installed: {app_id}")
+    manifest = app_entry.get("manifest") or {}
+    secret_keys: set[str] = set()
+    schema = manifest.get("config_schema")
+    if isinstance(schema, dict):
+        for group in schema.get("groups") or []:
+            if not isinstance(group, dict):
+                continue
+            for item in group.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "password" or item.get("secret") is True:
+                    if isinstance(item.get("key"), str):
+                        secret_keys.add(item["key"])
+    redacted_config = {}
+    try:
+        cfg = do_get_config(app_id)
+        values = cfg.get("values") if isinstance(cfg, dict) else {}
+        if isinstance(values, dict):
+            redacted_config = {
+                k: _redact_value(k, v, secret_keys=secret_keys)
+                for k, v in values.items()
+            }
+    except Exception:
+        redacted_config = {}
+    logs_lines = []
+    try:
+        logs_lines = do_v1_logs(app_id, tail=tail).get("lines") or []
+    except Exception:
+        logs_lines = []
+    recent_ops = [
+        op for op in _operation_manager().list()
+        if op.get("app_id") == app_id
+    ][:10]
+    return {
+        "schema_version": 1,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "app_id": app_id,
+        "capabilities": do_v1_capabilities(),
+        "app": {
+            "id": app_entry.get("id"),
+            "name": app_entry.get("name"),
+            "version": app_entry.get("version"),
+            "status": app_entry.get("status"),
+            "running": app_entry.get("running"),
+            "runtime": app_entry.get("runtime"),
+            "rollback": app_entry.get("rollback"),
+            "resource_conflicts": app_entry.get("resource_conflicts") or [],
+            "manifest_version": manifest.get("manifest_version"),
+            "compatibility": manifest.get("compatibility"),
+            "permissions": manifest.get("permissions"),
+            "resources": manifest.get("resources"),
+        },
+        "config": redacted_config,
+        "operations": recent_ops,
+        "logs": logs_lines,
+    }
 
 
 def do_v1_logs(app_id: str, tail: int = 200) -> dict:
@@ -4093,7 +4781,17 @@ class _Handler(BaseHTTPRequestHandler):
                 "max_request_bytes": int(
                     paths.MAX_PKG_BYTES + appuploads.MAX_MULTIPART_OVERHEAD),
             })
-        elif isinstance(exc, installer.FirmwareInstallError):
+        elif isinstance(exc, app_proxy.AppProxyError):
+            return self._send(exc.status, {"code": exc.code, "error": str(exc)})
+        elif isinstance(exc, device_gateway.DeviceGatewayError):
+            return self._send(exc.status, {"code": exc.code, "error": str(exc)})
+        elif isinstance(exc, appdata_backup.AppDataBackupError):
+            status = 413 if exc.code == "backup_too_large" else 400
+            return self._send(status, {"code": exc.code, "error": str(exc)})
+        elif isinstance(exc, shared_pool.SharedPoolError):
+            return self._send(400, {"code": "shared_pool_error", "error": str(exc)})
+        elif isinstance(exc, (installer.FirmwareInstallError,
+                              installer.CompatibilityInstallError)):
             return self._send(400, {"code": exc.code, "error": str(exc), **exc.details})
         elif isinstance(exc, (appuploads.StagingQuotaError,
                               installer.InsufficientStorageError)):
@@ -4121,6 +4819,79 @@ class _Handler(BaseHTTPRequestHandler):
             "error": str(exc) if code < 500 else "%s: %s" %
             (type(exc).__name__, exc),
         })
+
+    def _send_log_stream(self, app_id: str, tail: int = 200) -> None:
+        if not _log_stream_semaphore.acquire(blocking=False):
+            return self._send(503, {"code": "log_stream_limit", "error": "too many active log streams"})
+        try:
+            initial = do_v1_logs(app_id, tail=tail)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            snap = json.dumps({"id": app_id, "lines": initial.get("lines") or []},
+                              separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            self.wfile.write(b"event: snapshot\ndata: " + snap + b"\n\n")
+            self.wfile.flush()
+
+            log_path = os.path.join(paths.logdir(app_id), "app.log")
+            file_id = None
+            offset = 0
+            try:
+                st = os.stat(log_path)
+                file_id = (st.st_dev, st.st_ino)
+                offset = st.st_size
+            except OSError:
+                pass
+            partial = b""
+            last_beat = time.monotonic()
+            while not _service_stopping:
+                time.sleep(0.35)
+                new_lines: list[str] = []
+                try:
+                    st = os.stat(log_path)
+                    cur_id = (st.st_dev, st.st_ino)
+                    if cur_id != file_id or st.st_size < offset:
+                        file_id = cur_id
+                        offset = 0
+                        partial = b""
+                    if st.st_size > offset:
+                        read_len = min(st.st_size - offset, 64 * 1024)
+                        with open(log_path, "rb") as src:
+                            src.seek(offset)
+                            chunk = src.read(read_len)
+                        offset += len(chunk)
+                        if chunk:
+                            combined = partial + chunk
+                            parts = combined.splitlines(keepends=True)
+                            partial = b""
+                            for raw_line in parts:
+                                if raw_line.endswith((b"\n", b"\r")):
+                                    new_lines.append(
+                                        raw_line.rstrip(b"\r\n").decode("utf-8", "replace")
+                                    )
+                                else:
+                                    partial = raw_line
+                except OSError:
+                    pass
+
+                if new_lines:
+                    payload = json.dumps({"id": app_id, "lines": new_lines},
+                                         separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                    self.wfile.write(b"event: append\ndata: " + payload + b"\n\n")
+                    self.wfile.flush()
+                    last_beat = time.monotonic()
+                elif time.monotonic() - last_beat >= 15.0:
+                    self.wfile.write(b": heartbeat\n\n")
+                    self.wfile.flush()
+                    last_beat = time.monotonic()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.close_connection = True
+            _log_stream_semaphore.release()
 
     def _send_events(self) -> None:
         manager = _operation_manager()
@@ -4155,7 +4926,124 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):     # silence default stderr logging
         pass
 
+    def _match_app_proxy(self, raw_path: str):
+        m = re.fullmatch(
+            r"(/api/app-center/v1/apps/([a-z0-9-]{1,64})/proxy)(/.*)?",
+            raw_path,
+        )
+        if m:
+            return m.group(2), m.group(1), m.group(3) or "/"
+        m2 = re.fullmatch(r"(/apps/([a-z0-9-]{1,64}))(/.*)?", raw_path)
+        if m2:
+            return m2.group(2), m2.group(1), m2.group(3) or "/"
+        return None
+
+    def _handle_app_proxy(self, method: str) -> bool:
+        parsed = urlparse(self.path)
+        matched = self._match_app_proxy(parsed.path)
+        if not matched:
+            return False
+        app_id, prefix, subpath = matched
+        if method in ("POST", "PUT", "PATCH", "DELETE") and not self._guard_mutation_origin():
+            return True
+        try:
+            body = b""
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            if length > 0:
+                if length > app_proxy.MAX_PROXY_REQUEST_BYTES:
+                    return self._send(413, {"code": "request_too_large", "error": "request body exceeds proxy limit"})
+                body = self._read_raw_body(app_proxy.MAX_PROXY_REQUEST_BYTES)
+            status, resp_headers, payload = do_v1_app_proxy(
+                app_id,
+                method=method,
+                subpath=subpath,
+                query=parsed.query,
+                headers=dict(self.headers.items()),
+                body=body,
+                prefix=prefix,
+                forwarded_proto=self.headers.get("X-Forwarded-Proto", "http"),
+            )
+            self.send_response(status)
+            has_cache = False
+            for hname, hval in resp_headers:
+                if hname.lower() == "cache-control":
+                    has_cache = True
+                self.send_header(hname, hval)
+            if not has_cache:
+                self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if method != "HEAD" and payload:
+                self.wfile.write(payload)
+            return True
+        except Exception as exc:
+            self._v1_error(exc)
+            return True
+
+    def do_HEAD(self):
+        if self._handle_app_proxy("HEAD"):
+            return
+        self._send(404, {"error": "not found"})
+
+    def do_PATCH(self):
+        if self._handle_app_proxy("PATCH"):
+            return
+        self._send(404, {"error": "not found"})
+
+    def do_OPTIONS(self):
+        if self._handle_app_proxy("OPTIONS"):
+            return
+        self._send(404, {"error": "not found"})
+
+    def _handle_device_gateway(self, method: str) -> bool:
+        parsed = urlparse(self.path)
+        raw_path = parsed.path.rstrip("/")
+        match = re.fullmatch(r"/api/app-center/v1/device-gateway/(.+)", raw_path)
+        if not match:
+            return False
+        try:
+            peer_is_loopback = ipaddress.ip_address(
+                self.client_address[0]).is_loopback
+        except ValueError:
+            peer_is_loopback = False
+        if not peer_is_loopback:
+            self._send(403, {
+                "code": "loopback_only",
+                "error": "device gateway is loopback only",
+            })
+            return True
+        route = match.group(1)
+        try:
+            body = b""
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            if length > 0:
+                if length > device_gateway.MAX_GATEWAY_REQUEST_BYTES:
+                    self._send(413, {
+                        "code": "request_too_large",
+                        "error": "gateway request exceeds size limit",
+                    })
+                    return True
+                body = self._read_raw_body(device_gateway.MAX_GATEWAY_REQUEST_BYTES)
+            status, content_type, payload = device_gateway.dispatch(
+                method,
+                route,
+                authorization=self.headers.get("Authorization"),
+                query=parsed.query,
+                body=body,
+                content_type=self.headers.get("Content-Type", ""),
+            )
+            self._send_bytes(status, payload, content_type, cache="no-store")
+            return True
+        except Exception as exc:
+            self._v1_error(exc)
+            return True
+
     def do_GET(self):
+        if self._handle_device_gateway("GET"):
+            return
+        if self._handle_app_proxy("GET"):
+            return
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
         preview_match = re.fullmatch(r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/workflows/preview", path)
@@ -4214,6 +5102,18 @@ class _Handler(BaseHTTPRequestHandler):
             })
         if path == "/api/app-center/v1/policy":
             return self._send(200, do_v1_policy())
+        if path == "/api/app-center/v1/capabilities":
+            return self._send(200, do_v1_capabilities())
+        if path == "/api/app-center/v1/storage":
+            try:
+                return self._send(200, do_v1_storage())
+            except Exception as exc:
+                return self._v1_error(exc)
+        if path == "/api/app-center/v1/pool":
+            try:
+                return self._send(200, do_v1_pool_stats())
+            except Exception as exc:
+                return self._v1_error(exc)
         if path == "/api/app-center/v1/store/catalog":
             try:
                 return self._send(200, store_download.fetch_catalog())
@@ -4350,8 +5250,35 @@ class _Handler(BaseHTTPRequestHandler):
                     webui_match.group(1), self.headers.get("Host")))
             except Exception as exc:
                 return self._v1_error(exc)
+        log_stream_match = re.fullmatch(
+            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/logs/stream",
+            path)
+        if log_stream_match:
+            try:
+                tail = (parse_qs(parsed.query).get("tail") or [200])[0]
+                return self._send_log_stream(log_stream_match.group(1), tail=tail)
+            except Exception as exc:
+                return self._v1_error(exc)
+        appdata_export_match = re.fullmatch(
+            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/appdata/export",
+            path)
+        if appdata_export_match:
+            try:
+                app_id = appdata_export_match.group(1)
+                archive = do_v1_appdata_export(app_id)
+                return self._send_bytes(
+                    200,
+                    archive,
+                    "application/gzip",
+                    cache="no-store",
+                    headers={
+                        "Content-Disposition": f'attachment; filename="{app_id}-appdata.tar.gz"'
+                    },
+                )
+            except Exception as exc:
+                return self._v1_error(exc)
         match = re.fullmatch(
-            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/(config|logs)",
+            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/(config|logs|diagnostics|storage)",
             path)
         if match:
             app_id, endpoint = match.groups()
@@ -4360,7 +5287,11 @@ class _Handler(BaseHTTPRequestHandler):
                     if not _is_firmware_system_app(app_id):
                         _require_installed(app_id)
                     return self._send(200, do_get_config(app_id))
+                if endpoint == "storage":
+                    return self._send(200, do_v1_storage(app_id))
                 tail = (parse_qs(parsed.query).get("tail") or [200])[0]
+                if endpoint == "diagnostics":
+                    return self._send(200, do_v1_diagnostics(app_id, tail=tail))
                 return self._send(200, do_v1_logs(app_id, tail))
             except Exception as exc:
                 return self._v1_error(exc)
@@ -4460,9 +5391,43 @@ class _Handler(BaseHTTPRequestHandler):
         return bytes(buf)
 
     def do_POST(self):
+        if self._handle_device_gateway("POST"):
+            return
+        if self._handle_app_proxy("POST"):
+            return
         if not self._guard_mutation_origin():
             return
         path = urlparse(self.path).path.rstrip("/")
+        if path == "/api/app-center/v1/pool/gc":
+            try:
+                if int(self.headers.get("Content-Length", 0) or 0):
+                    self._body_json_v1()
+                return self._send(200, do_v1_pool_gc())
+            except Exception as exc:
+                return self._v1_error(exc)
+        appdata_import_match = re.fullmatch(
+            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/appdata/import",
+            path)
+        if appdata_import_match:
+            try:
+                app_id = appdata_import_match.group(1)
+                data = self._read_raw_body(appdata_backup.MAX_BACKUP_ARCHIVE_BYTES)
+                return self._send(200, do_v1_appdata_import(app_id, data))
+            except Exception as exc:
+                self.close_connection = True
+                return self._v1_error(exc)
+        action_match = re.fullmatch(
+            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/actions/([a-z][a-z0-9_-]{0,63})",
+            path,
+        )
+        if action_match:
+            try:
+                app_id, action_id = action_match.groups()
+                body = self._body_json_v1(cap=256 * 1024) if int(self.headers.get("Content-Length", 0) or 0) else {}
+                params = body.get("params") if isinstance(body, dict) and "params" in body else body
+                return self._send(200, do_v1_app_action(app_id, action_id, params))
+            except Exception as exc:
+                return self._v1_error(exc)
         removal = re.fullmatch(r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/workflow-models/remove", path)
         if removal:
             try:
@@ -4494,16 +5459,31 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"task": result})
             except Exception as exc:
                 return self._v1_error(exc)
-        workflow_match = re.fullmatch(r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/workflows/editor-session", path)
-        if workflow_match:
+        cloud_match = re.fullmatch(r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/workflows/cloud-list", path)
+        if cloud_match:
+            app_id = cloud_match.group(1)
             try:
-                if self._body_json_v1():
-                    raise ValueError("Editor session request must be an empty object")
-                app_id = workflow_match.group(1)
+                if self.headers.get("Transfer-Encoding") or self.headers.get_content_type() != "application/json":
+                    self.close_connection = True
+                    raise ValueError("Expected JSON")
+                body = self._body_json_v1(cap=8192)
                 _require_installed(app_id)
-                return self._send(200, workflow_ui.editor_session(_read_manifest(app_id) or {}, app_id))
-            except Exception as exc:
-                return self._v1_error(exc)
+                manifest = _read_manifest(app_id) or {}
+                if not workflow_start.enabled(manifest, app_id):
+                    raise ValueError("Cloud workflows unavailable")
+                result = workflow_download.fetch(
+                    appconfig.effective_values(manifest, app_id), body, listing=True)
+            except workflow_download.DownloadError as exc:
+                # A remote credential rejection must not end the device session.
+                return self._send(403 if exc.status == 401 else exc.status, {"code": exc.code, "error": exc.code})
+            except (ValueError, RecursionError):
+                return self._send(400, {"code": "invalid_request", "error": "invalid_request"})
+            except FileNotFoundError:
+                return self._send(404, {"code": "service_unavailable", "error": "service_unavailable"})
+            except Exception:
+                # Never include upstream exceptions or request contents in the response.
+                return self._send(502, {"code": "service_unavailable", "error": "service_unavailable"})
+            return self._send(200, result)
         if path == "/api/app-center/v1/recording/migration/acknowledge":
             try:
                 body = self._body_json_v1()
@@ -4603,6 +5583,15 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 result = do_v1_install_owner_key(self._body_json_v1())
                 return self._send(201 if result.get("created") else 200, result)
+            except Exception as exc:
+                return self._v1_error(exc)
+        rollback_match = re.fullmatch(
+            r"/api/app-center/v1/apps/([a-z0-9-]{1,64})/rollback", path)
+        if rollback_match:
+            try:
+                if int(self.headers.get("Content-Length", 0) or 0):
+                    self._body_json_v1()
+                return self._send(202, do_v1_rollback(rollback_match.group(1)))
             except Exception as exc:
                 return self._v1_error(exc)
         match = re.fullmatch(
@@ -4709,6 +5698,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(500, {"error": repr(e)})
 
     def do_PUT(self):
+        if self._handle_device_gateway("PUT"):
+            return
+        if self._handle_app_proxy("PUT"):
+            return
         if not self._guard_mutation_origin():
             return
         path = urlparse(self.path).path.rstrip("/")
@@ -4769,6 +5762,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._v1_error(exc)
 
     def do_DELETE(self):
+        if self._handle_app_proxy("DELETE"):
+            return
         if not self._guard_mutation_origin():
             return
         parsed = urlparse(self.path)
@@ -4816,7 +5811,12 @@ class _Handler(BaseHTTPRequestHandler):
         if not match:
             return self._send(404, {"error": "not found"})
         try:
-            return self._send(202, do_v1_delete(match.group(1)))
+            purge_values = parse_qs(parsed.query).get("purge_data") or []
+            purge_data = any(
+                str(v).strip().lower() in ("1", "true", "yes")
+                for v in purge_values
+            )
+            return self._send(202, do_v1_delete(match.group(1), purge_data=purge_data))
         except Exception as exc:
             return self._v1_error(exc)
 
@@ -4953,6 +5953,8 @@ def _reconcile_install_transaction() -> Optional[dict]:
         installer.finalize_transaction_rollback_files(transaction)
         appconfig.restore_upgrade_config(transaction.get("config_snapshot"))
         state.restore_app_snapshot(transaction.get("lifecycle_snapshot"))
+        if transaction.get("pre_installed") is False:
+            _restore_browser_overlay_after_failed_install(app_id, False)
         _reconcile_install_result(transaction, committed=False)
         installer.clear_install_transaction(
             transaction_id=transaction["transaction_id"])

@@ -278,6 +278,8 @@ class _LegacyRetailApp(LegacyLoopApp):
 
 
 def _load_new_app_class():
+    if APP_DIR not in sys.path:
+        sys.path.insert(0, APP_DIR)     # the app imports its own tracker.py
     path = os.path.join(APP_DIR, "app.py")
     spec = importlib.util.spec_from_file_location(
         "_retail_vision_app_under_test", path)

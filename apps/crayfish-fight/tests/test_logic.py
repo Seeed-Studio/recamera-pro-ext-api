@@ -430,16 +430,19 @@ def test_temporal_labels_match_the_single_frame_vocabulary():
 # --------------------------------------------------------------------------- #
 # PairFrameBuffer
 # --------------------------------------------------------------------------- #
-def test_buffer_is_ready_only_at_eight_frames():
+def test_buffer_early_ready_and_repeat_pad():
+    """FIX v7: ready at min_ready (2); sequence() repeats newest crop to 8."""
     buf = PairFrameBuffer()
-    for i in range(TEMPORAL_FRAMES - 1):
-        buf.push((1, 2), f"crop{i}", float(i))
-        assert not buf.ready((1, 2))
-        assert buf.sequence((1, 2)) is None
-    buf.push((1, 2), "crop7", 7.0)
+    buf.push((1, 2), "crop0", 0.0)
+    assert not buf.ready((1, 2))
+    assert buf.sequence((1, 2)) is None
+    buf.push((1, 2), "crop1", 1.0)
     assert buf.ready((1, 2))
-    assert buf.sequence((1, 2)) == [f"crop{i}" for i in range(7)] + ["crop7"]
+    assert buf.sequence((1, 2)) == ["crop0", "crop1"] + ["crop1"] * 6
     assert buf.ready_keys() == [(1, 2)]
+    for i in range(2, 8):
+        buf.push((1, 2), f"crop{i}", float(i))
+    assert buf.sequence((1, 2)) == [f"crop{i}" for i in range(8)]
 
 
 def test_buffer_ring_keeps_the_newest_eight():

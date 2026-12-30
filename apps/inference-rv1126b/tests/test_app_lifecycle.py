@@ -1,4 +1,4 @@
-"""Real Kit launcher regression checks; no models or camera requests."""
+"""Real Kit launcher regression checks with a synthetic camera and a local graph."""
 
 import errno
 import json
@@ -31,7 +31,7 @@ ENGINE_ROOT = Path(os.environ.get("INFERENCE_ENGINE_ROOT", "/__unconfigured_engi
      (False, False, True)],
 )
 def test_real_kit_launcher_ignores_occupied_overlay_port(
-    tmp_path, http_occupied, cached_platform_typing, fresh_lan
+    tmp_path, http_occupied, cached_platform_typing, fresh_lan, deployment
 ):
     launcher = SDK_ROOT / "kit/run.py"
     if not launcher.is_file():
@@ -56,16 +56,17 @@ def test_real_kit_launcher_ignores_occupied_overlay_port(
         ready = tmp_path / "ready"
         app_directory = tmp_path / "installed-app"
         app_directory.mkdir()
-        shutil.copyfile(APP_DIR / "app.py", app_directory / "app.py")
-        shutil.copyfile(
-            APP_DIR / "manifest.json",
-            app_directory / "manifest.json",
-        )
+        for name in ("app.py", "workflow_startup.py", "manifest.json"):
+            shutil.copyfile(APP_DIR / name, app_directory / name)
+        shutil.copyfile(APP_DIR / "tests/fake_camera.py", app_directory / "fake_camera.py")
+        with (app_directory / "app.py").open("a") as entry:
+            entry.write("\nfrom inference.edge import video\nfrom fake_camera import Camera\n"
+                        "video.open_camera = Camera\n")
         appdata = tmp_path / "appdata"
         user_data = appdata / "inference-rv1126b"
-        user_data.mkdir(parents=True)
         initial = {"port": port} if fresh_lan else {
             "host": "127.0.0.1", "port": port, "api_token": ""}
+        initial.update(deployment[0])
         (user_data / "config.json").write_text(json.dumps(initial))
         env = {
             key: value
@@ -149,18 +150,17 @@ def test_real_kit_launcher_ignores_occupied_overlay_port(
                                 timeout=3,
                             )
                         assert refused.value.code == 401
-                        # Use the actual AppMgr exchange, with the generated
-                        # credential read from managed config, to open Builder.
-                        check = subprocess.run(
-                            [sys.executable, "-c",
-                             "import json,sys; from appmgr import workflow_ui; "
-                             "m=json.load(open(sys.argv[1])); "
-                             "r=workflow_ui.editor_session(m,m['id']); "
-                             "assert r['runtime_path'].startswith('/ui/runtime/')" ,
-                             str(app_directory / "manifest.json")],
-                            env=env, capture_output=True, text=True, timeout=20,
-                        )
-                        assert check.returncode == 0, check.stdout + check.stderr
+                        assert saved["roboflow_api_key"] not in log_path.read_text()
+                    values = json.loads((user_data / "config.json").read_text())
+                    request = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/app-center/workflow-runtime?include_result=true",
+                        headers={"X-Inference-Token": values["api_token"]},
+                    )
+                    with urllib.request.urlopen(request, timeout=3) as response:
+                        runtime = json.load(response)
+                    assert runtime["service_only"] is False
+                    assert runtime["deployment"]["workflow_id"] == "rf_cloud_active"
+                    assert runtime["latest"]["result"][0]["view"]["type"] == "base64"
                     children = Path(f"/proc/{process.pid}/task/{process.pid}/children")
                     if children.exists():
                         assert children.read_text().strip() == ""

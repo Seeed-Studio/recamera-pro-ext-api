@@ -34,17 +34,17 @@ def monitor():
 
 def test_pressure_requires_continuous_samples_and_recovery_hysteresis(monitor):
     mon, _, source, advance = monitor
-    source[0]["system"]["available_mb"] = 300
+    source[0]["system"]["available_mb"] = 210
     mon.sample_once()
     advance(29)
     assert mon.snapshot()["level"] == "normal"
     advance(1)
     assert mon.snapshot()["level"] == "warning"
-    source[0]["system"]["available_mb"] = 240
+    source[0]["system"]["available_mb"] = 150
     advance(11)
     assert mon.snapshot()["level"] == "low"
-    source[0]["system"]["available_mb"] = 400
-    advance(59)
+    source[0]["system"]["available_mb"] = 270
+    advance(29)
     assert mon.snapshot()["admission_blocked"]
     advance(2)
     assert mon.snapshot()["level"] == "normal"
@@ -52,14 +52,14 @@ def test_pressure_requires_continuous_samples_and_recovery_hysteresis(monitor):
 
 def test_critical_pressure_is_immediate_and_missing_proc_is_not_zero(monitor):
     mon, now, source, advance = monitor
-    source[0]["system"]["available_mb"] = 120
+    source[0]["system"]["available_mb"] = 90
     mon.sample_once()
     assert mon.snapshot()["level"] == "critical"
     source[0]["system"].pop("available_mb")
     now[0] += 16
     mon.sample_once()
     assert mon.snapshot()["stale"]
-    source[0]["system"]["available_mb"] = 240
+    source[0]["system"]["available_mb"] = 150
     advance(1)
     assert mon.snapshot()["level"] == "recovering"
 
@@ -68,7 +68,7 @@ def test_rapid_exhaustion_protects_before_critical_threshold_without_calling_it_
     mon, now, source, advance = monitor
     mon.sample_once()
     now[0] += 5
-    source[0]["system"]["available_mb"] = 350
+    source[0]["system"]["available_mb"] = 240
     mon.sample_once()
     assert mon.snapshot()["level"] == "critical"
     assert mon.snapshot()["rapid_decline"]
@@ -119,14 +119,14 @@ def test_resource_admission_holds_during_recovery(monitor, monkeypatch, tmp_path
     mon, _, source, advance = monitor
     monkeypatch.setattr(mg, "active_monitor", mon)
     manager = resources.ResourceManager(str(tmp_path / "resources"), runtime_probe=lambda: {})
-    source[0]["system"]["available_mb"] = 100
+    source[0]["system"]["available_mb"] = 90
     mon.sample_once()
     with pytest.raises(mg.MemoryPressureError):
         mg.check_admission()
     with pytest.raises(resources.ResourceBusy, match="memory.pressure"):
         manager.reserve("new", "instance", 1, resources.plan_manifest({"id": "new"}))
-    source[0]["system"]["available_mb"] = 500
-    advance(61)
+    source[0]["system"]["available_mb"] = 300
+    advance(31)
     mg.check_admission()
 
 
@@ -173,7 +173,7 @@ def control(tmp_path, monkeypatch, monitor):
 
 def test_emergency_stops_one_app_persists_hold_and_never_calls_it_a_leak(control):
     c = control
-    c.source[0]["system"]["available_mb"] = 100
+    c.source[0]["system"]["available_mb"] = 90
     c.mon.sample_once()
     assert c.ctrl.tick(c.coord)
     assert c.stopped == ["voice"]
@@ -188,7 +188,7 @@ def test_emergency_stops_one_app_persists_hold_and_never_calls_it_a_leak(control
 @pytest.mark.parametrize("race", ["pid_reused", "generation_changed", "stale"])
 def test_never_stop_new_or_stale_identity(control, monkeypatch, race):
     c = control
-    c.source[0]["system"]["available_mb"] = 100
+    c.source[0]["system"]["available_mb"] = 90
     c.mon.sample_once()
     if race == "pid_reused":
         monkeypatch.setattr(mg, "process_identity", lambda pid: (999, pid, 1))
@@ -261,7 +261,7 @@ def test_api_never_reuses_measurement_for_new_generation(monitor, monkeypatch):
 
 def test_shared_growth_does_not_blame_cpu_app_and_retained_memory_can_restart_service(control):
     c = control
-    c.source[0]["system"]["available_mb"] = 240
+    c.source[0]["system"]["available_mb"] = 150
     c.advance(130)
     for _ in range(61):
         c.source[0]["inference"]["pss_mb"] += 2
@@ -282,7 +282,7 @@ def test_shared_growth_does_not_blame_cpu_app_and_retained_memory_can_restart_se
 def test_protection_result_invalidation_never_leaves_mutation_gate(control, monkeypatch):
     from appmgr import server
     c = control
-    c.source[0]["system"]["available_mb"] = 100
+    c.source[0]["system"]["available_mb"] = 90
     c.mon.sample_once()
     monkeypatch.setattr(server, "_memory_controller", c.ctrl)
     monkeypatch.setattr(server, "_coordinator", lambda: c.coord)
@@ -308,7 +308,7 @@ def test_protection_result_invalidation_never_leaves_mutation_gate(control, monk
 def test_pressure_rejects_upload_before_reading_and_keeps_stop_available(monitor, monkeypatch):
     from appmgr import server
     mon, _, source, _ = monitor
-    source[0]["system"]["available_mb"] = 100
+    source[0]["system"]["available_mb"] = 90
     mon.sample_once()
     monkeypatch.setattr(mg, "active_monitor", mon)
     with pytest.raises(mg.MemoryPressureError):

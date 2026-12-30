@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 4,
+    "sequence": 5,
     "channel": "stable"
   },
   "compatibility": {
@@ -55,7 +55,7 @@
       }
     ],
     "limits": {
-      "memory_mb": 320,
+      "memory_mb": 160,
       "cpu_percent": 300,
       "storage_mb": 24,
       "shutdown_grace_sec": 10
@@ -111,7 +111,7 @@
   "id": "fitness-trainer",
   "name": "Fitness Trainer",
   "name_zh": "健身教练",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "image": "/appcenter/apps/fitness-trainer.png",
   "icon": {
     "path": "icon.png",

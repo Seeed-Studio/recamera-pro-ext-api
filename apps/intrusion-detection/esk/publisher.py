@@ -78,7 +78,7 @@ class Publisher:
         keepalive: int = 30,
         topic_prefix: str = "sensecraft/security",
         status_interval_s: float = 30.0,
-        app_version: str = "0.1.0",
+        app_version: str = "0.1.1",
         model_path: str = "",
         health_fn=None,
         fps_fn=None,
