@@ -370,10 +370,14 @@ def regenerate(live: dict, pkg_dir: str, icons_dir: str, empty_dir: str, app_id:
     # its published form while still checking regenerated metadata for drift.
     previous = {entry["id"]: entry for entry in live["apps"]}
     for index, entry in enumerate(cat["apps"]):
-        # Older catalogs omitted the device's anti-rollback sequence. Add it
-        # only when publishing that app, leaving unrelated entries untouched.
-        if entry["id"] != app_id and "release_sequence" not in previous.get(entry["id"], {}):
-            entry.pop("release_sequence", None)
+        # Older catalogs omitted the device's anti-rollback sequence and
+        # compatibility summary. Add them only when publishing that app,
+        # leaving unrelated entries untouched.
+        if entry["id"] != app_id:
+            prev_entry = previous.get(entry["id"], {})
+            for field in ("release_sequence", "compatibility"):
+                if field not in prev_entry:
+                    entry.pop(field, None)
         if entry["id"] == app_id or entry != previous.get(entry["id"]):
             cat["apps"][index] = gen_catalog.with_firmware_notice(entry)
     # Runtime bundles are not apps and are not re-uploaded here: carry the live

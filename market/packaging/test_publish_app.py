@@ -245,6 +245,7 @@ def test_upgrade_repairs_unavailable_package_and_preserves_legacy_entries(env, m
     live = json.loads(pa.fetch_live())
     for app in live["apps"]:
         app.pop("release_sequence")
+        app.pop("compatibility", None)
     original = json.dumps(live).encode()
     monkeypatch.setattr(pa, "fetch_live", lambda: original)
     os.unlink(env["dist"] / "alpha-1.0.0-arm64.tar.gz")

@@ -3,7 +3,7 @@
   "id": "inference-rv1126b",
   "name": "Inference RV1126B",
   "name_zh": "工作流推理引擎",
-  "version": "0.3.13",
+  "version": "0.3.14",
   "type": "self-hosted",
   "description": "Download a Roboflow Workflow at startup and run it on camera or RTSP video on the RV1126B. Supports local RKNN inference and live results in App Center.",
   "icon": {
@@ -12,7 +12,7 @@
   },
   "entry": "app.py",
   "release": {
-    "sequence": 18,
+    "sequence": 19,
     "channel": "stable"
   },
   "compatibility": {
@@ -320,8 +320,8 @@
         "version": "0.3.8",
         "filename": "inference_rv1126b-0.3.8-py3-none-any.whl",
         "file": "wheels/inference_rv1126b-0.3.8-py3-none-any.whl",
-        "sha256": "2aef626c129286f9665bd3c9a169acfbb09ae07038434d426e728fbc38a92a3d",
-        "size": 4711244,
+        "sha256": "2adaa00e64a9451cf5f12f46c1378e3576d5d6866a78b37acce23f2044041a32",
+        "size": 4776895,
         "tags": [
           "py3-none-any"
         ],
@@ -829,7 +829,7 @@
       "source": "bundled",
       "file": "engine-source.json",
       "mount": "engine-source.json",
-      "sha256": "33ffede42e90894e4f7e10eec201e82107bf2f949f6f980a5cfb60dc164196f2",
+      "sha256": "da9149fb98bb15c2ab20cdf4a44180f4132bcf0d0fe0129cb38feed6cd4a0803",
       "size": 201,
       "required": true,
       "share_scope": "content"
@@ -1261,9 +1261,9 @@
   "description_zh": "启动时从 Roboflow 工作空间下载工作流，在 RV1126B 上处理摄像头或 RTSP 视频流。支持本地 RKNN 推理，可在应用中心查看实时结果。",
   "image": "/appcenter/apps/inference-rv1126b.png",
   "x-asset-bundle": {
-    "url": "https://sensecraft-statics.seeed.cc/solution-app/recamera_pro/packages/inference-rv1126b-0.3.9-arm64.tar.gz",
-    "sha256": "9b1070faff32896c272b02c9a708e735c6df8a06ae3f8c77d62ee3f1081cd252",
-    "size": 123283622
+    "url": "https://sensecraft-statics.seeed.cc/solution-app/recamera_pro/packages/inference-rv1126b-0.3.14-arm64.tar.gz",
+    "sha256": "d8c7f1d599a03301634bd8b76f36c622bb68340fc01c63212fae9f05ae596d5d",
+    "size": 123349473
   },
   "package": {
     "exclude": [
