@@ -427,6 +427,22 @@ def test_bicep_curl_ideal_vs_swinging():
     assert "elbow_flare" in res_flare.active_compensations
 
 
+def test_elbow_flare_uses_the_real_arm_length_and_only_during_a_curl():
+    """An upper arm pointing at the camera looks short; that alone is not a flare."""
+    def pose(dx, dy, bent=True):
+        elbow = (300.0 + dx, 200.0 + dy, 1.0)
+        return {COCO_L_SHOULDER: (300.0, 200.0, 1.0), COCO_R_SHOULDER: (240.0, 200.0, 1.0),
+                COCO_L_HIP: (295.0, 400.0, 1.0), COCO_R_HIP: (245.0, 400.0, 1.0), COCO_L_ELBOW: elbow,
+                COCO_L_WRIST: (elbow[0], elbow[1] - 80, 1.0) if bent else (300.0 + 2 * dx, 200.0 + 2 * dy, 1.0)}
+
+    def flare(*args, **kwargs):
+        return BicepCurlTracker(debounce_frames=1).update(pose(*args, **kwargs)).compensations["elbow_flare"]
+
+    assert flare(30, 40) is False      # 37 degrees in the image, but only 16 for an arm of 106 px
+    assert flare(65, 80) is True
+    assert flare(65, 80, bent=False) is False
+
+
 def test_seated_knee_extension_ideal_vs_incomplete():
     """Requirement (f): Seated knee extension ideal rep vs incomplete rep."""
     tracker = SeatedKneeExtensionTracker(debounce_frames=1)
@@ -489,6 +505,12 @@ def test_resting_leg_and_sitting_down_do_not_add_knee_extensions():
         assert reps([frame(a, 95, far_conf=far_conf) for a in swing]) == 4
         assert reps([frame(a, 95, 200 * math.sin(math.pi * (n % 50) / 50), far_conf)
                      for n, a in enumerate(swing)]) == 0
+
+
+def test_no_lean_hint_while_the_arms_hang():
+    tracker = BicepCurlTracker(debounce_frames=1)
+    assert tracker.update(make_curl_frame(170.0, backward_lean_deg=22.0)).compensations["backward_trunk_lean"] is False
+    assert tracker.update(make_curl_frame(100.0, backward_lean_deg=22.0)).compensations["backward_trunk_lean"] is True
 
 
 def test_raising_the_arm_while_standing_up_is_not_counted():

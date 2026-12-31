@@ -21,6 +21,9 @@ except (ImportError, ValueError):
 
 from .base import BaseExerciseTracker, ExerciseResult, FeedbackList, LimbPair, body_place
 
+# Length of the upper arm relative to the trunk; an arm that points at the camera looks shorter than this.
+UPPER_ARM = 0.53
+
 
 class BicepCurlTracker(BaseExerciseTracker):
     """Tracks bicep curl / elbow flexion rehabilitation exercises and compensations.
@@ -204,21 +207,23 @@ class BicepCurlTracker(BaseExerciseTracker):
                 feedback=self.feedback,
             )
 
-        # Detect Compensations
+        # Form is judged during a repetition only, not while resting or walking about.
+        curling = self.phase != "extended"
         # 1. Backward Trunk Lean
         trunk_lean = calc_trunk_lean(l_shoulder, r_shoulder, l_hip, r_hip)
         if joints.has_required("left_shoulder", "right_shoulder", "left_hip", "right_hip", min_conf=self.min_conf):
-            raw_trunk = trunk_lean is not None and trunk_lean > self.backward_lean_threshold_deg
+            raw_trunk = curling and trunk_lean is not None and trunk_lean > self.backward_lean_threshold_deg
             debounced_trunk: Optional[bool] = self.trunk_filter.update(raw_trunk, timestamp_sec=timestamp_sec)
         else:
             debounced_trunk = None
             self.trunk_filter.reset()
 
-        # 2. Elbow Flare (elbow drifting lateral outward from shoulder)
+        # 2. Elbow Flare: how far the elbow of a bending arm is out to the side, relative to the upper arm
         shoulder, elbow = (l_shoulder, l_elbow) if arm is self.arms.limbs["left"] else (r_shoulder, r_elbow)
-        flare_ratio = abs(elbow[0] - shoulder[0]) / math.dist(shoulder, elbow)
+        length = max([math.dist(shoulder, elbow), *(UPPER_ARM * trunk for _, _, trunk in place.values())])
+        flare_ratio = abs(elbow[0] - shoulder[0]) / length
         debounced_flare: Optional[bool] = self.flare_filter.update(
-            flare_ratio > self.elbow_flare_ratio_threshold, timestamp_sec=timestamp_sec)
+            curling and flare_ratio > self.elbow_flare_ratio_threshold, timestamp_sec=timestamp_sec)
 
         self.compensations = {
             "backward_trunk_lean": debounced_trunk,
