@@ -20,7 +20,8 @@ real camera.**
 
 - Place the camera level, about 1 m high. Stand 2.5 to 3 m away. **Head and feet must be in view**; a table in front of
   the knees or feet stops the squat count.
-- Turn on the overlay for this app in the App Center to see the skeleton in the live preview. It is off after installation.
+- To see the skeleton in the live preview, open the App Center, click **Configure** on the app card, turn on
+  **Browser rendering** under **Result display** and save. It is off after installation.
 - A new person is shown after being seen for 2 seconds. Movements made during that time still count.
 - The app follows one person. When several people are visible it starts with the one who looks largest. If that person is briefly hidden the
   count is kept; after they leave, the next person starts from 0.
@@ -72,7 +73,7 @@ copies are identical. Changes made here are carried back to that repository.
 | 深蹲与坐立 | 膝弯到 120° 再伸到 148° 以上，按三维角度 | 过度前倾（正面和侧面） |
 
 - 相机放平，离地约 1 米，人站在 2.5 到 3 米外。**头和脚都要在画面里**；桌子挡住膝盖或脚时，深蹲不计次。
-- 要在实时预览里看到骨架，先在应用中心打开这个应用的“预览叠加”，安装后默认是关的。
+- 要在实时预览里看到骨架，在应用中心的应用卡片上点“配置”，在“结果显示”里打开“浏览器绘制”并保存。安装后默认是关的。
 - 一次跟踪一个人。多人时先选画面里最大的人；短暂被挡保留次数，离开后换人从 0 开始。
 - 新出现的人连续识别满 2 秒后才显示，这期间做的动作照样计次。
 - 左右手、左右腿分别计次，两侧一起做算 1 次。
