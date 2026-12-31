@@ -68,6 +68,7 @@ _EXPORTS = {
     "DEFAULT_SPEAKER_DEVICE": "audio_sink",
     "DEFAULT_MIXER_CARD": "audio_sink",
     "DEFAULT_VOLUME_CONTROL": "audio_sink",
+    "DEFAULT_VOLUME_MAX_RAW": "audio_sink",
     "DEFAULT_AMP_CONTROL": "audio_sink",
     "adapt_pcm_channels": "audio_sink",
     "load_wav_pcm": "audio_sink",

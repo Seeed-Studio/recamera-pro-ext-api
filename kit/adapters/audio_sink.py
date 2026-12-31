@@ -10,8 +10,10 @@ Provides:
      A single unified ownership reservation spans opening, active playback, and
      draining/aborts so two backend sessions can never overlap.
   3. Hardware mixer & power amplifier control via ``amixer -c <card>``
-     (``DAC Digital Volume`` and ``Power Amplifier`` for onboard NS4150B),
-     with optional idle auto-amp-off and exponential backoff on mixer failure.
+     (``DAC Digital`` mapped linearly onto the safe ``0..255`` / ``0.00 dB``
+     range by default via ``volume_max_raw``, and ``Power Amplifier`` enum
+     ``'On'/'Off'`` for onboard NS4150B), with optional idle auto-amp-off and
+     exponential backoff on mixer failure.
   4. Injectable :class:`PlaybackBackend` so all arbitration, conversion, mixer,
      and failure-recovery paths are unit-testable without sound hardware.
 """
@@ -32,8 +34,11 @@ from ._audio_alsa import (
     DEFAULT_MIXER_CARD,
     DEFAULT_SPEAKER_DEVICE,
     DEFAULT_VOLUME_CONTROL,
+    DEFAULT_VOLUME_MAX_RAW,
     PlaybackBackend,
     PlaybackSession,
+    _UNSET,
+    _resolve_volume_max_raw,
     _validate_token,
     adapt_pcm_channels,
     load_wav_pcm,
@@ -285,11 +290,19 @@ class AudioSink:
     """Thread-safe speaker playback adapter with focus arbitration & mixer control.
 
     Amplifier ownership:
-      * When ``auto_amp=True`` (the default whenever ``idle_amp_off_sec`` is
-        configured), the sink automatically enables the onboard power amplifier
-        before playback and turns it off after ``idle_amp_off_sec`` of idle time.
+      * On reCamera Pro (Rockchip ``snd_soc_rk_dsm``), closing the ALSA PCM
+        playback handle automatically resets ``Power Amplifier`` back to
+        ``'Off'``. Accordingly, ``AudioSink`` invalidates its cached PA state
+        when a playback session ends and re-asserts PA ``'On'`` before each new
+        stream when ``auto_amp=True``.
+      * When ``idle_amp_off_sec`` is set, ``AudioSink`` also runs an idle
+        safety sweep after ``idle_amp_off_sec`` of inactivity, issuing an
+        idempotent PA ``'Off'`` command if PA was enabled and not yet confirmed
+        off (useful for manual :meth:`set_amp_enabled` calls or boards whose
+        driver does not auto-disable PA on stream close).
       * When ``auto_amp=False`` and ``idle_amp_off_sec=None`` (default),
-        amplifier power is caller-managed via :meth:`set_amp_enabled`.
+        amplifier power is caller-managed via :meth:`set_amp_enabled` (or
+        kernel-managed during active PCM streams).
     """
 
     def __init__(
@@ -301,6 +314,7 @@ class AudioSink:
         mixer_card: str = DEFAULT_MIXER_CARD,
         volume_control: str = DEFAULT_VOLUME_CONTROL,
         amp_control: str = DEFAULT_AMP_CONTROL,
+        volume_max_raw: Optional[int] = _UNSET,  # type: ignore[assignment]
         idle_amp_off_sec: Optional[float] = None,
         auto_amp: Optional[bool] = None,
         max_queue_size: int = 64,
@@ -312,6 +326,11 @@ class AudioSink:
             raise ConfigurationError("sample_rate must be a positive integer", operation="audio_sink.init")
         if isinstance(channels, bool) or not isinstance(channels, int) or channels not in (1, 2):
             raise ConfigurationError("channels must be 1 or 2", operation="audio_sink.init")
+        resolved_card = _validate_token(mixer_card, "mixer_card", operation="audio_sink.init")
+        resolved_vol_ctrl = _validate_token(volume_control, "volume_control", operation="audio_sink.init")
+        resolved_max_raw = _resolve_volume_max_raw(
+            volume_max_raw, mixer_card=resolved_card, volume_control=resolved_vol_ctrl
+        )
         if idle_amp_off_sec is not None:
             if (isinstance(idle_amp_off_sec, bool)
                     or not isinstance(idle_amp_off_sec, (int, float))
@@ -328,12 +347,16 @@ class AudioSink:
 
         self.sample_rate = sample_rate
         self.channels = channels
+        self.volume_max_raw = resolved_max_raw
         self.idle_amp_off_sec = idle_amp_off_sec
         self.auto_amp = (idle_amp_off_sec is not None) if auto_amp is None else auto_amp
         self.max_queue_size = max_queue_size
         self._clock = clock
         self._backend = backend or AlsaSubprocessBackend(
-            mixer_card=mixer_card, volume_control=volume_control, amp_control=amp_control
+            mixer_card=resolved_card,
+            volume_control=resolved_vol_ctrl,
+            amp_control=amp_control,
+            volume_max_raw=resolved_max_raw,
         )
 
         self._cond = threading.Condition(threading.RLock())
@@ -343,6 +366,8 @@ class AudioSink:
         self._owner: Optional[_Reservation] = None
         self._seq = 0
         self._amp_enabled: Optional[bool] = None
+        self._amp_epoch: int = 0
+        self._amp_needs_idle_off: bool = False
         self._idle_since: Optional[float] = None
         self._amp_retry_after: float = 0.0
         self._amp_failures: int = 0
@@ -372,28 +397,89 @@ class AudioSink:
         if not isinstance(enabled, bool):
             raise InputValidationError("enabled must be a bool", operation="audio_sink.set_amp")
         with self._mixer_lock:
-            self._backend.set_amp_enabled(enabled)
             with self._cond:
-                self._amp_enabled = enabled
-                self._amp_failures = 0
-                self._amp_retry_after = 0.0
-                self._idle_since = self._clock() if (enabled and self._is_idle_locked()) else None
+                if enabled and self._closed:
+                    raise AdapterError(
+                        "AudioSink is closed",
+                        operation="audio_sink.set_amp",
+                        code="sink_closed",
+                    )
+                epoch = self._amp_epoch
+                if enabled:
+                    # Pre-arm cleanup obligation & clear cached state before hardware I/O
+                    # so an ambiguous transport failure still reconciles PA on idle/shutdown.
+                    self._amp_needs_idle_off = True
+                    self._amp_enabled = None
+                    if self._is_idle_locked():
+                        self._idle_since = self._clock()
+                    self._cond.notify_all()
+            try:
+                self._backend.set_amp_enabled(enabled)
+            except Exception:
+                with self._cond:
+                    self._amp_enabled = None
+                    self._cond.notify_all()
+                raise
+            with self._cond:
+                if enabled:
+                    self._amp_needs_idle_off = True
+                    # Reject stale publication (True or prior False) if a stream closed mid-write.
+                    self._amp_enabled = True if self._amp_epoch == epoch else None
+                    self._amp_failures = 0
+                    self._amp_retry_after = 0.0
+                    self._idle_since = self._clock() if self._is_idle_locked() else None
+                else:
+                    self._amp_enabled = False
+                    self._amp_needs_idle_off = False
+                    self._amp_failures = 0
+                    self._amp_retry_after = 0.0
+                    self._idle_since = None
                 self._cond.notify_all()
+
+    def get_amp_enabled(self) -> Optional[bool]:
+        """Query live power-amplifier state from the backend when supported.
+
+        Returns the live hardware boolean on :class:`AlsaSubprocessBackend`
+        (which queries ``amixer sget``), updating the cached state unless a
+        playback session terminated concurrently; falls back to the last known
+        cached state (or ``None`` if unknown) for custom backends that do not
+        implement ``get_amp_enabled()``.
+        """
+        with self._mixer_lock:
+            with self._cond:
+                epoch = self._amp_epoch
+            live = self._backend.get_amp_enabled()
+            with self._cond:
+                if live is None or self._amp_epoch != epoch:
+                    return self._amp_enabled
+                # Observation updates the epoch-fenced cache only; it never cancels
+                # an outstanding managed PA cleanup obligation (_amp_needs_idle_off).
+                self._amp_enabled = live
+                self._cond.notify_all()
+                return live
 
     def _ensure_amp_on(self, owner: Optional[_Reservation] = None) -> None:
         if not self.auto_amp:
+            if self.idle_amp_off_sec is not None:
+                # Serialize stream startup against any in-flight idle PA sweep so
+                # a delayed idle amp-off cannot disable PA after playback starts.
+                with self._mixer_lock:
+                    pass
             return
         with self._mixer_lock:
             with self._cond:
                 if self._closed or (owner is not None and (owner.preempted or owner.cancelled)):
                     raise _PlaybackInterrupted()
-                if self._amp_enabled is True:
-                    self._amp_failures = 0
-                    self._amp_retry_after = 0.0
-                    return
+                # Pre-arm cleanup obligation before hardware I/O so an ambiguous
+                # enable failure (e.g. timeout after PA flipped On) still reconciles.
+                self._amp_needs_idle_off = True
+                self._amp_enabled = None
+            # Always assert PA On before opening a new stream rather than trusting
+            # cached state: snd_soc_rk_dsm resets PA to Off when aplay closes.
             self._backend.set_amp_enabled(True)
             with self._cond:
                 self._amp_enabled = True
+                self._amp_needs_idle_off = True
                 self._amp_failures = 0
                 self._amp_retry_after = 0.0
 
@@ -403,7 +489,7 @@ class AudioSink:
         with self._mixer_lock:
             with self._cond:
                 now = self._clock()
-                if (self._closed or not self._is_idle_locked() or self._amp_enabled is not True
+                if (self._closed or not self._is_idle_locked() or not self._amp_needs_idle_off
                         or self._idle_since is None
                         or now - self._idle_since < self.idle_amp_off_sec
                         or now < self._amp_retry_after):
@@ -419,6 +505,7 @@ class AudioSink:
                 return
             with self._cond:
                 self._amp_enabled = False
+                self._amp_needs_idle_off = False
                 self._idle_since = None
                 self._amp_failures = 0
                 self._amp_retry_after = 0.0
@@ -443,10 +530,12 @@ class AudioSink:
             owner.preempted = True
         else:
             owner.cancelled = True
-        # If an active stream is sitting between writes, the preemptor takes
-        # responsibility for aborting and releasing ownership so callers do not
-        # have to invoke stream.close() before the higher-priority playback runs.
-        if owner.kind == "stream" and owner.state == "active":
+        # If an active stream is sitting between writes, or a previously faulted
+        # owner is being retried during shutdown, the caller takes responsibility
+        # for aborting and releasing ownership.
+        if (owner.kind == "stream" and owner.state == "active") or (
+            not preempt and owner.state == "faulted"
+        ):
             owner.state = "closing"
             return owner.session, owner
         return owner.session, None
@@ -466,8 +555,12 @@ class AudioSink:
             with self._cond:
                 if terminated and writer_cleared:
                     self._release_owner_locked(stream_owner)
+                    released = True
                 else:
                     self._mark_faulted_locked(stream_owner)
+                    released = False
+            if released:
+                self._disable_amp_for_shutdown()
 
     def _abort_session_unlocked(self, session: Optional[PlaybackSession]) -> bool:
         if session is None:
@@ -499,29 +592,50 @@ class AudioSink:
                 )
         self._cond.notify_all()
 
-    def _disable_amp_for_shutdown(self) -> None:
-        """Turn PA off once no owner remains after close() has started."""
+    def _disable_amp_for_shutdown(self) -> bool:
+        """Turn PA off once no owner remains after close() has started.
+
+        Returns True when PA is confirmed off (or no shutdown disable is owed),
+        False when ``set_amp_enabled(False)`` failed so a retryable ``close()``
+        can re-attempt cleanup.
+        """
         if not (self.auto_amp or self.idle_amp_off_sec is not None):
-            return
+            return True
+        # Fast path: avoid contending on _mixer_lock during normal stream close.
+        # _closed transitions monotonically False -> True, and close() always
+        # re-invokes _disable_amp_for_shutdown() after _owner clears.
+        with self._cond:
+            if not self._closed:
+                return True
         with self._mixer_lock:
             with self._cond:
-                if not self._closed or self._owner is not None or self._amp_enabled is not True:
-                    return
+                if not self._closed or not self._amp_needs_idle_off:
+                    return True
+                if self._owner is not None:
+                    # Active or faulted owner still holds hardware; cleanup remains owed.
+                    return False
             try:
                 self._backend.set_amp_enabled(False)
             except Exception as exc:
                 log.warning("amp-off during shutdown failed: %s", exc)
-                return
+                return False
             with self._cond:
                 self._amp_enabled = False
+                self._amp_needs_idle_off = False
                 self._idle_since = None
+            return True
 
     def _release_owner_locked(self, owner: _Reservation) -> None:
         owner.state = "done"
         owner.session = None
         if self._owner is owner:
             self._owner = None
-        if self._is_idle_locked() and self._amp_enabled is True:
+        # Closing the ALSA stream causes snd_soc_rk_dsm to auto-reset PA to Off,
+        # so invalidate cached True and bump _amp_epoch to fence in-flight reads.
+        self._amp_epoch += 1
+        if self._amp_enabled is True:
+            self._amp_enabled = None
+        if self._is_idle_locked() and self._amp_needs_idle_off:
             self._idle_since = self._clock()
         self._cond.notify_all()
 
@@ -681,7 +795,7 @@ class AudioSink:
             except BaseException:
                 if res in self._waiters:
                     self._waiters.remove(res)
-                    if self._is_idle_locked() and self._amp_enabled is True:
+                    if self._is_idle_locked() and self._amp_needs_idle_off:
                         self._idle_since = self._clock()
                     self._cond.notify_all()
                 raise
@@ -722,9 +836,9 @@ class AudioSink:
                     raise _PlaybackInterrupted()
             session = self._backend.open_playback(self.device, self.sample_rate, self.channels)
             with self._cond:
+                owner.session = session
                 if self._closed or owner.preempted or owner.cancelled:
                     raise _PlaybackInterrupted()
-                owner.session = session
                 owner.state = "active"
                 self._cond.notify_all()
             return stream
@@ -804,8 +918,6 @@ class AudioSink:
                     self._mark_faulted_locked(owner)
             if confirmed_stopped:
                 self._disable_amp_for_shutdown()
-            if confirmed_stopped:
-                self._disable_amp_for_shutdown()
 
         if finish_error is not None:
             raise finish_error
@@ -819,7 +931,7 @@ class AudioSink:
                 res.state = "done"
                 if res.handle is not None:
                     res.handle._set_status("cancelled", terminal=True)
-                if self._is_idle_locked() and self._amp_enabled is True:
+                if self._is_idle_locked() and self._amp_needs_idle_off:
                     self._idle_since = self._clock()
                 self._cond.notify_all()
                 return True
@@ -860,7 +972,7 @@ class AudioSink:
                             top.handle._set_status("playing")
                         owner = top
                         break
-                    if self.idle_amp_off_sec is not None and self._amp_enabled is True:
+                    if self.idle_amp_off_sec is not None and self._amp_needs_idle_off:
                         now = self._clock()
                         if self._idle_since is None:
                             self._idle_since = now
@@ -890,9 +1002,9 @@ class AudioSink:
                     raise _PlaybackInterrupted()
             session = self._backend.open_playback(self.device, self.sample_rate, self.channels)
             with self._cond:
+                owner.session = session
                 if self._closed or owner.preempted or owner.cancelled:
                     raise _PlaybackInterrupted()
-                owner.session = session
                 owner.state = "active"
                 self._cond.notify_all()
 
@@ -941,6 +1053,7 @@ class AudioSink:
 
     @property
     def amp_enabled(self) -> Optional[bool]:
+        """Cached/last-known PA state (``None`` after stream close; call :meth:`get_amp_enabled` for live hardware state)."""
         with self._cond:
             return self._amp_enabled
 
@@ -985,9 +1098,9 @@ class AudioSink:
         if self._worker.is_alive() and threading.current_thread() is not self._worker:
             self._worker.join(timeout=max(0.05, deadline - self._clock()))
 
-        self._disable_amp_for_shutdown()
+        amp_cleaned = self._disable_amp_for_shutdown()
         with self._cond:
-            if not self._worker.is_alive() and (self._owner is None or self._faulted):
+            if amp_cleaned and not self._worker.is_alive() and self._owner is None:
                 self._shutdown_complete = True
 
     def __enter__(self) -> "AudioSink":
@@ -1015,6 +1128,7 @@ __all__ = [
     "DEFAULT_MIXER_CARD",
     "DEFAULT_SPEAKER_DEVICE",
     "DEFAULT_VOLUME_CONTROL",
+    "DEFAULT_VOLUME_MAX_RAW",
     "FocusPolicy",
     "PlaybackBackend",
     "PlaybackSession",
