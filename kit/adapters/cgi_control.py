@@ -544,8 +544,19 @@ class CgiControl(ControlPlane):
 
     # -- Audio enhancement -------------------------------------------------- #
     def get_audio_enhance(self) -> dict[str, Any]:
-        """Read firmware audio enhancement (VQE/AEC) state (GET /audio/enhance)."""
-        return self._request("GET", AUDIO_ENHANCE_PATH)
+        """Read firmware audio enhancement (VQE/AEC) state (GET /audio/enhance).
+
+        V1.3.x firmware returns ``{"bEnable": 0|1, "sCardName": "ai_main"}``.
+        Prefers ``bEnable``; when a legacy payload only supplies ``iEnable``,
+        populates ``bEnable`` from ``iEnable`` while preserving original fields.
+        """
+        data = self._request("GET", AUDIO_ENHANCE_PATH)
+        if "bEnable" not in data and "iEnable" in data:
+            legacy = data["iEnable"]
+            if isinstance(legacy, bool) or (type(legacy) is int and legacy in (0, 1)):
+                data = dict(data)
+                data["bEnable"] = 1 if legacy else 0
+        return data
 
     def set_audio_enhance(self, enabled: bool) -> dict[str, Any]:
         """Enable or disable firmware audio enhancement (POST /audio/enhance)."""
@@ -555,7 +566,7 @@ class CgiControl(ControlPlane):
                 operation="control.set_audio_enhance",
                 details={"enabled": repr(enabled)},
             )
-        body = json.dumps({"iEnable": 1 if enabled else 0}).encode("utf-8")
+        body = json.dumps({"bEnable": 1 if enabled else 0}, separators=(",", ":")).encode("utf-8")
         return self._request("POST", AUDIO_ENHANCE_PATH, body=body)
 
     # -- Storage & capture -------------------------------------------------- #

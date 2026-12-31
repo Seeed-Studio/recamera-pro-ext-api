@@ -101,7 +101,16 @@ def test_network_and_wifi_endpoints(monkeypatch):
 def test_audio_enhance_and_capture_endpoints(monkeypatch):
     ctl = CgiControl()
     stub = _StubHttp([
+        _ok_json({"bEnable": 0, "sCardName": "ai_main"}),
+        _ok_json({"bEnable": 1, "sCardName": "ai_main"}),
+        _ok_json({"bEnable": 0, "iEnable": 1}),
         _ok_json({"iEnable": 1}),
+        _ok_json({"iEnable": 0}),
+        _ok_json({"iEnable": True}),
+        _ok_json({"iEnable": -1}),
+        _ok_json({"iEnable": 2}),
+        _ok_json({"iEnable": None}),
+        _ok_json({"iEnable": "1"}),
         _ok_json({"code": 0, "message": "success"}),
         _ok_json({"code": 0, "message": "success"}),
         _ok_json({"code": 0, "dCapture": {"sID": "cap-1", "sStatus": "RUNNING"}}),
@@ -109,7 +118,17 @@ def test_audio_enhance_and_capture_endpoints(monkeypatch):
     ])
     monkeypatch.setattr(ctl, "_do_http", stub)
 
-    assert ctl.get_audio_enhance()["iEnable"] == 1
+    assert ctl.get_audio_enhance() == {"bEnable": 0, "sCardName": "ai_main"}
+    assert ctl.get_audio_enhance() == {"bEnable": 1, "sCardName": "ai_main"}
+    # Prefers bEnable when both keys exist; backfills bEnable only for valid 0/1/bool iEnable.
+    assert ctl.get_audio_enhance()["bEnable"] == 0
+    assert ctl.get_audio_enhance() == {"iEnable": 1, "bEnable": 1}
+    assert ctl.get_audio_enhance() == {"iEnable": 0, "bEnable": 0}
+    assert ctl.get_audio_enhance() == {"iEnable": True, "bEnable": 1}
+    assert ctl.get_audio_enhance() == {"iEnable": -1}
+    assert ctl.get_audio_enhance() == {"iEnable": 2}
+    assert ctl.get_audio_enhance() == {"iEnable": None}
+    assert ctl.get_audio_enhance() == {"iEnable": "1"}
     assert ctl.set_audio_enhance(True)["code"] == 0
     assert ctl.set_audio_enhance(False)["code"] == 0
     cap = ctl.trigger_capture(
@@ -120,8 +139,17 @@ def test_audio_enhance_and_capture_endpoints(monkeypatch):
 
     assert [(c["method"], c["target"], c["body"]) for c in stub.calls] == [
         ("GET", "/cgi-bin/entry.cgi/audio/enhance", None),
-        ("POST", "/cgi-bin/entry.cgi/audio/enhance", {"iEnable": 1}),
-        ("POST", "/cgi-bin/entry.cgi/audio/enhance", {"iEnable": 0}),
+        ("GET", "/cgi-bin/entry.cgi/audio/enhance", None),
+        ("GET", "/cgi-bin/entry.cgi/audio/enhance", None),
+        ("GET", "/cgi-bin/entry.cgi/audio/enhance", None),
+        ("GET", "/cgi-bin/entry.cgi/audio/enhance", None),
+        ("GET", "/cgi-bin/entry.cgi/audio/enhance", None),
+        ("GET", "/cgi-bin/entry.cgi/audio/enhance", None),
+        ("GET", "/cgi-bin/entry.cgi/audio/enhance", None),
+        ("GET", "/cgi-bin/entry.cgi/audio/enhance", None),
+        ("GET", "/cgi-bin/entry.cgi/audio/enhance", None),
+        ("POST", "/cgi-bin/entry.cgi/audio/enhance", {"bEnable": 1}),
+        ("POST", "/cgi-bin/entry.cgi/audio/enhance", {"bEnable": 0}),
         ("POST", "/cgi-bin/entry.cgi/record/capture/start", {
             "sFormat": "MP4",
             "sOutput": "/mnt/rc_mmcblk0p8/DCIM",
