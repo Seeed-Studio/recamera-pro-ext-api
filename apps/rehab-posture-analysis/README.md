@@ -5,9 +5,9 @@
 Counts exercise repetitions, measures joint angles and draws the skeleton with a metrics panel over the live view. It
 follows one person with MediaPipe Pose (33 points) on the reCamera Pro NPU. Video stays on the device.
 
-**Status: tested on a reCamera Pro with injected video, not with the real camera.** Video files were fed into the
-firmware's frame interface (`frame.sock`, 1280x720 NV12, 25-30 fps). The app ran at 17-19 fps. Image quality, exposure,
-field of view and the capture rate of the camera are untested.
+**Status.** Frame rate, preview and bicep curls were checked on a reCamera Pro with the real camera. Counting accuracy was
+checked with video files and recorded skeletons. **Squat counting has not been verified with a person in front of the
+real camera.**
 
 | Exercise | Counted when | Movement hints |
 |---|---|---|
@@ -18,15 +18,22 @@ field of view and the capture rate of the camera are untested.
 
 ## Setting up the camera
 
-- One person at a time, within about 4 m, head and whole body in view.
-- When several people are visible the app starts with the one who looks largest. If that person is briefly hidden the
+- Place the camera level, about 1 m high. Stand 2.5 to 3 m away. **Head and feet must be in view**; a table in front of
+  the knees or feet stops the squat count.
+- Turn on the overlay for this app in the App Center to see the skeleton in the live preview. It is off after installation.
+- A new person is shown after being seen for 2 seconds. Movements made during that time still count.
+- The app follows one person. When several people are visible it starts with the one who looks largest. If that person is briefly hidden the
   count is kept; after they leave, the next person starts from 0.
+- Each arm or leg is counted on its own. Both sides moving together count once.
+- A movement does not count if the person walks, stands up or sits down during it. Bending an arm while sitting close to
+  the camera can still count.
+- Face the camera for bicep curls. The elbow hint is measured in the image and is not valid from the side.
 - Squats are counted from the front, side, back and at an angle. Shallow squats that keep the knee above about 120 deg
   are not counted; bending down to pick up a weight can be counted as a squat.
 - Keep the camera roughly level: forward lean is measured against the vertical of the image.
 - The app needs about 8 frames per second. Below that, set `debounce_frames` to 2.
 
-Movement hints are for exercise guidance only, not for medical use. A slight shrug (shoulders tilted by less than about
+Movement hints are for exercise guidance only, not a medical diagnosis. A slight shrug (shoulders tilted by less than about
 25 deg) is usually missed. Raised heels, knees moving inwards and uneven legs in a squat are not reported.
 
 ## Output
@@ -39,8 +46,8 @@ always null, and MQTT messages leave the key out; seen from behind, `status` is 
 ## Models and licence
 
 Code: Apache-2.0. Models: MediaPipe Pose Landmarker (Full), Apache-2.0, converted to RKNN FP16 without retraining.
-Source, checksums and model card are in [NOTICE](NOTICE). The model files are not in git and not published yet, so
-`market/packaging/fetch_assets.py` cannot download them; pass a local directory to
+Source, checksums and model card are in [NOTICE](NOTICE). The model files are not in git:
+`market/packaging/fetch_assets.py` looks for them in the model store, or pass a local directory to
 `market/packaging/build.py --payload-root`.
 
 ## Tests
@@ -55,7 +62,7 @@ copies are identical. Changes made here are carried back to that repository.
 
 对运动计次、测量关节角度，并在实时画面上叠加骨架和数据面板。使用 MediaPipe Pose（33 点）在 reCamera Pro 的 NPU 上跟踪一个人，视频不离开设备。
 
-**已在 reCamera Pro 真机上用注入视频流测试，未经过真实相机。** 视频文件从固件取帧接口（`frame.sock`，1280×720 NV12，25–30 帧/秒）送入，应用实测 17–19 帧/秒。相机的画质、曝光、视角和取流帧率未测。
+**验证情况**：帧率、预览和弯举在 reCamera Pro 真机上用真实相机检查过；计次准确度用视频文件和录下的骨架检查。**深蹲计次没有经过真人在真实相机前的验证。**
 
 | 动作 | 计次条件 | 动作提示 |
 |---|---|---|
@@ -64,11 +71,17 @@ copies are identical. Changes made here are carried back to that repository.
 | 坐姿伸膝 | 膝伸展后再放到 110° 以下 | 伸膝不到 150°、躯干后靠 |
 | 深蹲与坐立 | 膝弯到 120° 再伸到 148° 以上，按三维角度 | 过度前倾（正面和侧面） |
 
-- 一次跟踪一个人，约 4 米以内，头和全身都在画面里。多人时先选画面里最大的人；短暂被挡保留次数，离开后换人从 0 开始。
+- 相机放平，离地约 1 米，人站在 2.5 到 3 米外。**头和脚都要在画面里**；桌子挡住膝盖或脚时，深蹲不计次。
+- 要在实时预览里看到骨架，先在应用中心打开这个应用的“预览叠加”，安装后默认是关的。
+- 一次跟踪一个人。多人时先选画面里最大的人；短暂被挡保留次数，离开后换人从 0 开始。
+- 新出现的人连续识别满 2 秒后才显示，这期间做的动作照样计次。
+- 左右手、左右腿分别计次，两侧一起做算 1 次。
+- 动作过程中走动、起身或坐下，这一次不计。坐在镜头近处弯手臂仍可能被计次。
+- 弯举要正对相机。肘外展按画面里的位置判断，从侧面看不准。
 - 深蹲从正面、侧面、背面和斜侧面都能计次。膝角保持在约 120° 以上的浅蹲不计次；弯腰拿重物可能被算成一次。
 - 相机要基本放平，前倾角度以画面的竖直方向为准。
 - 深蹲的脚跟离地、膝内扣和左右不均不会提示。
 - 需要约 8 帧/秒。低于这个帧率时，把 `debounce_frames` 设为 2。
-- 动作提示仅供锻炼参考，不用于医疗。轻微耸肩（两肩倾斜小于约 25°）通常报不出来。
+- 动作提示仅供锻炼参考，不是医疗诊断。轻微耸肩（两肩倾斜小于约 25°）通常报不出来。
 - MQTT 默认主题为 `recamera/rehab-posture-analysis/state`。
-- 代码和模型均为 Apache-2.0，模型来源见 [NOTICE](NOTICE)。模型文件不在 git 里，也还没有发布。
+- 代码和模型均为 Apache-2.0，模型来源见 [NOTICE](NOTICE)。模型文件不在 git 里，由 `market/packaging/fetch_assets.py` 从模型仓库获取。

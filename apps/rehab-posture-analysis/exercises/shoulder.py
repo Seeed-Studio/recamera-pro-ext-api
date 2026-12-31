@@ -1,7 +1,6 @@
 """Shoulder Abduction and Elevation rehabilitation exercise tracker."""
 from __future__ import annotations
 
-import math
 from typing import Any, Optional
 
 try:
@@ -21,7 +20,7 @@ except (ImportError, ValueError):
     )
     from topology import PoseJoints
 
-from .base import BaseExerciseTracker, ExerciseResult, FeedbackList
+from .base import BaseExerciseTracker, ExerciseResult, FeedbackList, LimbPair, body_place
 
 
 class ShoulderAbductionTracker(BaseExerciseTracker):
@@ -51,9 +50,7 @@ class ShoulderAbductionTracker(BaseExerciseTracker):
         self.peak_threshold_deg = float(peak_threshold_deg)
         self.side = side.lower()
 
-        # Stage debouncer
-        self.stage_filter = DebounceFilter(trigger_frames=self.debounce_frames, recovery_frames=1)
-        self._last_candidate: Optional[str] = None
+        self.arms = LimbPair(("rest", "abducting", "peak_hold", "lowering"), self._next_stage, max, self.debounce_frames)
 
         # Compensation debouncers
         self.shrug_filter = DebounceFilter(trigger_frames=self.debounce_frames, recovery_frames=self.debounce_frames)
@@ -86,35 +83,22 @@ class ShoulderAbductionTracker(BaseExerciseTracker):
         }
         self.feedback = FeedbackList(["放松手臂，准备外展 / Arm at rest, ready to abduct"])
         self._manual_active_comps = None
-        self._last_candidate = None
 
-        self.stage_filter.reset()
+        self.arms.reset()
         self.shrug_filter.reset()
         self.trunk_filter.reset()
 
-    def _determine_candidate_stage(self, angle: float) -> str:
-        """Determine movement stage based on current abduction angle and state."""
-        if self.phase == "rest":
-            if angle >= 30.0:
-                return "abducting"
-            return "rest"
-        elif self.phase == "abducting":
-            if angle >= self.peak_threshold_deg:
-                return "peak_hold"
-            elif angle < 30.0:
-                return "rest"
-            return "abducting"
-        elif self.phase == "peak_hold":
-            if angle < self.peak_threshold_deg - 10.0:
-                return "lowering"
+    def _next_stage(self, phase: str, angle: float, _max_angle: float) -> str:
+        """Movement stage for this abduction angle, given the current stage."""
+        if phase == "rest":
+            return "abducting" if angle >= 30.0 else "rest"
+        if angle >= self.peak_threshold_deg:
             return "peak_hold"
-        elif self.phase == "lowering":
-            if angle >= self.peak_threshold_deg:
-                return "peak_hold"
-            elif angle < 40.0:
-                return "rest"
-            return "lowering"
-        return "rest"
+        if phase == "abducting":
+            return "rest" if angle < 30.0 else "abducting"
+        if phase == "peak_hold":
+            return "lowering" if angle < self.peak_threshold_deg - 10.0 else "peak_hold"
+        return "rest" if angle < 40.0 else "lowering"
 
     def update(self, keypoints: Any, timestamp_sec: Optional[float] = None) -> ExerciseResult:
         """Process keypoints for current frame and update shoulder abduction state."""
@@ -137,8 +121,7 @@ class ShoulderAbductionTracker(BaseExerciseTracker):
             self.status = "INVALID"
             self.score = None
             self.current_rom_deg = None
-            self.stage_filter.reset()
-            self._last_candidate = None
+            self.arms.interrupt()
             self.shrug_filter.reset()
             self.trunk_filter.reset()
             self.compensations = {
@@ -178,64 +161,21 @@ class ShoulderAbductionTracker(BaseExerciseTracker):
         l_elbow = joints.get_2d("left_elbow", self.min_conf)
         r_elbow = joints.get_2d("right_elbow", self.min_conf)
 
-        # Calculate abduction angles
-        l_abd = calc_shoulder_abduction(l_hip, l_shoulder, l_elbow)
-        r_abd = calc_shoulder_abduction(r_hip, r_shoulder, r_elbow)
+        angles = {"left": calc_shoulder_abduction(l_hip, l_shoulder, l_elbow),
+                  "right": calc_shoulder_abduction(r_hip, r_shoulder, r_elbow)}
+        if self.side in angles:
+            angles = {self.side: angles[self.side]}
+        self.reps += self.arms.update(angles, body_place(joints, self.min_conf), timestamp_sec)
+        arm = self.arms.active
 
-        # Select active side angle
-        if self.side == "left":
-            abd_angle = l_abd
-        elif self.side == "right":
-            abd_angle = r_abd
-        else:  # auto: pick arm with higher elevation
-            if l_abd is not None and r_abd is not None:
-                abd_angle = max(l_abd, r_abd)
-            elif l_abd is not None:
-                abd_angle = l_abd
-            elif r_abd is not None:
-                abd_angle = r_abd
-            else:
-                abd_angle = None
-
-        if abd_angle is not None and math.isfinite(abd_angle):
-            self.current_rom_deg = float(abd_angle)
-
-            # Update rep min/max angles
-            if self.phase == "rest":
-                self.min_angle = self.current_rom_deg
-                self.max_angle = self.current_rom_deg
-                self.peak_rom_deg = 0.0
-            else:
-                self.min_angle = min(self.min_angle, self.current_rom_deg)
-                self.max_angle = max(self.max_angle, self.current_rom_deg)
-                self.peak_rom_deg = max(0.0, self.max_angle - self.min_angle)
-
-            # Determine candidate stage
-            candidate_stage = self._determine_candidate_stage(self.current_rom_deg)
-
-            # Debounced stage transitions
-            if candidate_stage != self.phase:
-                if candidate_stage != self._last_candidate:
-                    self.stage_filter.reset()
-                    self._last_candidate = candidate_stage
-                triggered = self.stage_filter.update(True, timestamp_sec=timestamp_sec)
-                if triggered:
-                    if self.phase == "lowering" and candidate_stage == "rest":
-                        self.reps += 1
-                        self.peak_rom_deg = max(0.0, self.max_angle - self.min_angle)
-                    self.phase = candidate_stage
-                    self.stage_filter.reset()
-                    self._last_candidate = None
-                    if candidate_stage == "abducting":
-                        self.min_angle = self.current_rom_deg
-                        self.max_angle = self.current_rom_deg
-            else:
-                self.stage_filter.reset()
-                self._last_candidate = None
+        if arm is not None:
+            self.current_rom_deg = arm.angle
+            self.phase = arm.phase
+            self.min_angle, self.max_angle = arm.min_angle, arm.max_angle
+            self.peak_rom_deg = max(0.0, self.max_angle - self.min_angle)
         else:
             self.current_rom_deg = None
-            self.stage_filter.reset()
-            self._last_candidate = None
+            self.arms.interrupt()
             self.valid = False
             self.status = "INVALID"
             self.score = None

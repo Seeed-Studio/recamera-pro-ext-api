@@ -1,7 +1,6 @@
 """Seated Knee Extension rehabilitation exercise tracker."""
 from __future__ import annotations
 
-import math
 from typing import Any, Optional
 
 try:
@@ -19,7 +18,7 @@ except (ImportError, ValueError):
     )
     from topology import PoseJoints
 
-from .base import BaseExerciseTracker, ExerciseResult, FeedbackList
+from .base import BaseExerciseTracker, ExerciseResult, FeedbackList, LimbPair, body_place
 
 
 class SeatedKneeExtensionTracker(BaseExerciseTracker):
@@ -47,9 +46,8 @@ class SeatedKneeExtensionTracker(BaseExerciseTracker):
         self.recline_threshold_deg = float(recline_threshold_deg)
         self.side = side.lower()
 
-        # Stage debouncer
-        self.stage_filter = DebounceFilter(trigger_frames=self.debounce_frames, recovery_frames=1)
-        self._last_candidate: Optional[str] = None
+        self.legs = LimbPair(("seated_90", "extending", "peak_hold", "lowering"), self._next_stage, max,
+                             self.debounce_frames)
 
         # Compensation debouncers
         self.recline_filter = DebounceFilter(trigger_frames=self.debounce_frames, recovery_frames=self.debounce_frames)
@@ -81,37 +79,25 @@ class SeatedKneeExtensionTracker(BaseExerciseTracker):
         }
         self.feedback = FeedbackList(["坐姿端正，准备伸膝 / Seated upright, ready to extend knee"])
         self._manual_active_comps = None
-        self._last_candidate = None
 
-        self.stage_filter.reset()
+        self.legs.reset()
         self.recline_filter.reset()
         self.incomplete_filter.reset()
 
-    def _determine_candidate_stage(self, angle: float) -> str:
-        """Determine movement stage based on current knee extension angle and state."""
-        if self.phase == "seated_90":
-            if angle >= 105.0:
-                return "extending"
-            return "seated_90"
-        elif self.phase == "extending":
-            if angle >= 160.0:
-                return "peak_hold"
-            elif (self.max_angle - angle) > 8.0 and self.max_angle > 105.0:
-                return "lowering"
-            elif angle < 105.0:
-                return "seated_90"
-            return "extending"
-        elif self.phase == "peak_hold":
-            if angle < 155.0:
-                return "lowering"
+    @staticmethod
+    def _next_stage(phase: str, angle: float, max_angle: float) -> str:
+        """Movement stage for this knee angle, given the current stage and the largest angle of this repetition."""
+        if phase == "seated_90":
+            return "extending" if angle >= 105.0 else "seated_90"
+        if angle >= 160.0:
             return "peak_hold"
-        elif self.phase == "lowering":
-            if angle >= 160.0:
-                return "peak_hold"
-            elif angle < 110.0:
-                return "seated_90"
-            return "lowering"
-        return "seated_90"
+        if phase == "extending":
+            if max_angle - angle > 8.0 and max_angle > 120.0:   # less is a sway, not an attempt
+                return "lowering"
+            return "seated_90" if angle < 105.0 else "extending"
+        if phase == "peak_hold":
+            return "lowering" if angle < 155.0 else "peak_hold"
+        return "seated_90" if angle < 110.0 else "lowering"
 
     def update(self, keypoints: Any, timestamp_sec: Optional[float] = None) -> ExerciseResult:
         """Process keypoints for current frame and update knee extension tracking state."""
@@ -134,8 +120,7 @@ class SeatedKneeExtensionTracker(BaseExerciseTracker):
             self.status = "INVALID"
             self.score = None
             self.current_rom_deg = None
-            self.stage_filter.reset()
-            self._last_candidate = None
+            self.legs.interrupt()
             self.recline_filter.reset()
             self.incomplete_filter.reset()
             self.compensations = {
@@ -176,64 +161,21 @@ class SeatedKneeExtensionTracker(BaseExerciseTracker):
         l_shoulder = joints.get_2d("left_shoulder", self.min_conf)
         r_shoulder = joints.get_2d("right_shoulder", self.min_conf)
 
-        # Compute knee flexion/extension angles
-        l_knee_angle = calc_knee_flexion(l_hip, l_knee, l_ankle)
-        r_knee_angle = calc_knee_flexion(r_hip, r_knee, r_ankle)
+        angles = {"left": calc_knee_flexion(l_hip, l_knee, l_ankle),
+                  "right": calc_knee_flexion(r_hip, r_knee, r_ankle)}
+        if self.side in angles:
+            angles = {self.side: angles[self.side]}
+        self.reps += self.legs.update(angles, body_place(joints, self.min_conf), timestamp_sec)
+        leg = self.legs.active
 
-        # Select active leg
-        if self.side == "left":
-            knee_angle = l_knee_angle
-        elif self.side == "right":
-            knee_angle = r_knee_angle
-        else:  # auto: pick leg with larger extension angle
-            if l_knee_angle is not None and r_knee_angle is not None:
-                knee_angle = max(l_knee_angle, r_knee_angle)
-            elif l_knee_angle is not None:
-                knee_angle = l_knee_angle
-            elif r_knee_angle is not None:
-                knee_angle = r_knee_angle
-            else:
-                knee_angle = None
-
-        if knee_angle is not None and math.isfinite(knee_angle):
-            self.current_rom_deg = float(knee_angle)
-
-            # Update rep min/max angles
-            if self.phase == "seated_90":
-                self.min_angle = self.current_rom_deg
-                self.max_angle = self.current_rom_deg
-                self.peak_rom_deg = 0.0
-            else:
-                self.min_angle = min(self.min_angle, self.current_rom_deg)
-                self.max_angle = max(self.max_angle, self.current_rom_deg)
-                self.peak_rom_deg = max(0.0, self.max_angle - self.min_angle)
-
-            # Determine candidate stage
-            candidate_stage = self._determine_candidate_stage(self.current_rom_deg)
-
-            # Debounced stage transitions
-            if candidate_stage != self.phase:
-                if candidate_stage != self._last_candidate:
-                    self.stage_filter.reset()
-                    self._last_candidate = candidate_stage
-                triggered = self.stage_filter.update(True, timestamp_sec=timestamp_sec)
-                if triggered:
-                    if self.phase == "lowering" and candidate_stage == "seated_90":
-                        self.reps += 1
-                        self.peak_rom_deg = max(0.0, self.max_angle - self.min_angle)
-                    self.phase = candidate_stage
-                    self.stage_filter.reset()
-                    self._last_candidate = None
-                    if candidate_stage == "extending":
-                        self.min_angle = self.current_rom_deg
-                        self.max_angle = self.current_rom_deg
-            else:
-                self.stage_filter.reset()
-                self._last_candidate = None
+        if leg is not None:
+            self.current_rom_deg = leg.angle
+            self.phase = leg.phase
+            self.min_angle, self.max_angle = leg.min_angle, leg.max_angle
+            self.peak_rom_deg = max(0.0, self.max_angle - self.min_angle)
         else:
             self.current_rom_deg = None
-            self.stage_filter.reset()
-            self._last_candidate = None
+            self.legs.interrupt()
             self.valid = False
             self.status = "INVALID"
             self.score = None
