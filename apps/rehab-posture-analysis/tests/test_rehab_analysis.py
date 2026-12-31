@@ -673,7 +673,7 @@ def test_on_params_changed_synchronizes_tracker():
     assert app.tracker.shrug_filter.window_size == 4
     assert app.tracker.shrug_filter.trigger_frames == 4
     assert app.tracker.trunk_filter.window_size == 4
-    assert app.tracker.stage_filter.window_size == 4
+    assert app.tracker.arms.limbs["left"].filter.trigger_frames == 4
 
     app.on_params_changed({"exercise": "squat"})
     assert app.tracker.exercise_name == "squat"

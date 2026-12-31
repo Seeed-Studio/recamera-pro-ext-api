@@ -31,6 +31,12 @@ except ImportError:
     from .topology import PoseJoints, BLAZEPOSE_33_INDICES
 
 
+# A new person is followed after being seen this long. A chair or a coat rack that looks like a person is found for
+# a moment only. Losing the person for a few frames does not matter.
+CONFIRM_S = 2.0
+CONFIRM_GAP_S = 0.3
+
+
 class RehabPostureAnalysisApp(App):
     """Rehabilitation posture analysis app with dual real-frame and simulation modes."""
 
@@ -76,6 +82,8 @@ class RehabPostureAnalysisApp(App):
             self.model_frame = self.pose_source.model_frame
         self.subject_tracker = Tracker(TrackerConfig(iou_threshold=0.3))
         self._active_subject_id: Optional[int] = None
+        self._candidate_id: Optional[int] = None
+        self._candidate_poses: list[tuple[float, Any]] = []
         self._last_event_state: Optional[tuple] = None
         self.renderer = RehabGeometryRenderer()
         self._frame_no = 0
@@ -132,6 +140,7 @@ class RehabPostureAnalysisApp(App):
             if hasattr(self, "exercise"):
                 self.exercise_name = self.exercise
             self._init_tracker()
+            self._candidate_poses = []
 
         if hasattr(self, "analyzer") and self.analyzer is not None:
             self.analyzer.update_params(
@@ -387,22 +396,30 @@ class RehabPostureAnalysisApp(App):
         tracks = self.subject_tracker.update(dets, t, max(1, w), max(1, h))
         if self._active_subject_id in self.subject_tracker.removed_ids:
             self._active_subject_id = None
-        if not tracks:
-            return None
+        seen = [tr for tr in tracks if 0 <= tr.det_index < len(valid_results)]
+        if self._active_subject_id is not None:
+            # While briefly occluded nobody is returned: keep the count, do not jump to a bystander.
+            return next((valid_results[tr.det_index] for tr in seen if tr.track_id == self._active_subject_id), None)
 
-        chosen = next((tr for tr in tracks if tr.track_id == self._active_subject_id), None)
-        if chosen is None:
-            if self._active_subject_id is not None:
-                return None  # briefly occluded: keep the count, do not jump to a bystander
-            # Largest box = person closest to the camera.
-            chosen = max(tracks, key=lambda tr: tr.w * tr.h)
-            self._active_subject_id = chosen.track_id
-            self._reset_subject_state()
-
-        idx = getattr(chosen, "det_index", -1)
-        if idx is None or idx < 0 or idx >= len(valid_results):
+        # Largest box = person closest to the camera.
+        candidate = max(seen, key=lambda tr: tr.w * tr.h, default=None)
+        if candidate is None:
             return None
-        return valid_results[idx]
+        if (candidate.track_id != self._candidate_id or not self._candidate_poses
+                or not 0 <= t - self._candidate_poses[-1][0] <= CONFIRM_GAP_S):
+            self._candidate_id = candidate.track_id
+            self._candidate_poses = []
+        pose = valid_results[candidate.det_index]
+        self._candidate_poses.append((t, pose))
+        if t - self._candidate_poses[0][0] < CONFIRM_S:
+            return None
+        self._active_subject_id = candidate.track_id
+        self._reset_subject_state()
+        # Catch up, so that a movement started before the confirmation still counts.
+        for _, earlier in self._candidate_poses[:-1]:
+            self.tracker.update(earlier)
+        self._candidate_id, self._candidate_poses = None, []
+        return pose
 
     def _build_event(self, res: Mapping[str, Any]) -> dict[str, Any]:
         """Per-frame `rehab` event for the MQTT / HTTP / WebSocket outputs."""

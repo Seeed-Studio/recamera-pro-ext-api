@@ -38,7 +38,7 @@ def body(knee_deg=170.0, view=0.0, lean=10.0, heel=0.0):
     for name, (x, y, z) in points.items():
         i = BLAZEPOSE_33_INDICES[name]
         world[i] = [x * c - z * s, y, x * s + z * c]
-        keypoints[i] = [320 + 250 * world[i][0], 200 + 250 * y, 0.9]
+        keypoints[i] = [320 + 250 * world[i][0], 420 + 250 * (y - floor), 0.9]   # the feet stay on the floor
     return {"keypoints": keypoints, "world": world}
 
 
@@ -100,3 +100,21 @@ def test_score_is_never_given():
 def test_view_angle():
     for view, expected in ((0, 0), (30, 30), (90, 90), (150, 150), (180, 180)):
         assert WorldPose(body(170, view)["world"]).view_deg() == pytest.approx(expected, abs=0.1)
+
+
+def test_bending_the_knees_on_the_way_to_a_chair_is_not_a_repetition():
+    frames = [body(knee) for knee in REP]
+    for n, frame in enumerate(frames):
+        for point in frame["keypoints"]:
+            point[0] += 20 * n
+    assert play(frames)[-1].reps == 0
+
+
+def test_a_foot_hidden_for_a_moment_does_not_cancel_a_wide_squat():
+    frames = [body(knee) for knee in REP for _ in range(3)]
+    for n, frame in enumerate(frames):
+        for name, dx in (("left_ankle", 40), ("right_ankle", -40)):
+            frame["keypoints"][BLAZEPOSE_33_INDICES[name]][0] += dx
+        if 8 <= n < 19:
+            frame["keypoints"][BLAZEPOSE_33_INDICES["right_ankle"]][2] = 0.1
+    assert play(frames)[-1].reps == 1

@@ -461,6 +461,45 @@ def test_seated_knee_extension_ideal_vs_incomplete():
     assert "伸直" in res_incomplete.feedback or "extend" in res_incomplete.feedback.lower()
 
 
+def test_resting_leg_and_sitting_down_do_not_add_knee_extensions():
+    def frame(left, right, drop=0.0, far_conf=1.0):
+        points = {COCO_L_SHOULDER: (340.0, 150.0 + drop, 1.0), COCO_R_SHOULDER: (300.0, 150.0 + drop, far_conf)}
+        for angle, hip, knee, ankle, x, conf in (
+                (left, COCO_L_HIP, COCO_L_KNEE, COCO_L_ANKLE, 340.0, 1.0),
+                (right, COCO_R_HIP, COCO_R_KNEE, COCO_R_ANKLE, 300.0, far_conf)):
+            a = math.radians(angle)
+            points[hip] = (x, 300.0 + drop, conf)
+            points[knee] = (x + 100.0, 300.0 + drop, conf)
+            points[ankle] = (x + 100.0 - 100.0 * math.cos(a), 300.0 + drop + 100.0 * math.sin(a), conf)
+        return points
+
+    def reps(frames):
+        tracker = SeatedKneeExtensionTracker(debounce_frames=3)
+        return [tracker.update(f) for f in frames][-1].reps
+
+    swing = [130 - 40 * math.cos(2 * math.pi * n / 50) for n in range(205)]
+    sway = [98 + 18 * max(0.0, math.sin(math.pi * (n % 50 - 12) / 16)) if 12 <= n % 50 < 28 else 98 for n in range(205)]
+    assert reps([frame(a, b) for a, b in zip(swing, sway)]) == 4
+    assert reps([frame(95, b) for b in sway]) == 0
+    # A leg that rests at 107 degrees looks as if it was moving out all the time.
+    lifts = "LRRLRRLR"
+    assert reps([frame(*(107 + (170 - 107) * math.sin(math.pi * (n % 40) / 40) ** 2 if lifts[n // 40] == leg else 107
+                         for leg in "LR")) for n in range(320)] + [frame(95, 95)] * 5) == 8
+    for far_conf in (1.0, 0.2):   # one side hidden, as seen from the side
+        assert reps([frame(a, 95, far_conf=far_conf) for a in swing]) == 4
+        assert reps([frame(a, 95, 200 * math.sin(math.pi * (n % 50) / 50), far_conf)
+                     for n, a in enumerate(swing)]) == 0
+
+
+def test_raising_the_arm_while_standing_up_is_not_counted():
+    angles = [10, 60, 110, 150, 150, 150, 110, 60, 10]
+    def shifted(angle, rise):
+        return {k: (v[0], v[1] - rise, *v[2:]) for k, v in make_shoulder_frame(abduction_deg=angle).items()}
+    for rise, expected in ((0, 1), (30, 0)):
+        tracker = ShoulderAbductionTracker(debounce_frames=1)
+        assert [tracker.update(shifted(a, rise * n)) for n, a in enumerate(angles)][-1].reps == expected
+
+
 def test_seated_knee_extension_trunk_recline():
     """Verify seated knee extension detects trunk recline cheating."""
     tracker = SeatedKneeExtensionTracker(debounce_frames=1)
@@ -815,8 +854,8 @@ def test_geometric_degeneracy_resets_tracker_and_invalidates():
     assert res_degen_sh.score is None
     assert res_degen_sh.current_rom_deg is None
     assert tracker_sh.current_rom_deg is None
-    assert tracker_sh.stage_filter.consecutive_true == 0
-    assert tracker_sh.stage_filter.consecutive_false == 0
+    assert tracker_sh.arms.limbs["left"].filter.consecutive_true == 0
+    assert tracker_sh.arms.limbs["left"].filter.consecutive_false == 0
     assert any("退化" in msg or "coincident" in msg.lower() or "degenerate" in msg.lower() for msg in res_degen_sh.feedback)
 
     # 2. Squat: hip, knee, ankle coincident

@@ -19,7 +19,7 @@ except (ImportError, ValueError):
     )
     from topology import PoseJoints
 
-from .base import BaseExerciseTracker, ExerciseResult, FeedbackList
+from .base import BaseExerciseTracker, ExerciseResult, FeedbackList, LimbPair, body_place
 
 
 class BicepCurlTracker(BaseExerciseTracker):
@@ -47,9 +47,7 @@ class BicepCurlTracker(BaseExerciseTracker):
         self.elbow_flare_ratio_threshold = float(elbow_flare_ratio_threshold)
         self.side = side.lower()
 
-        # Stage debouncer
-        self.stage_filter = DebounceFilter(trigger_frames=self.debounce_frames, recovery_frames=1)
-        self._last_candidate: Optional[str] = None
+        self.arms = LimbPair(("extended", "flexing", "peak", "extending"), self._next_stage, min, self.debounce_frames)
 
         # Compensation debouncers
         self.trunk_filter = DebounceFilter(trigger_frames=self.debounce_frames, recovery_frames=self.debounce_frames)
@@ -81,35 +79,21 @@ class BicepCurlTracker(BaseExerciseTracker):
         }
         self.feedback = FeedbackList(["手臂伸直，准备弯举 / Arm extended, ready to curl"])
         self._manual_active_comps = None
-        self._last_candidate = None
 
-        self.stage_filter.reset()
+        self.arms.reset()
         self.trunk_filter.reset()
         self.flare_filter.reset()
 
-    def _determine_candidate_stage(self, angle: float) -> str:
-        """Determine movement stage based on current elbow flexion angle and state."""
-        if self.phase == "extended":
-            if angle <= 145.0:
-                return "flexing"
-            return "extended"
-        elif self.phase == "flexing":
-            if angle < 75.0:
-                return "peak"
-            elif angle > 155.0:
-                return "extended"
-            return "flexing"
-        elif self.phase == "peak":
-            if angle >= 75.0:
-                return "extending"
+    @staticmethod
+    def _next_stage(phase: str, angle: float, _max_angle: float) -> str:
+        """Movement stage for this elbow angle, given the current stage."""
+        if phase == "extended":
+            return "flexing" if angle <= 145.0 else "extended"
+        if angle < 75.0:
             return "peak"
-        elif self.phase == "extending":
-            if angle < 75.0:
-                return "peak"
-            elif angle > 140.0:
-                return "extended"
-            return "extending"
-        return "extended"
+        if phase == "flexing":
+            return "extended" if angle > 155.0 else "flexing"
+        return "extended" if phase == "extending" and angle > 140.0 else "extending"
 
     def update(self, keypoints: Any, timestamp_sec: Optional[float] = None) -> ExerciseResult:
         """Process keypoints for current frame and update bicep curl tracking state."""
@@ -132,8 +116,7 @@ class BicepCurlTracker(BaseExerciseTracker):
             self.status = "INVALID"
             self.score = None
             self.current_rom_deg = None
-            self.stage_filter.reset()
-            self._last_candidate = None
+            self.arms.interrupt()
             self.trunk_filter.reset()
             self.flare_filter.reset()
             self.compensations = {
@@ -174,81 +157,22 @@ class BicepCurlTracker(BaseExerciseTracker):
         l_hip = joints.get_2d("left_hip", self.min_conf)
         r_hip = joints.get_2d("right_hip", self.min_conf)
 
-        # Calculate elbow flexion angles
-        l_flex = calc_elbow_flexion(l_shoulder, l_elbow, l_wrist)
-        r_flex = calc_elbow_flexion(r_shoulder, r_elbow, r_wrist)
+        angles = {"left": calc_elbow_flexion(l_shoulder, l_elbow, l_wrist),
+                  "right": calc_elbow_flexion(r_shoulder, r_elbow, r_wrist)}
+        if self.side in angles:
+            angles = {self.side: angles[self.side]}
+        place = body_place(joints, self.min_conf)
+        self.reps += self.arms.update(angles, place, timestamp_sec)
+        arm = self.arms.active
 
-        # Select active side angle and active limb points
-        if self.side == "left":
-            elbow_angle = l_flex
-            active_shoulder = l_shoulder
-            active_elbow = l_elbow
-        elif self.side == "right":
-            elbow_angle = r_flex
-            active_shoulder = r_shoulder
-            active_elbow = r_elbow
-        else:  # auto: pick arm with smaller angle (more curled / active)
-            if l_flex is not None and r_flex is not None:
-                if l_flex < r_flex:
-                    elbow_angle = l_flex
-                    active_shoulder = l_shoulder
-                    active_elbow = l_elbow
-                else:
-                    elbow_angle = r_flex
-                    active_shoulder = r_shoulder
-                    active_elbow = r_elbow
-            elif l_flex is not None:
-                elbow_angle = l_flex
-                active_shoulder = l_shoulder
-                active_elbow = l_elbow
-            elif r_flex is not None:
-                elbow_angle = r_flex
-                active_shoulder = r_shoulder
-                active_elbow = r_elbow
-            else:
-                elbow_angle = None
-                active_shoulder = None
-                active_elbow = None
-
-        if elbow_angle is not None and math.isfinite(elbow_angle):
-            self.current_rom_deg = float(elbow_angle)
-
-            # Update rep min/max angles
-            if self.phase == "extended":
-                self.min_angle = self.current_rom_deg
-                self.max_angle = self.current_rom_deg
-                self.peak_rom_deg = 0.0
-            else:
-                self.min_angle = min(self.min_angle, self.current_rom_deg)
-                self.max_angle = max(self.max_angle, self.current_rom_deg)
-                self.peak_rom_deg = max(0.0, self.max_angle - self.min_angle)
-
-            # Determine candidate stage
-            candidate_stage = self._determine_candidate_stage(self.current_rom_deg)
-
-            # Debounced stage transitions
-            if candidate_stage != self.phase:
-                if candidate_stage != self._last_candidate:
-                    self.stage_filter.reset()
-                    self._last_candidate = candidate_stage
-                triggered = self.stage_filter.update(True, timestamp_sec=timestamp_sec)
-                if triggered:
-                    if self.phase == "extending" and candidate_stage == "extended":
-                        self.reps += 1
-                        self.peak_rom_deg = max(0.0, self.max_angle - self.min_angle)
-                    self.phase = candidate_stage
-                    self.stage_filter.reset()
-                    self._last_candidate = None
-                    if candidate_stage == "flexing":
-                        self.min_angle = self.current_rom_deg
-                        self.max_angle = self.current_rom_deg
-            else:
-                self.stage_filter.reset()
-                self._last_candidate = None
+        if arm is not None:
+            self.current_rom_deg = arm.angle
+            self.phase = arm.phase
+            self.min_angle, self.max_angle = arm.min_angle, arm.max_angle
+            self.peak_rom_deg = max(0.0, self.max_angle - self.min_angle)
         else:
             self.current_rom_deg = None
-            self.stage_filter.reset()
-            self._last_candidate = None
+            self.arms.interrupt()
             self.valid = False
             self.status = "INVALID"
             self.score = None
@@ -282,29 +206,19 @@ class BicepCurlTracker(BaseExerciseTracker):
 
         # Detect Compensations
         # 1. Backward Trunk Lean
-        can_calc_trunk = joints.has_required("left_shoulder", "right_shoulder", "left_hip", "right_hip", min_conf=self.min_conf)
-        if can_calc_trunk:
-            trunk_lean = calc_trunk_lean(l_shoulder, r_shoulder, l_hip, r_hip)
-            raw_trunk = (trunk_lean is not None and trunk_lean > self.backward_lean_threshold_deg)
+        trunk_lean = calc_trunk_lean(l_shoulder, r_shoulder, l_hip, r_hip)
+        if joints.has_required("left_shoulder", "right_shoulder", "left_hip", "right_hip", min_conf=self.min_conf):
+            raw_trunk = trunk_lean is not None and trunk_lean > self.backward_lean_threshold_deg
             debounced_trunk: Optional[bool] = self.trunk_filter.update(raw_trunk, timestamp_sec=timestamp_sec)
         else:
-            trunk_lean = None
             debounced_trunk = None
             self.trunk_filter.reset()
 
         # 2. Elbow Flare (elbow drifting lateral outward from shoulder)
-        flare_ratio = None
-        if active_shoulder is not None and active_elbow is not None:
-            arm_len = math.hypot(active_elbow[0] - active_shoulder[0], active_elbow[1] - active_shoulder[1])
-            if arm_len > 1e-4:
-                flare_ratio = abs(active_elbow[0] - active_shoulder[0]) / arm_len
-                raw_flare = (flare_ratio > self.elbow_flare_ratio_threshold)
-                debounced_flare: Optional[bool] = self.flare_filter.update(raw_flare, timestamp_sec=timestamp_sec)
-            else:
-                debounced_flare = self.flare_filter.update(False, timestamp_sec=timestamp_sec)
-        else:
-            debounced_flare = None
-            self.flare_filter.reset()
+        shoulder, elbow = (l_shoulder, l_elbow) if arm is self.arms.limbs["left"] else (r_shoulder, r_elbow)
+        flare_ratio = abs(elbow[0] - shoulder[0]) / math.dist(shoulder, elbow)
+        debounced_flare: Optional[bool] = self.flare_filter.update(
+            flare_ratio > self.elbow_flare_ratio_threshold, timestamp_sec=timestamp_sec)
 
         self.compensations = {
             "backward_trunk_lean": debounced_trunk,

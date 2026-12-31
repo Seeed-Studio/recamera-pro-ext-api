@@ -13,7 +13,7 @@ except (ImportError, ValueError):
     from kinematics import DebounceFilter, calc_knee_flexion
     from topology import BLAZEPOSE_33_INDICES, PoseJoints
 
-from .base import BaseExerciseTracker, ExerciseResult, FeedbackList
+from .base import BaseExerciseTracker, ExerciseResult, FeedbackList, InPlace, body_place
 
 # Knee angle gates (degrees): leave standing below DESCENT, reach the bottom at BOTTOM, stand again above STAND.
 GATES_2D = {"descent": 160.0, "bottom": 100.0, "stand": 155.0}
@@ -112,6 +112,7 @@ class SquatRehabTracker(BaseExerciseTracker):
         self._manual_active_comps = None
         self._last_candidate: Optional[str] = None
         self._views: deque[float] = deque(maxlen=VIEW_FRAMES)
+        self._feet = InPlace(check_scale=False)  # leaning forward makes the trunk look shorter
         self.stage_filter.reset()
         self.trunk_filter.reset()
 
@@ -166,6 +167,7 @@ class SquatRehabTracker(BaseExerciseTracker):
             self.trunk_filter.reset()
             self.feedback = FeedbackList(["缺少下肢关键点，无法计次 / Missing lower-body keypoints, unable to count"])
         else:
+            self._feet.update(body_place(joints, self.min_conf, "ankle"))
             self._advance(knee_angle, GATES_2D if world is None else GATES_3D, timestamp_sec)
             if world is not None:
                 self.compensations = self._judge_lean(world, timestamp_sec)
@@ -198,6 +200,8 @@ class SquatRehabTracker(BaseExerciseTracker):
         if self.phase == "standing":
             self.min_angle = self.max_angle = knee_angle
             self.peak_rom_deg = 0.0
+            if self._last_candidate is None:
+                self._feet.begin()
         else:
             self.min_angle = min(self.min_angle, knee_angle)
             self.max_angle = max(self.max_angle, knee_angle)
@@ -214,7 +218,7 @@ class SquatRehabTracker(BaseExerciseTracker):
         if not self.stage_filter.update(True, timestamp_sec=timestamp_sec):
             return
         if self.phase == "ascent" and candidate == "standing":
-            self.reps += 1
+            self.reps += not self._feet.moved
         elif candidate == "descent":
             self.min_angle = self.max_angle = knee_angle
         self.phase = candidate
