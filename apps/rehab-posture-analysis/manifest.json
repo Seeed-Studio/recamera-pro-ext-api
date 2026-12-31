@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "release": {
-    "sequence": 4,
+    "sequence": 5,
     "channel": "stable"
   },
   "compatibility": {
@@ -122,7 +122,7 @@
   "id": "rehab-posture-analysis",
   "name": "Rehab Posture Analysis",
   "name_zh": "复健姿态分析",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "image": "/appcenter/apps/rehab-posture-analysis.png",
   "icon": {
     "path": "icon.png",
@@ -378,7 +378,9 @@
               "屈肘肌力评测",
               "坐姿伸膝评测"
             ],
-            "default": "shoulder_abduction"
+            "default": "shoulder_abduction",
+            "help": "Place the camera level, about 1 m high. Stand 2.5 to 3 m away, with head and feet in view.",
+            "help_zh": "相机放平，离地约 1 米；人站在 2.5 到 3 米外，头和脚都要在画面里。"
           },
           {
             "key": "simulate",
