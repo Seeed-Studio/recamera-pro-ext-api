@@ -4,7 +4,7 @@
 > 1. **版本化扩展域** `/api/v1/ext/*`——查询扩展 API 能力集（本文新增，M4）。
 > 2. **存量 API 必需子集**——从现有控制面域（v1.3.9 固件 `recamera_web_backend` commit `7b21dd65` 的 `rest_api.cpp` 共注册 20 个顶层域）里挑出方案商必需的端点，标注哪些**冻结承诺稳定**、哪些 **internal 不承诺**。
 >
-> 全部端点经 `entry.cgi`（`recamera_web_backend`），走 nginx `/cgi-bin/` 路由。登录/鉴权流程见《rkipc RPC 现状》(`rkipc-rpc-status.md`) §入口与鉴权，本文不重复，仅给要点。
+> 全部端点经 `entry.cgi`（`recamera_web_backend`），走 nginx `/cgi-bin/` 路由。登录/鉴权流程见《rkipc RPC 现状》(`rkipc-rpc-status.md`) §入口与鉴权，本文不重复，仅给要点。文中标注的 V1.3.4 真机实测现象均核实于 **2026-12-31**。
 
 代码基：`project/app/recamera_web/recamera_web_backend/`（C++/cgicc/FastCGI/jwt-cpp）。设备上二进制在 `/oem/usr/www/cgi-bin/entry.cgi`，由 nginx `common_relay.conf` 的 `location /cgi-bin/` 经 `fcgiwrap` 每请求 fork 执行。
 
@@ -24,7 +24,8 @@
   1. **本机直通**：`127.0.0.1` 来源免鉴权（nginx `geo` 注入 `HTTP_X_INTERNAL_FROM_LOCALHOST=1`）。设备上的扩展进程调 API 零门槛。
   2. **Internal API Key**：`VerifyInternalApiKey()`（内部服务用）。
   3. **JWT**：外部访问。登录拿 token 后**放 Cookie**（`Cookie: token=<JWT>`）。获取流程见下节。
-- **响应封装**：成功数据类端点 `setApiData(<obj>)` 直接输出该 JSON 对象；写操作成功输出 `{"code":0,"message":"success"}`（`setSuccessResponse`）；错误统一 `{"code":<httpstatus>,"message":"<reason>"}`（`setErrorResponse`）。`Content-Type: application/json`。
+- **响应封装**：成功数据类端点 `setApiData(<obj>)` 直接输出该 JSON 对象（通常不含 `code` 字段；个别接口如 V1.3.4 `/system/version` 可能返回 `null`）；写操作成功输出 `{"code":0,"message":"success"}`（`setSuccessResponse`）；错误统一 `{"code":<errcode>,"message":"<reason>"}`（`setErrorResponse`）。`Content-Type: application/json`。
+  - **实机 HTTP 状态码注意（V1.3.4 验证，2026-12-31）**：部分 `entry.cgi` 错误响应（例如 `/api/v1/ext/subscriptions` 的 `501`、未鉴权请求的 `401`）在 HTTP 层返回 **`200 OK`**，错误码位于 JSON 体 `code` 字段（`{"code":501,"message":"..."}`）。客户端解析 `entry.cgi` 响应时，**应先检查 HTTP 状态码；若返回对象包含 `code` 字段且不为 `0`/`200`/`201` 则按错误处理，否则按各端点约定结构校验数据**（不要要求所有成功数据端点都必须含 `code: 0`）。
 
 ### 登录流程（要点，详见 rkipc-rpc-status.md）
 
@@ -48,7 +49,7 @@ POST /cgi-bin/entry.cgi/system/login          body {"sUserName":"admin","sPasswo
 
 鉴权：走 `auth_verify`（本机直通 / JWT Cookie），与其他域一致。
 
-返回体（`Content-Type: application/json`）：
+返回体示例（`Content-Type: application/json`，按 V1.3.4 实机响应整理；不同固件版本返回的能力项集合可能存在差异，例如 appmgr 专用的 `osd@1` / `record-delivery@1` 仅在相应固件版本列出）：
 
 ```json
 {
@@ -71,6 +72,11 @@ POST /cgi-bin/entry.cgi/system/login          body {"sUserName":"admin","sPasswo
       "version": 1,
       "limits": {},
       "stages": ["preproc.out", "npu.raw", "postproc.out", "metrics"]
+    },
+    {
+      "name": "inference-control",
+      "version": 1,
+      "limits": {}
     }
   ]
 }
@@ -86,10 +92,11 @@ POST /cgi-bin/entry.cgi/system/login          body {"sUserName":"admin","sPasswo
 | `frame@1.limits` | 帧代理：池深 / 最大订阅者 / 每连接同时持帧上限 | §2.4 |
 | `result@1.limits` | 结果回注：每连接 60 msg/s、≤8 source、≤4 连接、单条 ≤64KB | §3.3 |
 | `osd@1.limits` | appmgr 专用 OSD-only 入口配额 | app-package-v2 / SDK README |
-| `record@1.limits` | appmgr 专用 recording-only 入口配额 | app-package-v2 / SDK README |
+| `record-delivery@1.limits`（旧名 `record@1`） | appmgr 专用 recording-only 入口配额 | app-package-v2 / SDK README |
 | `probe@1.stages` | 观测面 tap 点 | §4.1 |
+| `inference-control@1` | NPU 独占租约 broker（V1.3.4 实机已包含该条目；具体 `limits` 以实机返回为准） | §4.4 |
 
-> **v1 baseline 承诺**：`frame@1`/`result@1`/`osd@1`/`record@1`/
+> **v1 baseline 承诺**：`frame@1`/`result@1`/`osd@1`/`record-delivery@1`/
 > `probe@1`/`inference-control@1` 一经发布不可移除；能力演进 = 新增 Capability 或提升
 > version；limits 数值可变，客户端必须按握手/本端点返回值自适应，
 > **不得硬编码**（§1.2 / §8.2 扩展五规则）。
@@ -97,18 +104,18 @@ POST /cgi-bin/entry.cgi/system/login          body {"sUserName":"admin","sPasswo
 示例：
 
 ```bash
-# 设备本机（免鉴权）
-curl http://127.0.0.1/cgi-bin/entry.cgi/api/v1/ext/capabilities
+# 设备本机（免鉴权；开启 HTTPS 时优先直连 443，避免 80 的 307 重定向）
+curl -k "https://127.0.0.1/cgi-bin/entry.cgi/api/v1/ext/capabilities"
 
 # 外部（先登录拿 Cookie token，再带上）
-curl -k -b "token=<JWT>" https://<设备>/cgi-bin/entry.cgi/api/v1/ext/capabilities
+curl -k -b "token=<JWT>" "https://<设备>/cgi-bin/entry.cgi/api/v1/ext/capabilities"
 ```
 
 ### 1.2 `GET /api/v1/ext/subscriptions`（诊断视图，本轮未实现）
 
 当前帧/结果/观测的活跃连接（peercred 身份 + 限速计数）诊断视图。
 
-**本轮返回 `501 Not Implemented`**：该视图需要跨进程从 rkipc（`rc_ext_core`）拿运行时状态，而 rkipc 尚未暴露只读查询接口。为不改 rkipc（M4 只碰 entry.cgi），本端点占位返回：
+**本轮返回 `501 Not Implemented`（注意：V1.3.4 实机 HTTP 状态码为 `200`，错误码在 JSON `code: 501`）**：该视图需要跨进程从 rkipc（`rc_ext_core`）拿运行时状态，而 rkipc 尚未暴露只读查询接口。为不改 rkipc（M4 只碰 entry.cgi），本端点占位返回：
 
 ```json
 {"code":501,"message":"Not Implemented: subscriptions view awaits an rkipc read-only state interface"}
@@ -144,8 +151,8 @@ curl -k -b "token=<JWT>" https://<设备>/cgi-bin/entry.cgi/api/v1/ext/capabilit
 | GET | `/system/key` | 登录第 1 步：取 RSA 公钥 | 返回 `{"sPublicKey":"...PKCS#1..."}`（`:2911`） | **冻结** |
 | POST | `/system/login` | 登录 | body `{"sUserName","sPassword":base64(PKCS1v15)}`；成功 `Set-Cookie: token=`（`:3477`） | **冻结** |
 | POST | `/system/logout` | 注销（作废会话）（`:3587`） | — | **冻结** |
-| GET | `/system/device-info` | 设备信息（型号/SN 等）（`:2985`） | JSON | **冻结** |
-| GET | `/system/version` | 固件版本（`:2926`） | JSON | **冻结** |
+| GET | `/system/device-info` | 设备信息（型号/SN/**固件版本**）（`:2985`） | JSON（含 `sFirmwareVersion`、`sBasePlateModel`、`sSensorModel`、`sSerialNumber`） | **冻结** |
+| GET | `/system/version` | 固件版本（`:2926`） | JSON；**V1.3.4 实机返回 `null`**，查询固件版本号应优先读 `/system/device-info` 的 `sFirmwareVersion` | **冻结**（兼容注意） |
 | GET | `/system/resource-info` | CPU/NPU/内存占用（`:2991`；`rk_system_get_cpu/npu/mem`） | JSON | **冻结** |
 | GET | `/system/remain-space` | `/userdata` 剩余空间（`:2997`） | JSON | **冻结** |
 | GET | `/system/time` / POST `/system/time` | 读/设时间（`:2893`/`:3042`） | JSON | **冻结**（读） |
@@ -233,17 +240,22 @@ curl -k "https://127.0.0.1/cgi-bin/entry.cgi/network/wifi-internet?refresh=1"
 
 > **配网边界说明**：按 v1.3.9 固件 `recamera_web_backend`（`7b21dd65`）与 `recamera_network`（`d0f5cad`，`src/hostapd_stubs.c` 屏蔽 AP 模式）源码核对，当前固件**没有官方 SoftAP（热点）或 BLE 配网控制面 API**；`/network/*` 仅覆盖有线 LAN 与 Wi-Fi **STA** 模式。
 
-### 2.7 audio 域 `/audio/*`（`audio_api.cpp`，v1.3.9 固件 `7b21dd65`）
+### 2.7 audio 域 `/audio/*`（`audio_api.cpp`，v1.3.9 固件 `7b21dd65` / V1.3.4 真机实测）
 
 | 方法 | 路径 | 用途 | 关键参数/返回 | 稳定性 |
 |---|---|---|---|---|
-| GET / POST | `/audio/enhance` | 查询/切换 `rkipc` 音频增强（`ai_main` ↔ `ai_main_vqe`，`:323`） | JSON（v1.3.x VQE/AEC 开关；写入前先 `GET` 核对目标固件字段名） | **冻结（v1.3.9 起）** |
+| GET / POST | `/audio/enhance` | 查询/切换 `rkipc` 音频增强（`ai_main` ↔ `ai_main_vqe`，`:323`） | JSON：`GET` 返回示例 `{"bEnable":0,"sCardName":"ai_main"}`（开启时 `bEnable` 为 `1`、`sCardName` 为 `"ai_main_vqe"`）；`POST` 请求体字段为 `bEnable`（服务端强校验 `bEnable`，具体 `0/1` 或布尔类型以目标固件实测为准） | **冻结（v1.3.9 起）** |
 | GET / POST | `/audio/{0\|1}` | 查询/设置主/子码流 RTSP 上行伴音编码 | `G711A` / `G711U` / `G726` | **冻结（v1.3.9 起）** |
 | GET / POST | `/audio/storage` | 查询/设置录像与 RTMP 复用存储伴音编码 | `MP3` | **冻结（v1.3.9 起）** |
 
 ```sh
-# 读取当前 rkipc 音频增强配置（按返回 JSON 字段结构构造 POST 变更体）
+# 读取当前 rkipc 音频增强配置（V1.3.4 实测返回 {"bEnable":0,"sCardName":"ai_main"}）
 curl -k "https://127.0.0.1/cgi-bin/entry.cgi/audio/enhance"
+
+# 开启 / 关闭 rkipc 音频增强（数值 0/1 示例；若目标固件要求布尔值则按实测调整）
+curl -k -X POST "https://127.0.0.1/cgi-bin/entry.cgi/audio/enhance" \
+  -H "Content-Type: application/json" \
+  -d '{"bEnable":1}'
 ```
 
 > `/audio/enhance` 仅切换 `rkipc` 自身采集源（`ai_main` ↔ `ai_main_vqe`）；第三方扩展应用的 VQE 共享采集与扬声器输出约束见 [audio-pcm.md](./audio-pcm.md)。当前 `/audio/*` 域不包含扬声器远程播放或双向对讲下行接口。上述 `network` 与 `audio` 域的详细源码位于独立固件仓库 `recamera_web_backend`，首次对接新固件批次时建议在目标设备上先用 `GET` 实测确认返回字段结构。
