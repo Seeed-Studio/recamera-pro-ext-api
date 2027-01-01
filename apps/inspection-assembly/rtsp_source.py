@@ -84,15 +84,17 @@ def log_errors(stderr, lost: threading.Event) -> None:
     ffmpeg 会原样打出取帧地址，要先去掉密码。丢数据只有警告，没有别的接口；文字变了由
     `tests/test_lost_data.py` 发现，支持新固件时要用它的 ffmpeg 跑一遍。
     """
-    old = 0
+    old, previous = 0, b""
     with stderr:
         for line in stderr:
-            # 摄像头中途重新编号时，新的包全被当成迟到的旧包丢掉。偶尔一个是正常的。
+            # 一次缺 32768 个以上，或摄像头中途重新编号时，新的包全被当成迟到的旧包丢掉。
+            # 偶尔一个是正常的。
             old += b"received too late" in line
             if b"RTP: missed" in line or old == 3:
                 lost.set()
-            if b"[warning]" not in line:
+            if b"[warning]" not in line and line != previous:
                 LOG.warning("ffmpeg: %s", redact_uri(line.decode("utf-8", "replace").rstrip()))
+            previous = line
 
 
 class FfmpegCapture:
@@ -125,7 +127,8 @@ class FfmpegCapture:
         self._unread = b""
         scale = "scale=%d:%d" % (self.width, self.height)
         cmd = [
-            "ffmpeg", "-loglevel", "level+warning",
+            # repeat：相同的行不合并成「Last message repeated」，不然会漏掉丢包的警告。
+            "ffmpeg", "-loglevel", "repeat+level+warning",
             "-rtsp_transport", transport,
             *([] if is_local_stream(url) else EXTERNAL_INPUT),
             # 不用按帧并行解码：它每多一个线程就压住一帧，4 帧/秒的摄像头会因此晚 1 秒

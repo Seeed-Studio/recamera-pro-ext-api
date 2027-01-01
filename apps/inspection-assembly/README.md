@@ -84,8 +84,9 @@ These are not recognized and can still be judged OK:
 By default **Frame source** is the camera's own stream, and no setting is needed. With an external RTSP camera:
 
 - **Do not use an external camera to release parts.** If the network loses video data, the app reconnects, and there is
-  no result until the next keyframe. It cannot notice pictures that the camera itself leaves out before it sends them: the
-  pictures after that can be damaged up to the next keyframe and still be judged OK. The camera's own stream does not cross
+  no result until the next keyframe. Two cases are not noticed: the camera itself leaves out pictures before it sends them,
+  and, on average once in 65,536 losses, data is lost right after packet number 0. The pictures after that can be damaged
+  up to the next keyframe and still be judged OK. The camera's own stream does not cross
   the network and is not affected.
 - Pictures that arrive more than 2.5 seconds late are not judged, and both coils are 0. If that lasts for about 6 seconds,
   the app reconnects. On a network that is too slow there may be no verdict at all.
@@ -220,7 +221,7 @@ Until you upgrade:
 
 **取帧地址**默认是相机自己的码流，不需要设置。改成外部 RTSP 摄像头时：
 
-- **不要用外部摄像头控制放行。**网络丢了视频数据时，应用会重新连接，到下一个关键帧之前没有结果。但如果是摄像头自己在发送前丢掉了画面，应用发现不了：之后的画面可能是坏的，直到下一个关键帧，仍可能判为合格。相机自己的码流不经过网络，不受影响。
+- **不要用外部摄像头控制放行。**网络丢了视频数据时，应用会重新连接，到下一个关键帧之前没有结果。有两种情况发现不了：摄像头自己在发送前丢掉了画面；正好在 0 号数据包之后丢了数据，平均每 65536 次丢包有一次。之后的画面可能是坏的，直到下一个关键帧，仍可能判为合格。相机自己的码流不经过网络，不受影响。
 - 画面晚到超过 2.5 秒就不判定，两个线圈都为 0。持续约 6 秒降不下来会自动重连。网络太慢时，可能一直没有判定。
 - 5 秒不是画面年龄的绝对上限。默认设置下最坏约 7.5 秒，出现在断网恢复后带宽又刚好不够的时候。
 - 请把摄像头的关键帧间隔设为 1–2 秒。要等到关键帧才有第一个结果。

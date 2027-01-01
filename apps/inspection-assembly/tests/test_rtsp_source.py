@@ -99,7 +99,7 @@ def test_every_stream_starts_at_a_keyframe(monkeypatch, url, options):
     [(cmd, kwargs)] = calls
     before, after = cmd[:cmd.index("-i")], cmd[cmd.index("-i"):]
     # Input options only count before -i.
-    assert before == ["ffmpeg", "-loglevel", "level+warning", "-rtsp_transport", "tcp", *options,
+    assert before == ["ffmpeg", "-loglevel", "repeat+level+warning", "-rtsp_transport", "tcp", *options,
                       "-thread_type", "slice"]     # no frames held back
     assert after[after.index("-vsync") + 1] == "passthrough"
     filters = after[after.index("-vf") + 1]

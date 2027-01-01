@@ -135,10 +135,30 @@ def test_complete_video_is_not_reported_as_lost(monkeypatch, caplog, change, fir
     lambda p: p[:60] + p[90:],
     lambda p: renumber(p, 60, 30000),       # starts again without a new connection
     lambda p: renumber(p, 60, 5),
-], ids=["one", "many", "restart-higher", "restart-lower"])
+    lambda p: renumber(p, 60, 1060 + 40000),    # ffmpeg takes what comes after for old packets
+], ids=["one", "many", "restart-higher", "restart-lower", "more-than-half-the-numbers"])
 def test_lost_data_ends_the_connection(monkeypatch, caplog, change):
     started = time.monotonic()
     pictures, error = watch(Camera(change, 1000), monkeypatch)
     assert error == LOST and pictures < 60
     assert time.monotonic() - started < 4       # does not wait for the read timeout
     assert "s3cret" not in caplog.text + error and "127.0.0.1" not in error
+
+
+def test_repeated_lines_count_and_are_logged_once(caplog):
+    """ffmpeg would merge them into "Last message repeated"; the command turns that off."""
+    import io
+    late = b"[rtsp @ 0x1] [warning] RTP: dropping old packet received too late\n"
+    for lines, expected in ((1, False), (3, True)):
+        lost = threading.Event()
+        module.log_errors(io.BytesIO(late * lines + b"[h264 @ 0x1] [error] bad\n" * 9), lost)
+        assert lost.is_set() is expected
+    assert caplog.text.count("bad") == 2
+
+
+@pytest.mark.xfail(strict=True, reason="ffmpeg takes the packet after number 0 for the first one")
+def test_loss_right_after_number_zero_is_not_noticed(monkeypatch):
+    """Known limit, see the README: one loss in 65536 on average."""
+    camera = Camera(lambda p: p[:61] + p[62:], first_number=65536 - 60)
+    assert camera.packets[60][0] == 0
+    assert watch(camera, monkeypatch)[1] == LOST
