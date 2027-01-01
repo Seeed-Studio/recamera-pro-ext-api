@@ -38,10 +38,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
 from contextlib import contextmanager
+from urllib.parse import quote
 
 from kit.app import App, run_app
 
@@ -181,6 +183,13 @@ class InspectionAssemblyApp(App):
         return DeviceModel(path=resolve_model_path(str(self.model_path)), classes=CLASSES,
                            size=640, onnx_sha256=ONNX_SHA256)
 
+    def source_url(self) -> str:
+        """取帧地址。密码里直接写的空格换成 %20：地址才合法，写日志时也才能去掉密码。"""
+        url = str(self.stream_url).strip()
+        if not url.lower().startswith(("rtsp://", "rtsps://")):
+            return url              # 本地文件名里的空格要保留
+        return re.sub(r"\s", lambda space: quote(space[0]), url)
+
     def build_config(self) -> dict:
         """appmgr 的扁平 config.json → `contracts/config.schema.json` 的形状。
 
@@ -189,7 +198,7 @@ class InspectionAssemblyApp(App):
         """
         from core_inspection.config import infer_kind
 
-        url = str(self.stream_url)
+        url = self.source_url()
         kind = infer_kind(url)
         try:
             reject_url_as_file(str(self.stream_id), url, kind)
@@ -389,7 +398,7 @@ class InspectionAssemblyApp(App):
         self._install_stop_handlers()
         LOG.info("inspection-assembly starting: model=%s source=%s modbus=%s",
                  self._model.model_id or os.path.basename(self._model.path),
-                 redact_uri(str(self.stream_url)),
+                 redact_uri(self.source_url()),
                  "%s:%s" % (self.modbus_port, self.modbus_unit_id)
                  if self.modbus_enabled else "off")
         try:
