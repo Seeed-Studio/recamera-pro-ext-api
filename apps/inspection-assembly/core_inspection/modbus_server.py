@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Any
 
-from .modbus_map import (HR_COUNT, HR_HEARTBEAT_HI, ModbusFrame,
+from .modbus_map import (HR_COUNT, HR_HEARTBEAT_HI, HR_VERDICT_VALID, ModbusFrame,
                          encode_heartbeat, encode_verdict)
 from .dimension import DimensionResult
 from .rules import Verdict
@@ -23,13 +23,17 @@ LOGGER = logging.getLogger(__name__)
 FX_COILS = 1
 FX_HOLDING = 3
 
+# 检查判定是否过期的最长间隔；清零最多比 stale_frame_s 晚这么久。
+STALE_CHECK_S = 0.25
 
-def build_context(unit_id: int = 1):
+
+def build_context(unit_id: int = 1, action=None):
     """PyModbus 3.15 的四个独立地址空间，协议地址从 0 开始。"""
     from pymodbus.simulator import DataType, SimData, SimDevice
 
     return SimDevice(
         id=unit_id,
+        action=action,
         simdata=(
             [SimData(0, values=[False] * 16, datatype=DataType.BITS)],
             [SimData(0, values=[False] * 16, datatype=DataType.BITS)],
@@ -39,15 +43,35 @@ def build_context(unit_id: int = 1):
     )
 
 
+class WriteGuard:
+    """客户端只读：只有运行时自己的写入放行，其余写请求返回异常响应。
+
+    否则 PLC 或调试工具可以改写判定结果。`writing` 只在 server loop 内切换，
+    期间不会让出事件循环，客户端请求不可能借到这个标志。
+    """
+
+    def __init__(self) -> None:
+        self.writing = False
+
+    async def action(self, _func_code, _start, _address, _count, _registers, values):
+        if values is not None and not self.writing:
+            from pymodbus.constants import ExcCodes
+
+            return ExcCodes.ILLEGAL_FUNCTION
+        return None
+
+
 class ModbusStore:
     """把推理/心跳线程的同步调用交给 server 所属的 asyncio loop。"""
 
-    def __init__(self, server, loop, unit_id: int = 1) -> None:
+    def __init__(self, server, loop, guard: WriteGuard, unit_id: int = 1) -> None:
+        self.guard = guard
         self.server = server
         self.loop = loop
         self.unit_id = unit_id
         self._lock = threading.Lock()
         self.writes = 0
+        self.verdict_cleared = 0
         self.last_frame: ModbusFrame | None = None
 
     def _call(self, coroutine):
@@ -61,19 +85,27 @@ class ModbusStore:
             future.cancel()
             raise
 
-    async def _apply(self, frame: ModbusFrame) -> None:
-        # SimDevice 没有异步 action：两次内存更新之间不会让出事件循环，
+    async def _write(self, *blocks) -> None:
+        # WriteGuard.action 内部不等待：几次内存更新之间不会让出事件循环，
         # TCP 请求不能插入半次判定。不能直接修改 SimData 初始化值；server
         # 启动时会复制它们，运行期必须使用 server.async_*Values。
-        await self.server.async_setValues(
-            self.unit_id, FX_HOLDING, 0, list(frame.registers))
-        await self.server.async_setValues(
-            self.unit_id, FX_COILS, 0, list(frame.coils))
+        self.guard.writing = True
+        try:
+            for func_code, address, values in blocks:
+                error = await self.server.async_setValues(
+                    self.unit_id, func_code, address, values)
+                if error is not None:
+                    raise RuntimeError(f"Modbus write failed: {error}")
+        finally:
+            self.guard.writing = False
 
     def apply(self, frame: ModbusFrame) -> None:
         """先 HR 后 Coil，在 server loop 中完成一次判定更新。"""
         with self._lock:
-            self._call(self._apply(frame))
+            self._call(self._write(
+                (FX_HOLDING, 0, list(frame.registers)),
+                (FX_HOLDING, HR_VERDICT_VALID, [1]),
+                (FX_COILS, 0, list(frame.coils))))
             self.writes += 1
             self.last_frame = frame
 
@@ -85,13 +117,20 @@ class ModbusStore:
         self.apply(frame)
         return frame
 
+    def clear_verdict(self) -> None:
+        """清空两个判定线圈和有效标志；HR 0–11 保留最后一次判定，心跳照常。"""
+        with self._lock:
+            self._call(self._write(
+                (FX_COILS, 0, [False, False]),
+                (FX_HOLDING, HR_VERDICT_VALID, [0])))
+            self.verdict_cleared += 1
+
     def beat(self, unix_seconds: int | None = None) -> tuple[int, int]:
         """只刷心跳两字，不动判定字段（契约：心跳独立于判定）。"""
         hi, lo = encode_heartbeat(int(unix_seconds if unix_seconds is not None
                                       else time.time()))
         with self._lock:
-            self._call(self.server.async_setValues(
-                self.unit_id, FX_HOLDING, HR_HEARTBEAT_HI, [hi, lo]))
+            self._call(self._write((FX_HOLDING, HR_HEARTBEAT_HI, [hi, lo])))
         return hi, lo
 
     # -- 读侧（自检与单测用）---------------------------------------------
@@ -116,7 +155,10 @@ class ModbusService:
         self.port = int(config.get("port", 502))
         self.unit_id = int(config.get("unit_id", 1))
         self.heartbeat_interval_s = float(config.get("heartbeat_interval_s", 1.0))
-        self.context = build_context(self.unit_id) if self.enabled else None
+        self.stale_frame_s = float(config.get("stale_frame_s", 5.0))
+        self._guard = WriteGuard()
+        self.context = (build_context(self.unit_id, self._guard.action)
+                        if self.enabled else None)
         self.store: ModbusStore | None = None
         self._server = None
         self._loop = None
@@ -124,6 +166,9 @@ class ModbusService:
         self._beat_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._ready = threading.Event()
+        self._verdict_lock = threading.Lock()    # 写判定与清零互斥
+        self._accepting = False
+        self._verdict_mono: float | None = None  # 线圈上那次判定的画面时刻；清零后 None
         self.error: str | None = None
 
     def start(self) -> None:
@@ -134,6 +179,7 @@ class ModbusService:
         self._stop.clear()
         self._ready.clear()
         self.error = None
+        self._accepting = True
         self._server_thread = threading.Thread(target=self._serve, daemon=True,
                                                name="modbus-server")
         self._server_thread.start()
@@ -164,7 +210,8 @@ class ModbusService:
             context=self.context, address=(self.bind, self.port))
         try:
             await self._server.serve_forever(background=True)
-            self.store = ModbusStore(self._server, self._loop, self.unit_id)
+            self.store = ModbusStore(self._server, self._loop, self._guard,
+                                     self.unit_id)
             LOGGER.info("Modbus TCP server on %s:%s unit=%s",
                         self.bind, self.port, self.unit_id)
             self._ready.set()
@@ -174,22 +221,62 @@ class ModbusService:
             await self._server.shutdown()
 
     def _beat_loop(self) -> None:
-        while not self._stop.wait(self.heartbeat_interval_s):
+        # 过期检查放在这个线程：主循环卡在推理里时它仍然在跑。
+        next_beat = time.monotonic() + self.heartbeat_interval_s
+        while not self._stop.wait(
+                min(max(next_beat - time.monotonic(), 0.0), STALE_CHECK_S)):
             try:
-                self.store.beat()
+                self.clear_if_stale()
+                now = time.monotonic()
+                if now >= next_beat:
+                    next_beat = max(next_beat + self.heartbeat_interval_s, now)
+                    self.store.beat()
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning("heartbeat failed: %s", exc)
 
     def apply_verdict(self, verdict: Verdict,
-                      dimension: DimensionResult | None = None
+                      dimension: DimensionResult | None = None,
+                      captured_mono: float | None = None
                       ) -> ModbusFrame | None:
+        """有效期从画面采集时刻 `captured_mono`（单调钟）算起，不给时按现在算。"""
         if not self.enabled:
             return None
         if self.store is None:
             raise RuntimeError("Modbus server has not started")
-        return self.store.apply_verdict(verdict, dimension=dimension)
+        with self._verdict_lock:
+            if not self._accepting:
+                return None
+            # 先记时刻再写：写到一半失败时，过期检查仍会清零。
+            self._verdict_mono = (time.monotonic() if captured_mono is None
+                                  else captured_mono)
+            return self.store.apply_verdict(verdict, dimension=dimension)
+
+    def clear_if_stale(self) -> None:
+        """判定所用的画面超过 stale_frame_s 就清零，见 contracts/MODBUS.md。"""
+        with self._verdict_lock:
+            if self._verdict_mono is None:
+                return
+            age = time.monotonic() - self._verdict_mono
+            if age > self.stale_frame_s:
+                self.store.clear_verdict()
+                self._verdict_mono = None
+                LOGGER.warning("no new verdict for %.1fs: verdict coils cleared", age)
+
+    def invalidate(self) -> None:
+        """停止前调用：立即清零，并拒绝之后的判定。"""
+        with self._verdict_lock:
+            self._accepting = False
+            if self._verdict_mono is None:
+                return
+            try:
+                self.store.clear_verdict()
+                self._verdict_mono = None
+            except Exception as exc:  # noqa: BLE001 - 不能挡住后面的收尾
+                LOGGER.warning("could not clear verdict coils: %s", exc)
 
     def stop(self) -> None:
+        if self.enabled:
+            self.invalidate()
         self._stop.set()
         if not self.enabled:
             return
@@ -217,6 +304,10 @@ class ModbusService:
             "unit_id": self.unit_id,
             "running": running,
             "writes": self.store.writes if self.store is not None else 0,
+            "verdict_valid": self._verdict_mono is not None,
+            "verdict_cleared": (self.store.verdict_cleared
+                                if self.store is not None else 0),
+            "stale_frame_s": self.stale_frame_s,
             "holding_registers": self.store.read_holding() if running else [],
             "coils": self.store.read_coils() if running else [],
             "error": self.error,

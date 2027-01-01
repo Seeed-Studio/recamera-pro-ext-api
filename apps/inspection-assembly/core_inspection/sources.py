@@ -8,6 +8,7 @@ spec §5「单线程独占采集」：`cv2.VideoCapture` 只在它自己的线�
 """
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 import time
@@ -18,6 +19,8 @@ import numpy as np
 
 from .config import infer_kind
 from .types import FrameMeta
+
+LOGGER = logging.getLogger(__name__)
 
 LIVE_KINDS = ("rtsp", "usb")
 
@@ -86,10 +89,15 @@ class FrameSource:
     """
 
     def __init__(self, spec: SourceSpec, capture_factory=open_capture,
-                 max_read_failures: int = 30) -> None:
+                 max_read_failures: int = 30,
+                 reconnect_s: float = 1.0,
+                 stall_s: float = 5.0) -> None:
         self.spec = spec
         self._capture_factory = capture_factory
         self._max_read_failures = max_read_failures
+        self._reconnect_s = float(reconnect_s)
+        self._stall_s = float(stall_s)
+        self._late_first_frame = False    # 上一次连接因第一帧迟到被丢弃
         self._queue: queue.Queue = queue.Queue(maxsize=1 if spec.is_live else 2)
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -97,6 +105,8 @@ class FrameSource:
         self.frames_captured = 0
         self.frames_dropped = 0
         self.loops = 0
+        self.state = "idle"       # idle / ok / reconnecting / error
+        self.reconnects = 0
         self.finished = False
         self.error: str | None = None
 
@@ -118,14 +128,30 @@ class FrameSource:
 
     # -- 采集线程 ---------------------------------------------------------
     def _run(self) -> None:
-        try:
-            capture = self._capture_factory(self.spec)
-        except Exception as exc:  # noqa: BLE001 - 线程里必须把异常带出来
-            self.error = str(exc)
-            self.finished = True
-            return
+        """文件源放完即止；实时源断开后一直重连，应用和 Modbus 服务保持在线。"""
+        while not self._stop.is_set():
+            try:
+                self._pump(self._capture_factory(self.spec))
+            except Exception as exc:  # noqa: BLE001 - 线程里必须把异常带出来
+                self.error = str(exc)
+            if not self.spec.is_live:
+                if self.error is not None:
+                    self.state = "error"
+                break
+            if self._stop.is_set():
+                break
+            self.state = "reconnecting"
+            self.reconnects += 1
+            LOGGER.warning("%s: reconnecting: %s", self.spec.stream_id, self.error)
+            self._stop.wait(self._reconnect_s)
+        self.finished = True
+
+    def _pump(self, capture) -> None:
+        """从 capture 读帧，直到结束、断开或被停止。"""
         interval = 1.0 / float(self.spec.fps) if self.spec.fps else 0.0
         failures = 0
+        last_arrival = time.monotonic()    # 从连上算起，第一帧之前的停顿也要查
+        first = True
         next_deadline = time.monotonic()
         try:
             while not self._stop.is_set():
@@ -156,12 +182,32 @@ class FrameSource:
                         continue
                     break  # 文件读完
                 failures = 0
+                captured_ns = time.monotonic_ns()
+                if self.spec.is_live:
+                    # 停顿之后，旧连接会先吐出缓冲里停顿之前的画面，拿去判定就成了
+                    # 一条假的新结果。整条连接丢掉重开，缓冲随之作废。
+                    now = captured_ns / 1e9
+                    stalled = now - last_arrival > self._stall_s
+                    excused = False
+                    if first:
+                        # 摄像头可能每次都要很久才出第一帧。丢过一次之后放行一次，
+                        # 否则永远连不上。
+                        excused = self._late_first_frame
+                        self._late_first_frame = stalled and not excused
+                        first = False
+                    if stalled and not excused:
+                        self.error = (f"{self.spec.stream_id}: no frame for "
+                                      f"{now - last_arrival:.1f}s")
+                        break
+                    last_arrival = now
+                self.error = None
+                self.state = "ok"
                 meta = FrameMeta(
                     stream_id=self.spec.stream_id,
                     frame_id=self._frame_id,
                     width=int(frame.shape[1]),
                     height=int(frame.shape[0]),
-                    capture_ns=time.monotonic_ns(),
+                    capture_ns=captured_ns,
                 )
                 self._frame_id += 1
                 self.frames_captured += 1
@@ -174,7 +220,6 @@ class FrameSource:
                     else:
                         next_deadline = time.monotonic()
         finally:
-            self.finished = True
             try:
                 capture.release()
             except Exception:  # noqa: BLE001 - 释放失败不该盖住真正的错误
@@ -222,6 +267,8 @@ class FrameSource:
             "frames_dropped": self.frames_dropped,
             "loops": self.loops,
             "finished": self.finished,
+            "state": self.state,
+            "reconnects": self.reconnects,
             "error": self.error,
         }
 
@@ -229,5 +276,7 @@ class FrameSource:
 def build_sources(config: dict[str, Any], capture_factory=open_capture
                   ) -> list[FrameSource]:
     """按 config 的 `sources[]` 建全部源，不 start。"""
-    return [FrameSource(SourceSpec.from_config(entry), capture_factory)
+    stale_s = float(config.get("modbus", {}).get("stale_frame_s", 5.0))
+    return [FrameSource(SourceSpec.from_config(entry), capture_factory,
+                        stall_s=stale_s)
             for entry in config["sources"]]

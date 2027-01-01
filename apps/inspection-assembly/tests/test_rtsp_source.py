@@ -1,5 +1,6 @@
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -63,6 +64,9 @@ def test_device_ffmpeg_command_omits_unsupported_timeout_and_inherits_stderr(mon
 
 
 def test_read_collects_a_full_frame_and_release_closes_pipe(monkeypatch):
+    # The fake pipe has no file descriptor to wait on; it always has data.
+    monkeypatch.setattr(module, "select",
+                        SimpleNamespace(select=lambda r, w, x, timeout: (r, w, x)))
     raw = bytes(range(6))
     proc = FakeProcess(raw)
     monkeypatch.setattr(module.subprocess, "Popen", lambda *_args, **_kwargs: proc)
