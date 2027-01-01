@@ -160,7 +160,6 @@ class Detector:
 
 @pytest.fixture
 def running(monkeypatch):
-    monkeypatch.setattr(sources, "STALL_S", STALE_S, raising=False)
     monkeypatch.setattr(sources, "RESUME_S", 0.05, raising=False)
     config = {
         "sources": [{"stream_id": "cam", "uri": "rtsp://x/y", "kind": "rtsp"}],
@@ -237,7 +236,9 @@ def test_hung_inference_clears_and_its_late_result_is_dropped(running):
 def test_failed_inference_clears_before_the_slow_shutdown(running, monkeypatch):
     app, _, detector, client, thread, errors = running
     seen = []
-    monkeypatch.setattr(app.sources[0], "stop", lambda: seen.append(coils(client)))
+    stop = app.sources[0].stop
+    monkeypatch.setattr(app.sources[0], "stop",
+                        lambda: (seen.append(coils(client)), stop()))
     detector.failing = True
     thread.join(10)
     assert not thread.is_alive()
@@ -261,9 +262,90 @@ def test_stopping_clears_before_the_slow_shutdown(running, monkeypatch):
     assert seen == [[0, 0]]
 
 
+def test_no_result_is_written_after_a_stop_request(running):
+    app, _, detector, client, thread, _ = running
+    written = []
+    detector.hang.set()
+    assert detector.hanging.wait(5)
+    app.modbus.apply_verdict = lambda *args, **kwargs: written.append(args)
+    app.request_stop()
+    detector.hang.clear()
+    thread.join(10)
+    assert not thread.is_alive() and written == []
+
+
+def test_validity_counts_from_the_picture_not_from_the_write(service):
+    with connect(service) as client:
+        service.apply_verdict(OK, captured_mono=time.monotonic() - STALE_S * 2)
+        wait_for(lambda: coils(client) == [0, 0], timeout=STALE_S)
+
+
+def test_result_that_expires_in_post_processing_is_dropped(running, monkeypatch):
+    app, _, _, client, _, _ = running
+    module = sys.modules[InspectionApp.__module__]
+    original = module.inspect
+
+    def slow(*args):
+        time.sleep(STALE_S * 1.5)
+        return original(*args)
+
+    monkeypatch.setattr(module, "inspect", slow)
+    dropped = app.stale_frames_dropped
+    wait_for(lambda: app.stale_frames_dropped >= dropped + 2)
+    assert coils(client) == [0, 0]
+
+
+def test_backlog_is_dropped_until_frames_arrive_at_live_speed(monkeypatch):
+    """A slow device needs longer than one window to decode the old frames."""
+    clock = [100.0]
+    source = FrameSource(SourceSpec("cam", "rtsp://x/y", "rtsp", fps=10))
+
+    def arrive(after):
+        clock[0] += after
+        return not source._is_flushed_frame(clock[0])
+
+    assert all(arrive(0.1) for _ in range(5))
+    assert not arrive(8.0)
+    assert not any(arrive(0.02) for _ in range(150))      # 3 s of fast old frames
+    live = [arrive(0.1) for _ in range(20)]
+    assert not live[0] and live[-1] and live.index(True) <= 12
+    assert all(live[live.index(True):])
+
+
+def test_heartbeat_keeps_its_interval():
+    service = ModbusService({"enabled": True, "bind": "127.0.0.1", "port": 0,
+                             "heartbeat_interval_s": 0.3})
+    service.start()
+    beats = []
+    beat = service.store.beat
+    service.store.beat = lambda: (beats.append(time.monotonic()), beat())
+    try:
+        wait_for(lambda: len(beats) >= 6)
+    finally:
+        service.stop()
+    assert (beats[5] - beats[0]) / 5 < 0.4
+
+
+def test_silent_connection_ends_the_read_so_the_source_reconnects(monkeypatch):
+    import importlib.util
+    import subprocess
+
+    spec = importlib.util.spec_from_file_location("rtsp_silent", APP_DIR / "rtsp_source.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    popen = subprocess.Popen
+    monkeypatch.setattr(module.subprocess, "Popen",
+                        lambda cmd, **kw: popen(["sleep", "60"], **kw))
+    capture = module.FfmpegCapture("rtsp://x/y", read_timeout_s=0.2)
+    started = time.monotonic()
+    assert capture.read() == (False, None)
+    assert capture.read() == (False, None)
+    assert time.monotonic() - started < 5
+    capture.release()
+
+
 def test_frames_flushed_after_a_stall_are_dropped(monkeypatch):
     """On disconnect the decoder can emit frames from before the stall."""
-    monkeypatch.setattr(sources, "STALL_S", 0.3, raising=False)
     monkeypatch.setattr(sources, "RESUME_S", 0.2, raising=False)
 
     class Capture:
@@ -282,7 +364,7 @@ def test_frames_flushed_after_a_stall_are_dropped(monkeypatch):
 
     capture = Capture()
     source = FrameSource(SourceSpec("cam", "rtsp://x/y", "rtsp"),
-                         capture_factory=lambda spec: capture)
+                         capture_factory=lambda spec: capture, stall_s=0.3)
     kept = []
     source._offer = lambda frame, meta: kept.append(int(frame[0, 0, 0]))
     source._run()

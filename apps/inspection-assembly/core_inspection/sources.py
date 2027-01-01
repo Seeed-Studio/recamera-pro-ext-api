@@ -24,9 +24,8 @@ LOGGER = logging.getLogger(__name__)
 
 LIVE_KINDS = ("rtsp", "usb")
 
-# 实时源停顿超过 STALL_S 后，先丢掉 RESUME_S 内的帧：连接断开或恢复时，解码器会
-# 吐出缓冲里停顿之前的旧画面，拿去判定就成了一条假的新结果。
-STALL_S = 5.0
+# 实时源停顿之后，按 RESUME_S 一段一段地丢帧，直到出帧速度回到实时：连接断开或恢复时，
+# 解码器会快速吐出缓冲里停顿之前的旧画面，拿去判定就成了一条假的新结果。
 RESUME_S = 0.5
 
 
@@ -95,11 +94,13 @@ class FrameSource:
 
     def __init__(self, spec: SourceSpec, capture_factory=open_capture,
                  max_read_failures: int = 30,
-                 reconnect_s: float = 1.0) -> None:
+                 reconnect_s: float = 1.0,
+                 stall_s: float = 5.0) -> None:
         self.spec = spec
         self._capture_factory = capture_factory
         self._max_read_failures = max_read_failures
         self._reconnect_s = float(reconnect_s)
+        self._stall_s = float(stall_s)
         self._queue: queue.Queue = queue.Queue(maxsize=1 if spec.is_live else 2)
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -110,7 +111,8 @@ class FrameSource:
         self.state = "idle"       # idle / ok / reconnecting / error
         self.reconnects = 0
         self._last_arrival: float | None = None
-        self._resume_at = 0.0
+        self._flush_start: float | None = None
+        self._flushed = 0
         self.finished = False
         self.error: str | None = None
 
@@ -151,11 +153,22 @@ class FrameSource:
         self.finished = True
 
     def _is_flushed_frame(self, now: float) -> bool:
-        """停顿之后的头一小段画面可能是旧的。"""
-        if self._last_arrival is not None and now - self._last_arrival > STALL_S:
-            self._resume_at = now + RESUME_S
-        self._last_arrival = now
-        return now < self._resume_at
+        """停顿之后、出帧速度回到实时之前的画面都可能是旧的。"""
+        last, self._last_arrival = self._last_arrival, now
+        if last is not None and now - last > self._stall_s:
+            self._flush_start, self._flushed = now, 0
+        if self._flush_start is None:
+            return False
+        elapsed = now - self._flush_start
+        if elapsed >= RESUME_S:
+            # 出帧明显快于设定帧率，说明还在吐积压的画面，再看一段。
+            if self.spec.fps and self._flushed > 1.5 * self.spec.fps * elapsed + 1:
+                self._flush_start, self._flushed = now, 0
+            else:
+                self._flush_start = None
+                return False
+        self._flushed += 1
+        return True
 
     def _pump(self, capture) -> None:
         """从 capture 读帧，直到结束、断开或被停止。"""
@@ -269,5 +282,7 @@ class FrameSource:
 def build_sources(config: dict[str, Any], capture_factory=open_capture
                   ) -> list[FrameSource]:
     """按 config 的 `sources[]` 建全部源，不 start。"""
-    return [FrameSource(SourceSpec.from_config(entry), capture_factory)
+    stall_s = float(config.get("modbus", {}).get("stale_frame_s", 5.0))
+    return [FrameSource(SourceSpec.from_config(entry), capture_factory,
+                        stall_s=stall_s)
             for entry in config["sources"]]

@@ -214,22 +214,25 @@ class InspectionApp:
             return False
         frame, meta = item
         detections = self.detector.detect(frame)
+        inference_ms = float(getattr(self.detector, "last_inference_ms", 0.0))
+        # 两个模块都跑在 CPU 上，不进推理路径；关掉时各自返回 enabled=False。
+        assembly = compare(detections, self.assembly_configs[meta.stream_id])
+        dimension = inspect(frame, self.dimension_configs[meta.stream_id])
+        if self._stop:
+            return True               # 已要求停止，不再写出新的判定
         age_s = (time.monotonic_ns() - meta.capture_ns) / 1e9
         if source.spec.is_live and age_s > self.modbus.stale_frame_s:
             self.stale_frames_dropped += 1
             LOGGER.warning("verdict on %s frame %s dropped: frame is %.1fs old",
                            meta.stream_id, meta.frame_id, age_s)
             return True
-        inference_ms = float(getattr(self.detector, "last_inference_ms", 0.0))
-        # 两个模块都跑在 CPU 上，不进推理路径；关掉时各自返回 enabled=False。
-        assembly = compare(detections, self.assembly_configs[meta.stream_id])
-        dimension = inspect(frame, self.dimension_configs[meta.stream_id])
         verdict = self.engines[meta.stream_id].evaluate(detections, assembly,
                                                         dimension)
 
         # 契约要求先落寄存器再翻线圈；ModbusStore.apply 在同一把锁里做完。
-        self.modbus.apply_verdict(verdict, dimension=dimension)
-        self._last_verdict_mono = time.monotonic()
+        self._last_verdict_mono = meta.capture_ns / 1e9
+        self.modbus.apply_verdict(verdict, dimension=dimension,
+                                  captured_mono=self._last_verdict_mono)
         coil_ns = time.monotonic_ns()
         pipeline_ms = (coil_ns - meta.capture_ns) / 1e6
         self.latency_samples_ms.append(pipeline_ms)

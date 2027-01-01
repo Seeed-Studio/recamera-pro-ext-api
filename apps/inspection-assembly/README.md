@@ -14,7 +14,8 @@ Detects six kinds of PCB defects on the camera and reports OK or NG over MQTT an
 
 - Release a part only when coil 1 is 1. Do not infer a pass from coil 0 being 0, and treat a failed read as no result.
 - Both coils are 0 before the first verdict, and after 5 seconds without a new one: the picture stopped or inference is
-  stuck. If the picture freezes and the connection drops just before that limit, it can take about 10 seconds.
+  stuck. If the picture freezes and the connection drops just before that limit, it can take about 10 seconds. A camera
+  that keeps sending the same picture is not detected.
 - The heartbeat in HR 6 and HR 7 only shows that the app is running. HR 12 is 1 while the verdict is valid. Programs that
   read only registers must check HR 12, because HR 0-5 and 8-11 keep the last verdict.
 - Clients can only read. Writes get a Modbus exception.
@@ -62,7 +63,7 @@ Until you upgrade:
 | 0 | 0 | 没有有效结果。**不能当合格** |
 
 - 只在线圈 1 为 1 时放行。不要用线圈 0 为 0 推断合格，读取失败也按没有结果处理。
-- 第一次判定之前，以及超过 5 秒没有新判定（画面中断或推理卡住）时，两个线圈都是 0。如果画面卡住后、快到 5 秒时连接才断开，最长约 10 秒清零。
+- 第一次判定之前，以及超过 5 秒没有新判定（画面中断或推理卡住）时，两个线圈都是 0。如果画面卡住后、快到 5 秒时连接才断开，最长约 10 秒清零。摄像头不断重复发送同一幅画面时检测不到。
 - HR 6、HR 7 的心跳只说明应用在运行。HR 12 为 1 表示判定有效。HR 0–5、8–11 会保留最后一次判定，只读寄存器的程序必须检查 HR 12。
 - PLC 只能读，写入会收到 Modbus 异常响应。
 

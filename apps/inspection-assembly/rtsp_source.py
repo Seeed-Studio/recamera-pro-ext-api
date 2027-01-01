@@ -19,6 +19,7 @@ H.265→JPEG 转码，同一台设备实测单次 4.9-10.0 s，接进常驻链�
 from __future__ import annotations
 
 import logging
+import select
 import subprocess
 
 import numpy as np
@@ -38,11 +39,12 @@ class FfmpegCapture:
     def __init__(self, url: str = DEFAULT_SUB_STREAM,
                  width: int = DEFAULT_WIDTH, height: int = DEFAULT_HEIGHT,
                  transport: str = "tcp", fps: float = 0.0,
-                 read_timeout_s: float = 5.0) -> None:
+                 read_timeout_s: float = 30.0) -> None:
         self.url = url
         self.width = int(width)
         self.height = int(height)
         self.fps = float(fps or 0.0)
+        self._read_timeout_s = float(read_timeout_s)
         self._frame_bytes = self.width * self.height * 3
         # `core_inspection.sources` 的节拍限速对 live 源不生效（它只给文件源补
         # sleep），所以 RTSP 这一路的限速必须在解码这一层做：ffmpeg 的 fps 滤镜
@@ -62,7 +64,7 @@ class FfmpegCapture:
         # 不使用 PIPE，避免无人 drain 时把子进程堵死。
         self._proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=None,
-            bufsize=self._frame_bytes)
+            bufsize=0)
         LOG.info("ffmpeg capture started: %s -> %dx%d bgr24",
                  url, self.width, self.height)
 
@@ -77,6 +79,12 @@ class FfmpegCapture:
         buf = bytearray()
         stdout = self._proc.stdout
         while len(buf) < self._frame_bytes:
+            # 连接没断却一直不来数据时，ffmpeg 会永远等下去；结束它，让上层重连。
+            if not select.select([stdout], [], [], self._read_timeout_s)[0]:
+                LOG.warning("no video data for %gs, restarting ffmpeg",
+                            self._read_timeout_s)
+                self._proc.kill()
+                return None
             chunk = stdout.read(self._frame_bytes - len(buf))
             if not chunk:
                 return None

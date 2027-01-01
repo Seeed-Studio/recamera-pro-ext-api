@@ -168,7 +168,7 @@ class ModbusService:
         self._ready = threading.Event()
         self._verdict_lock = threading.Lock()    # 写判定与清零互斥
         self._accepting = False
-        self._verdict_mono: float | None = None  # 线圈上那次判定的时刻；清零后 None
+        self._verdict_mono: float | None = None  # 线圈上那次判定的画面时刻；清零后 None
         self.error: str | None = None
 
     def start(self) -> None:
@@ -223,18 +223,22 @@ class ModbusService:
     def _beat_loop(self) -> None:
         # 过期检查放在这个线程：主循环卡在推理里时它仍然在跑。
         next_beat = time.monotonic() + self.heartbeat_interval_s
-        while not self._stop.wait(min(self.heartbeat_interval_s, STALE_CHECK_S)):
+        while not self._stop.wait(
+                min(max(next_beat - time.monotonic(), 0.0), STALE_CHECK_S)):
             try:
                 self.clear_if_stale()
-                if time.monotonic() >= next_beat:
-                    next_beat = time.monotonic() + self.heartbeat_interval_s
+                now = time.monotonic()
+                if now >= next_beat:
+                    next_beat = max(next_beat + self.heartbeat_interval_s, now)
                     self.store.beat()
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning("heartbeat failed: %s", exc)
 
     def apply_verdict(self, verdict: Verdict,
-                      dimension: DimensionResult | None = None
+                      dimension: DimensionResult | None = None,
+                      captured_mono: float | None = None
                       ) -> ModbusFrame | None:
+        """有效期从画面采集时刻 `captured_mono`（单调钟）算起，不给时按现在算。"""
         if not self.enabled:
             return None
         if self.store is None:
@@ -243,11 +247,12 @@ class ModbusService:
             if not self._accepting:
                 return None
             # 先记时刻再写：写到一半失败时，过期检查仍会清零。
-            self._verdict_mono = time.monotonic()
+            self._verdict_mono = (time.monotonic() if captured_mono is None
+                                  else captured_mono)
             return self.store.apply_verdict(verdict, dimension=dimension)
 
     def clear_if_stale(self) -> None:
-        """超过 stale_frame_s 没有新判定就清零，见 contracts/MODBUS.md。"""
+        """判定所用的画面超过 stale_frame_s 就清零，见 contracts/MODBUS.md。"""
         with self._verdict_lock:
             if self._verdict_mono is None:
                 return
