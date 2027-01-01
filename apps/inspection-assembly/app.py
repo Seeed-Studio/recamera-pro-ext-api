@@ -38,7 +38,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import sys
 import threading
 import time
@@ -47,6 +46,8 @@ from contextlib import contextmanager
 from kit.app import App, run_app
 
 import rtsp_source
+from core_inspection.checks import reject_url_as_file
+from core_inspection.sources import redact_uri
 from device_model import DeviceModel, registered_model
 
 APP_ID = "inspection-assembly"
@@ -87,15 +88,6 @@ def resolve_model_path(configured_path: str | None, *, bundled_path: str = DEFAU
     return configured_path
 
 
-def reject_network_file(url: str) -> None:
-    """非 RTSP 的网络地址会被当成本地文件，而文件源没有断流保护。"""
-    scheme = re.match(r"\s*([a-z][a-z0-9+.-]*)://", url, re.I)
-    if scheme and scheme[1].lower() not in ("rtsp", "rtsps", "file"):
-        raise SystemExit(
-            "Frame source: %s:// addresses are not supported. Use an rtsp:// address. "
-            "取帧地址不支持 %s://，请填写 rtsp:// 地址。" % (scheme[1], scheme[1]))
-
-
 @contextmanager
 def recovery_hint(model_id: str):
     """选用的模型出错时，说清原因和恢复办法。
@@ -134,6 +126,7 @@ class InspectionAssemblyApp(App):
         self.model_path = DEFAULT_MODEL_PATH
         self.stream_url = DEFAULT_STREAM_URL
         self.stream_id = "recamera-pro"
+        self.delay_check = True
         self.assembly_file = ""
         self.max_fps = 10.0
         self.min_score = 0.35
@@ -196,12 +189,19 @@ class InspectionAssemblyApp(App):
         """
         from core_inspection.config import infer_kind
 
-        reject_network_file(str(self.stream_url))
+        url = str(self.stream_url)
+        kind = infer_kind(url)
+        try:
+            reject_url_as_file(str(self.stream_id), url, kind)
+        except ValueError as exc:
+            raise SystemExit(f"{exc}. 取帧地址只支持 rtsp:// 地址。") from None
         source = {
             "stream_id": str(self.stream_id),
-            "uri": str(self.stream_url),
+            "uri": url,
             # 通常是 rkipc 的 RTSP 子码流；指向本地文件时（回放验收）按文件采集。
-            "kind": infer_kind(str(self.stream_url)),
+            "kind": kind,
+            # 相机自己的码流不查，取流命令也和以前完全一样。
+            "delay_check": bool(self.delay_check) and not rtsp_source.is_local_stream(url),
             "fps": float(self.max_fps),
             "width": int(rtsp_source.DEFAULT_WIDTH),
             "height": int(rtsp_source.DEFAULT_HEIGHT),
@@ -332,7 +332,8 @@ class InspectionAssemblyApp(App):
                 "classes": list(model.classes),
                 **{key: health[key] for key in (
                     "frames_processed", "ng_frames", "inference_ms_avg", "uptime_s")},
-                "sources": [{key: source.get(key) for key in ("stream_id", "error")}
+                "sources": [{key: source.get(key) for key in (
+                    "stream_id", "error", "delay_check")}
                             for source in health["sources"]],
             },
         }
@@ -386,7 +387,7 @@ class InspectionAssemblyApp(App):
         self._install_stop_handlers()
         LOG.info("inspection-assembly starting: model=%s source=%s modbus=%s",
                  self._model.model_id or os.path.basename(self._model.path),
-                 self.stream_url,
+                 redact_uri(str(self.stream_url)),
                  "%s:%s" % (self.modbus_port, self.modbus_unit_id)
                  if self.modbus_enabled else "off")
         try:

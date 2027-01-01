@@ -86,4 +86,18 @@ def test_network_address_other_than_rtsp_stops_the_start(url):
 @pytest.mark.parametrize("url", [module.DEFAULT_STREAM_URL, "RTSP://user:pw@cam/1",
                                  "/userdata/clip.mp4", "file:///userdata/clip.mp4"])
 def test_rtsp_and_local_files_are_accepted(url):
-    module.reject_network_file(url)
+    app = module.InspectionAssemblyApp()
+    app.stream_url = url
+    assert app.build_config()["sources"][0]["uri"] == url
+
+
+@pytest.mark.parametrize("url, wanted, checked", [
+    (module.DEFAULT_STREAM_URL, True, False),        # nothing crosses a network
+    ("rtsp://localhost:5554/live/0", True, False),
+    ("rtsp://user:pw@192.168.1.9/live", True, True),
+    ("rtsp://192.168.1.9/live", False, False),
+])
+def test_delay_is_checked_for_external_cameras_only(url, wanted, checked):
+    app = module.InspectionAssemblyApp()
+    app.stream_url, app.delay_check = url, wanted
+    assert app.build_config()["sources"][0]["delay_check"] is checked

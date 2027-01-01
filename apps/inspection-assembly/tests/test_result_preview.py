@@ -132,3 +132,21 @@ def test_runtime_hands_over_each_verdict_without_encoding():
     assert app.result_preview._latest[0] == taken / 1e9
     assert app.result_preview._latest[3].verdict == "OK"
     assert app.preview._jpeg is None and app.result_preview._jpeg == b""
+
+
+@pytest.mark.parametrize("uri, delay_check, noted", [
+    ("rtsp://cam/1", False, True),
+    ("rtsp://cam/1", True, False),
+    ("rtsp://127.0.0.1:5554/live/1", False, False),     # nothing to check
+])
+def test_picture_and_health_say_when_delay_is_not_checked(uri, delay_check, noted):
+    class Detector:
+        accelerator = "rknn"
+
+    app = result_preview.PreviewingInspectionApp(apply_defaults({
+        "sources": [{"stream_id": "cam", "uri": uri, "kind": "rtsp",
+                     "delay_check": delay_check}],
+        "model": {"path": "m.rknn", "accelerator": "rknn", "input_size": [32, 32]},
+        "classes": ["spur"], "modbus": {"enabled": False}}), detector=Detector())
+    assert ("delay not checked" in app._delay_note()) is noted
+    assert app.health()["delay_unchecked"] == ([] if delay_check else ["cam"])

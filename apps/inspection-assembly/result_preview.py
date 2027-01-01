@@ -19,6 +19,7 @@ from urllib.parse import parse_qs
 
 from core_inspection.app import InspectionApp
 from core_inspection.overlay import draw, encode_jpeg
+from rtsp_source import is_local_stream
 
 PLACEHOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "no_new_picture.png")
@@ -33,9 +34,10 @@ def clock(captured_mono: float) -> str:
 class ResultPreview:
     fps = 2         # 每秒最多编码几次，也是告诉控制台的取图频率
 
-    def __init__(self, stale_s: float) -> None:
+    def __init__(self, stale_s: float, note=lambda: "") -> None:
         self.pipeline_id = uuid.uuid4().hex     # 每次启动都变，旧的 ETag 随之失效
         self._stale_s = float(stale_s)
+        self._note = note           # 画面上要一并说明的话
         self._latest = None         # (拍摄时刻, 画面, 检测框, 判定)
         self._lock = threading.Lock()
         self._shown = (None, None)  # 缓存里的图：(是否新画面, 拍摄时刻)
@@ -68,7 +70,7 @@ class ResultPreview:
                 return
             _, frame, detections, verdict = latest
             image = draw(frame, detections, verdict,
-                         f"{clock(captured)} | {verdict.reason}")
+                         f"{clock(captured)}{self._note()} | {verdict.reason}")
         else:
             import cv2
 
@@ -104,8 +106,16 @@ class PreviewingInspectionApp(InspectionApp):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self.result_preview = ResultPreview(self.modbus.stale_frame_s)
+        self.result_preview = ResultPreview(self.modbus.stale_frame_s, self._delay_note)
         self.web.raw_routes["/app-center/workflow-preview"] = self.result_preview.respond
+
+    def _delay_note(self) -> str:
+        """外部摄像头查不了延迟时，在画面上说明。相机自己的码流不需要查。"""
+        for source in self.sources:
+            if (source.spec.kind == "rtsp" and not is_local_stream(source.spec.uri)
+                    and source.stats()["delay_check"] in ("off", "unavailable")):
+                return " | delay not checked"
+        return ""
 
     def _maybe_preview(self, frame, detections, verdict, inference_ms) -> None:
         self.result_preview.offer(frame, detections, verdict, self._last_verdict_mono)

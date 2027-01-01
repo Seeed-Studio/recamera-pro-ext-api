@@ -145,6 +145,7 @@ class InspectionApp:
     def health(self) -> dict[str, Any]:
         uptime = time.monotonic() - self.started_at
         latency = sorted(self.latency_samples_ms)
+        sources = [source.stats() for source in self.sources]
         # 判定停了就不能再报 ok：进程和 HTTP 面板此时都还活着。
         stale = (self._last_verdict_mono is not None
                  and time.monotonic() - self._last_verdict_mono
@@ -166,7 +167,11 @@ class InspectionApp:
             "capture_to_coil_ms_p50": (round(latency[len(latency) // 2], 3)
                                        if latency else None),
             "model": self.model_info,
-            "sources": [source.stats() for source in self.sources],
+            "sources": sources,
+            # 网络变慢造成的延迟，这些路发现不了；断流仍会发现。
+            "delay_unchecked": [s["stream_id"] for s in sources
+                                if s["kind"] == "rtsp" and
+                                s["delay_check"] in ("off", "unavailable")],
             "mqtt": {
                 "published": self.publisher.published,
                 "rejected": self.publisher.rejected,

@@ -439,6 +439,16 @@
             "help_zh": "检测读的 RTSP 子码流，由 ffmpeg 子进程解码。live/1 是 640x480 子码流；live/0 是 4K，网络输入只有 640x640，解 4K 没有收益。设备自带的 OpenCV 没有 RTSP 后端，go2rtc 的 JPEG 快照端点每次请求都重新转码，两者都不走。"
           },
           {
+            "key": "delay_check",
+            "type": "boolean",
+            "apply": "restart",
+            "title": "Check for late pictures",
+            "title_zh": "检查画面延迟",
+            "default": true,
+            "help": "For external cameras: stop judging when the network delivers pictures too late. The camera's own stream is never checked, because it does not cross a network. Turn this off only if an external camera keeps reconnecting on a good network and a keyframe interval of 1-2 s does not help: its video clock may run slow. Late pictures are then no longer noticed.",
+            "help_zh": "用于外部摄像头：网络让画面晚到太多时停止判定。相机自己的码流不经过网络，始终不检查。只有外部摄像头在网络正常时仍反复重连，而且把关键帧间隔改成 1–2 秒也没有用，才关闭此项：它的视频时钟可能偏慢。关闭后不再能发现画面晚到。"
+          },
+          {
             "key": "assembly_file",
             "type": "string",
             "apply": "restart",

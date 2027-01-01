@@ -24,7 +24,6 @@ try:
     from core_inspection.modbus_map import HR_COUNT
     from core_inspection.modbus_server import ModbusService
     from core_inspection.rules import Verdict
-    from core_inspection.sources import FrameSource, SourceSpec
 finally:
     sys.path.remove(str(APP_DIR))
 
@@ -324,88 +323,6 @@ def test_silent_connection_ends_the_read_so_the_source_reconnects(monkeypatch):
     assert capture.read() == (False, None)
     assert time.monotonic() - started < 5
     capture.release()
-
-
-def judged_frames(*connections, **options):
-    """Read each connection's [(delay, value), ...] and return the frames kept."""
-    connections = list(connections)
-    released = []
-
-    class Capture:
-        def __init__(self, steps):
-            self.steps = iter(steps)
-
-        def read(self):
-            step = next(self.steps, None)
-            if step is None:
-                if not connections:
-                    source._stop.set()
-                return False, None
-            time.sleep(step[0])
-            return True, np.full((4, 4, 3), step[1], np.uint8)
-
-        def release(self):
-            released.append(self)
-
-    def reopen(spec):
-        if not connections:
-            source._stop.set()
-            raise sources.SourceError("no more connections")
-        return Capture(connections.pop(0))
-
-    source = FrameSource(SourceSpec("cam", "rtsp://x/y", "rtsp", fps=10),
-                         capture_factory=reopen, max_read_failures=1,
-                         reconnect_s=0.01, **{"stall_s": 0.3, **options})
-    kept = []
-    source._offer = lambda frame, meta: kept.append(int(frame[0, 0, 0]))
-    source._run()
-    return kept, source, released
-
-
-OLD = 99
-
-
-def test_old_frames_after_a_stall_are_dropped_with_their_connection():
-    """The old connection still holds pictures from before the stall, at any speed."""
-    kept, source, released = judged_frames(
-        [(0, 1), (0.5, OLD)] + [(0.08, OLD)] * 50, [(0, 2), (0, 3)])
-    assert kept == [1, 2, 3]
-    assert len(released) == 2
-
-
-def test_slow_first_frame_skips_twice_the_wait_on_every_connection():
-    """Held-up pictures are never judged, however often the camera is slow."""
-    slow = [(0.9, OLD), (0, OLD), (0.3, OLD), (0.3, OLD)]      # skip until 2.7
-    kept, source, released = judged_frames(
-        slow, slow, slow + [(0.3, 1)] * 5, stall_s=0.8)
-    assert kept and set(kept) == {1}
-    assert len(released) == 3 and source.frames_dropped >= 12
-
-
-def test_time_spent_opening_the_connection_counts_as_waiting(monkeypatch):
-    class Capture:
-        frames = iter([OLD, OLD])
-
-        def read(self):
-            value = next(self.frames, None)
-            return value is not None, np.full((4, 4, 3), value or 0, np.uint8)
-
-        def release(self):
-            source._stop.set()
-
-    def slow_open(spec):
-        time.sleep(0.4)
-        return Capture()
-
-    source = FrameSource(SourceSpec("cam", "rtsp://x/y", "rtsp"), stall_s=0.3,
-                         capture_factory=slow_open, max_read_failures=1)
-    source._run()
-    assert source.frames_captured == 0 and source.frames_dropped == 2
-
-
-def test_prompt_first_frame_is_judged_at_once():
-    kept, source, _ = judged_frames([(0.1, 1), (0, 2)])
-    assert kept == [1, 2] and source.frames_dropped == 0
 
 
 @pytest.mark.parametrize("fps", [0.2, 0.5, 10])

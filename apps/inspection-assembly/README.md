@@ -46,6 +46,21 @@ first button only reports an error.
 **View results** on the app card shows the picture of the latest verdict, with the result and the time it was taken, up to
 twice a second. After 5 seconds without a new verdict it shows "No new picture" and the time of the last one.
 
+## Using an external camera
+
+By default **Frame source** is the camera's own stream. It does not cross a network, and this section does not apply. With
+an external RTSP camera:
+
+- Pictures that arrive more than 2.5 seconds late are not judged, and both coils are 0. If that lasts for about 6 seconds,
+  the app reconnects. On a network that is too slow there may be no verdict at all.
+- 5 seconds is not a hard limit for the age of a picture. With the default settings the worst case is about 7.5 seconds,
+  after an outage when the bandwidth is then just too low.
+- Set the keyframe interval of the camera to 1-2 seconds. After connecting, the first result has to wait for a keyframe.
+- If the camera sends no usable video time, the app cannot check for late pictures, and **View results** shows
+  `delay not checked` in the picture. Outages are still noticed, a slow network is not.
+- If the app keeps reconnecting on a good network and a shorter keyframe interval does not help, turn off **Check for late
+  pictures** under **Configure > Runtime**.
+
 ## Release notes
 
 ### 0.1.7
@@ -54,9 +69,8 @@ twice a second. After 5 seconds without a new verdict it shows "No new picture" 
 - The app reports that it is ready only after the model has run once. Before, it did so with a broken model too.
 - The setting **Status port** can no longer be 0, because the App Center reads the app through it. The port stays closed to
   the network. A value saved before is not taken over; the default is 8129.
-- With an external camera as the frame source, if the first picture takes more than 5 seconds after connecting, the app
-  skips the old pictures that piled up, for twice the time it waited. Both coils are 0 meanwhile. Before, when this
-  happened twice in a row, old pictures could be judged OK.
+- With an external camera as the frame source, the app checks how late its pictures are; see **Using an external
+  camera**. Before, on a slow or unstable network, pictures from more than ten seconds ago could be judged OK.
 - **View results** shows the inspected picture with the result and the time.
 - If a pushed model cannot be used, the details on the app card give the reason and how to recover.
 - The app no longer starts with a network address other than RTSP, such as `http://`, as the frame source. The log gives
@@ -132,6 +146,16 @@ Until you upgrade:
 
 应用卡片上的**查看结果**显示最近一次判定的画面，带结论和拍摄时间，每秒最多更新 2 次。超过 5 秒没有新判定时，显示“没有新画面”和上一张画面的时间。
 
+### 使用外部摄像头
+
+**取帧地址**默认是相机自己的码流，不经过网络，不需要看这一节。改成外部 RTSP 摄像头时：
+
+- 画面晚到超过 2.5 秒就不判定，两个线圈都为 0。持续约 6 秒降不下来会自动重连。网络太慢时，可能一直没有判定。
+- 5 秒不是画面年龄的绝对上限。默认设置下最坏约 7.5 秒，出现在断网恢复后带宽又刚好不够的时候。
+- 请把摄像头的关键帧间隔设为 1–2 秒。连上后要等到下一个关键帧才有第一个结果。
+- 摄像头不提供可用的视频时间时，应用无法检查延迟，**查看结果**的画面上会写 `delay not checked`。断流仍能发现，网络变慢发现不了。
+- 网络正常却反复重连，而且缩短关键帧间隔也没有用时，可以在**配置 → 运行时**关闭**检查画面延迟**。
+
 ### 更新说明
 
 #### 0.1.7
@@ -139,7 +163,7 @@ Until you upgrade:
 - 可以使用从 SenseCraft 桌面应用推送的模型，类别和输入尺寸取自模型。
 - 模型推理成功一次后才报告“就绪”。以前模型损坏时也会先报就绪。
 - 设置项**状态端口**不能再填 0，应用中心要通过它读取应用状态。该端口仍然不对网络开放。以前保存的值不会沿用，默认 8129。
-- 取帧地址是外部摄像头时，如果连接后超过 5 秒才有画面，应用会跳过积压的旧画面，跳过的时间是等待时间的两倍。这段时间两个线圈都为 0。以前连续两次这样时，旧画面可能被判为合格。
+- 取帧地址是外部摄像头时，应用会检查画面晚到多少，见**使用外部摄像头**。以前网络变慢或反复断开时，十几秒前的画面也可能被判为合格。
 - **查看结果**里可以看到检测画面、结论和拍摄时间。
 - 推送的模型不能用时，应用卡片的详情会写明原因和恢复办法。
 - 取帧地址填 `http://` 等非 RTSP 的网络地址时，应用不再启动，日志会写明原因。
