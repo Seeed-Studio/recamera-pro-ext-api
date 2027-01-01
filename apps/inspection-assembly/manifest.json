@@ -445,8 +445,8 @@
             "title": "Check for late pictures",
             "title_zh": "检查画面延迟",
             "default": true,
-            "help": "For external cameras: stop judging when the network delivers pictures too late. The camera's own stream is never checked, because it does not cross a network. Turn this off only if an external camera keeps reconnecting on a good network and a keyframe interval of 1-2 s does not help: its video clock may run slow. Late pictures are then no longer noticed.",
-            "help_zh": "用于外部摄像头：网络让画面晚到太多时停止判定。相机自己的码流不经过网络，始终不检查。只有外部摄像头在网络正常时仍反复重连，而且把关键帧间隔改成 1–2 秒也没有用，才关闭此项：它的视频时钟可能偏慢。关闭后不再能发现画面晚到。"
+            "help": "Stop judging when pictures arrive too late. Turn this off only if the app keeps reconnecting on a good network and a keyframe interval of 1-2 s does not help: the video clock of the camera may run slow. Late pictures are then no longer noticed, and after connecting the first result can take about three times as long.",
+            "help_zh": "画面晚到太多时停止判定。只有网络正常时仍反复重连，而且把关键帧间隔改成 1–2 秒也没有用，才关闭此项：摄像头的视频时钟可能偏慢。关闭后不再能发现画面晚到，连上后的第一个结果也可能要多等约两倍时间。"
           },
           {
             "key": "assembly_file",

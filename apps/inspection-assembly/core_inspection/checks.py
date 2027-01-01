@@ -7,6 +7,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .picture import MAX_ONE_LEVEL, MIN_CONTRAST
+
 STALE_FRAME_S_DEFAULT = 5.0
 STALE_FRAME_S_MAX = 60.0
 
@@ -27,3 +29,16 @@ def reject_url_as_file(stream_id: str, uri: str, kind: str) -> None:
     if kind == "file" and scheme and scheme[1].lower() != "file":
         raise ValueError(f"source {stream_id}: a {scheme[1]}:// address cannot be used as "
                          "a file source. Use an rtsp:// address with kind rtsp")
+
+
+def picture_limits(source: dict[str, Any]) -> tuple[float, float]:
+    """取一路的 `picture_check`：(min_contrast, max_one_level)。"""
+    section = source.get("picture_check") or {}
+    limits = (section.get("min_contrast", MIN_CONTRAST),
+              section.get("max_one_level", MAX_ONE_LEVEL))
+    for name, value, top in zip(("min_contrast", "max_one_level"), limits, (255, 1)):
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not 0 <= value <= top):
+            raise ValueError(f"source {source.get('stream_id')}: picture_check.{name} must "
+                             f"be a number from 0 to {top}; got {value!r}")
+    return float(limits[0]), float(limits[1])

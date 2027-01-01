@@ -200,8 +200,7 @@ class InspectionAssemblyApp(App):
             "uri": url,
             # 通常是 rkipc 的 RTSP 子码流；指向本地文件时（回放验收）按文件采集。
             "kind": kind,
-            # 相机自己的码流不查延迟。
-            "delay_check": bool(self.delay_check) and not rtsp_source.is_local_stream(url),
+            "delay_check": bool(self.delay_check),
             "fps": float(self.max_fps),
             "width": int(rtsp_source.DEFAULT_WIDTH),
             "height": int(rtsp_source.DEFAULT_HEIGHT),

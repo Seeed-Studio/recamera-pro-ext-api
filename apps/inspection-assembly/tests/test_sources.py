@@ -16,6 +16,9 @@ from core_inspection.sources import (DelayMeter, FrameSource, SourceError,
                                      SourceSpec, build_sources)
 
 
+KEYFRAME = float(ord("I"))
+
+
 class FakeCapture:
     """按帧数产帧，读完返回 (False, None)，模拟文件结束。"""
 
@@ -30,8 +33,12 @@ class FakeCapture:
             return False, None
         frame = np.full((self.size[1], self.size[0], 3), self.index % 255,
                         dtype=np.uint8)
+        frame[:, self.size[0] // 2:] = 255       # 有明暗，不然算无效画面
         self.index += 1
         return True, frame
+
+    def get(self, prop):
+        return KEYFRAME if prop == sources.FRAME_TYPE else float("nan")
 
     def release(self):
         self.released = True
@@ -193,6 +200,8 @@ class FlakyLiveCapture:
         self.index += 1
         return True, np.zeros((24, 32, 3), dtype=np.uint8)
 
+    get = FakeCapture.get
+
     def release(self):
         self.released = True
 
@@ -310,7 +319,9 @@ def judged_frames(*connections, stall_s=0.2, open_s=()):
             self.pts = pts[0] if pts else None
             return True, np.full((4, 4, 3), value, dtype=np.uint8)
 
-        def get(self, _prop):
+        def get(self, prop):
+            if prop == sources.FRAME_TYPE:
+                return KEYFRAME
             return float("nan") if self.pts is None else self.pts * 1000.0
 
         def release(self):
@@ -588,8 +599,8 @@ def test_capture_time_is_when_the_frame_was_taken():
             source._stop.set()
             return True, np.zeros((4, 4, 3), np.uint8)
 
-        def get(self, _prop):
-            return 0.0
+        def get(self, prop):
+            return KEYFRAME if prop == sources.FRAME_TYPE else 0.0
 
     now = time.monotonic()
     source._pump(Capture(), now - 1.0)
@@ -650,3 +661,82 @@ def test_rtsp_probe_is_short_unless_the_user_set_options(monkeypatch, preset):
     monkeypatch.setattr(cv2, "VideoCapture", Capture)
     sources.open_capture(SourceSpec("cam", "rtsp://x/y", "rtsp"))
     assert seen == [preset or default]
+
+
+# -- 第一个关键帧之前的画面不判定 -------------------------------------------
+GREY, GOOD = 7, 8
+
+
+def typed_frames(kind, steps, uri="rtsp://x/y"):
+    """喂 (读一帧要多久, 画面, 帧类型)，返回交给下游的画面和 source。"""
+    clock, pending = Clock(), [list(s) for s in steps]
+
+    class Capture:
+        def __init__(self, todo):
+            self.todo, self.type = iter(todo), 0.0
+
+        def read(self):
+            delay, value, frame_type = next(self.todo, (0, None, 0))
+            clock.sleep(delay)
+            if value is None:
+                if not pending:
+                    source._stop.set()
+                return False, None
+            self.type = float(ord(frame_type)) if frame_type else 0.0
+            return True, np.full((4, 4, 3), value, np.uint8)
+
+        def get(self, prop):
+            return self.type if prop == sources.FRAME_TYPE else float("nan")
+
+        def release(self):
+            pass
+
+    source = FrameSource(SourceSpec("cam", uri, kind), lambda _spec: Capture(pending.pop(0)),
+                         max_read_failures=2, stall_s=5.0)
+    kept, source.errors = [], []
+    source._offer = lambda frame, meta: kept.append(int(frame[0, 0, 0]))
+    wait = source._stop.wait
+    source._stop.wait = lambda s: source.errors.append(source.error) or wait(0)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sources, "time", clock)
+        source._run()
+    return kept, source
+
+
+@pytest.mark.parametrize("frame_type", ["P", "B", ""])
+def test_pictures_before_the_first_keyframe_are_not_judged(frame_type):
+    """第一次连上和重连后都一样；取不到帧类型也不能放行。"""
+    connection = [(0.1, GREY, frame_type)] * 30 + [(0.1, GOOD, "I")] + [(0.1, GOOD, "P")] * 5
+    kept, source = typed_frames("rtsp", [connection, connection])
+    assert kept == [GOOD] * 12
+    assert source.frames_dropped == 60
+
+
+@pytest.mark.parametrize("frame_type, hint", [
+    ("P", "sent no keyframe within 30 s. Set its keyframe interval to 1-2 s"),
+    ("", "cannot tell keyframes apart"),
+])
+def test_waiting_for_a_keyframe_has_a_limit_and_says_why(frame_type, hint):
+    kept, source = typed_frames("rtsp", [[(0.1, GREY, frame_type)] * 320, [(0.1, GOOD, "I")]])
+    assert kept == [GOOD]
+    assert source.reconnects == 1 and hint in source.errors[0]
+
+
+def test_usb_cameras_need_no_keyframe():
+    kept, _ = typed_frames("usb", [[(0.1, GOOD, "")] * 3], uri="/dev/video0")
+    assert kept == [GOOD] * 3
+
+
+def test_large_pictures_are_reported(caplog):
+    for size, large in (((1920, 1080), False), ((3840, 2160), True)):
+        source = FrameSource(SourceSpec("cam", "rtsp://x/y", "rtsp"))
+        source._note_size(*size)
+        assert source.stats()["large_picture"] is large
+        assert source.stats()["size"] == list(size)
+    assert "1920x1080 or smaller" in caplog.text
+
+
+def test_udp_is_warned_about(monkeypatch, caplog):
+    monkeypatch.setenv(sources.FFMPEG_OPTIONS[0], "rtsp_transport;udp")
+    build_sources({"sources": [{"stream_id": "a", "uri": "rtsp://x/y"}]})
+    assert "use TCP" in caplog.text

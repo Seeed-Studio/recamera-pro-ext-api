@@ -35,14 +35,17 @@ def _ensure_repo_on_path() -> Path:
 
 REPO_ROOT = _ensure_repo_on_path()
 
-from core_inspection.assembly import AssemblyConfig, compare  # noqa: E402
+from core_inspection.assembly import (AssemblyConfig, AssemblyResult,  # noqa: E402
+                                      compare)
 from core_inspection.config import load_config, section_for  # noqa: E402
-from core_inspection.dimension import DimensionConfig, inspect  # noqa: E402
+from core_inspection.dimension import (DimensionConfig, DimensionResult,  # noqa: E402
+                                       inspect)
 from core_inspection.event import build_event  # noqa: E402
 from core_inspection.modbus_server import ModbusService  # noqa: E402
 from core_inspection.overlay import draw, encode_jpeg  # noqa: E402
+from core_inspection.picture import unusable  # noqa: E402
 from core_inspection.publisher import PayloadRejected, build_publisher  # noqa: E402
-from core_inspection.rules import Rules, VerdictEngine  # noqa: E402
+from core_inspection.rules import Rules, Verdict, VerdictEngine  # noqa: E402
 from core_inspection.sources import build_sources  # noqa: E402
 from core_inspection.types import InferenceResult  # noqa: E402
 from core_inspection.vlm_client import (ExplainJob, VlmConfig,  # noqa: E402
@@ -138,6 +141,8 @@ class InspectionApp:
                                  if config["web"].get("enabled", True) else 0.0)
         self._last_preview = 0.0
         self.stale_frames_dropped = 0
+        self.unusable_frames = 0
+        self.picture_problem = ""        # 最近一帧画面无效的原因
         self._last_verdict_mono: float | None = None
         self._stop = False
 
@@ -150,20 +155,22 @@ class InspectionApp:
         stale = (self._last_verdict_mono is not None
                  and time.monotonic() - self._last_verdict_mono
                  > self.modbus.stale_frame_s)
+        inferred = self.frames_processed - self.unusable_frames   # 无效画面没有推理
         health = {
-            "status": ("degraded" if stale
+            "status": ("degraded" if stale or self.picture_problem
                        else "ok" if self.frames_processed else "starting"),
             "device": self.device_name,
             "uptime_s": round(uptime, 2),
             "frames_processed": self.frames_processed,
             "stale_frames_dropped": self.stale_frames_dropped,
+            "unusable_frames": self.unusable_frames,
+            "picture_problem": self.picture_problem,
             "ng_frames": self.ng_frames,
             "missing_frames": self.missing_frames,
             "dimension_failure_frames": self.dimension_failure_frames,
             "fps": round(self.frames_processed / uptime, 3) if uptime > 0 else 0.0,
-            "inference_ms_avg": round(
-                self.inference_ms_total / self.frames_processed, 3)
-            if self.frames_processed else 0.0,
+            "inference_ms_avg": (round(self.inference_ms_total / inferred, 3)
+                                 if inferred else 0.0),
             "capture_to_coil_ms_p50": (round(latency[len(latency) // 2], 3)
                                        if latency else None),
             "model": self.model_info,
@@ -218,11 +225,17 @@ class InspectionApp:
         if item is None:
             return False
         frame, meta = item
-        detections = self.detector.detect(frame)
-        inference_ms = float(getattr(self.detector, "last_inference_ms", 0.0))
-        # 两个模块都跑在 CPU 上，不进推理路径；关掉时各自返回 enabled=False。
-        assembly = compare(detections, self.assembly_configs[meta.stream_id])
-        dimension = inspect(frame, self.dimension_configs[meta.stream_id])
+        # 无效画面上找不到缺陷不等于合格：不推理，直接给「没有结果」。
+        bad = unusable(frame)
+        if bad:
+            detections, inference_ms = [], 0.0
+            assembly, dimension = AssemblyResult(), DimensionResult()
+        else:
+            detections = self.detector.detect(frame)
+            inference_ms = float(getattr(self.detector, "last_inference_ms", 0.0))
+            # 两个模块都跑在 CPU 上，不进推理路径；关掉时各自返回 enabled=False。
+            assembly = compare(detections, self.assembly_configs[meta.stream_id])
+            dimension = inspect(frame, self.dimension_configs[meta.stream_id])
         if self._stop:
             return True               # 已要求停止，不再写出新的判定
         age_s = (time.monotonic_ns() - meta.capture_ns) / 1e9
@@ -231,8 +244,15 @@ class InspectionApp:
             LOGGER.warning("verdict on %s frame %s dropped: frame is %.1fs old",
                            meta.stream_id, meta.frame_id, age_s)
             return True
-        verdict = self.engines[meta.stream_id].evaluate(detections, assembly,
-                                                        dimension)
+        if bad:
+            verdict = Verdict("PENDING", bad, (), pending_reason="picture_unusable")
+            self.unusable_frames += 1
+            if not self.picture_problem:
+                LOGGER.warning("%s: %s; no result is given", meta.stream_id, bad)
+        else:
+            verdict = self.engines[meta.stream_id].evaluate(detections, assembly,
+                                                            dimension)
+        self.picture_problem = bad
 
         # 契约要求先落寄存器再翻线圈；ModbusStore.apply 在同一把锁里做完。
         self._last_verdict_mono = meta.capture_ns / 1e9

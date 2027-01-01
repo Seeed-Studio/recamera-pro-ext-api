@@ -20,7 +20,6 @@ from urllib.parse import parse_qs
 
 from core_inspection.app import InspectionApp
 from core_inspection.overlay import draw, encode_jpeg
-from rtsp_source import is_local_stream
 
 PLACEHOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "no_new_picture.png")
@@ -117,9 +116,9 @@ class PreviewingInspectionApp(InspectionApp):
         self.web.raw_routes["/app-center/workflow-preview"] = self.result_preview.respond
 
     def _delay_note(self) -> str:
-        """外部摄像头查不了延迟时，在画面上说明。相机自己的码流不需要查。"""
+        """查不了延迟时，在画面上说明。"""
         for source in self.sources:
-            if (source.spec.kind == "rtsp" and not is_local_stream(source.spec.uri)
+            if (source.spec.kind == "rtsp"
                     and source.stats()["delay_check"] in ("off", "unavailable")):
                 return " | delay not checked"
         return ""

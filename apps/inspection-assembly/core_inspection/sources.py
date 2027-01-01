@@ -8,6 +8,7 @@ spec §5「单线程独占采集」：`cv2.VideoCapture` 只在它自己的线�
 """
 from __future__ import annotations
 
+import logging
 import math
 import os
 import queue
@@ -22,7 +23,10 @@ import numpy as np
 
 from .checks import reject_url_as_file, stale_frame_s
 from .config import infer_kind
+from .picture import LARGE_PIXELS, KeyframeGate
 from .types import FrameMeta
+
+LOGGER = logging.getLogger(__name__)
 
 LIVE_KINDS = ("rtsp", "usb")
 
@@ -103,11 +107,20 @@ class SourceError(RuntimeError):
     """采集源打开失败或读取连续失败。"""
 
 
+POS_MSEC, FRAME_TYPE = 0, 69      # cv2.CAP_PROP_POS_MSEC / CAP_PROP_FRAME_TYPE
+
+
+def frame_property(capture, number: int) -> float | None:
+    """刚读出的这一帧的 OpenCV 属性；拿不到返回 None。"""
+    get = getattr(capture, "get", None)
+    value = float(get(number)) if get is not None else math.nan
+    return value if math.isfinite(value) else None
+
+
 def frame_time_s(capture) -> float | None:
     """刚读出的这一帧在视频流里的时间（秒）；拿不到返回 None。"""
-    get = getattr(capture, "get", None)
-    value = float(get(0)) / 1000.0 if get is not None else math.nan   # CAP_PROP_POS_MSEC
-    return value if math.isfinite(value) else None
+    value = frame_property(capture, POS_MSEC)
+    return None if value is None else value / 1000.0
 
 
 class DelayMeter:
@@ -212,6 +225,8 @@ class FrameSource:
         # 刚连上时延迟是高估的，要给它时间确认，不能马上重连。
         self._max_behind_s = max(self._stall_s, 3 * DelayMeter.SETTLE_S)
         self._meter: DelayMeter | None = None
+        self.size: tuple[int, int] | None = None      # 画面宽高
+        self.large_picture = False
         self._queue: queue.Queue = queue.Queue(maxsize=1 if spec.is_live else 2)
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -294,6 +309,8 @@ class FrameSource:
         last_arrival: float | None = None        # 只在本次连接内比较
         behind_since: float | None = None
         skip_until = 0.0
+        # USB 摄像头给的每一帧都是完整画面，没有关键帧的问题。
+        gate = KeyframeGate(opened_at) if self.spec.kind == "rtsp" else None
         self._meter = None
         if self.spec.kind == "rtsp" and self.spec.delay_check and \
                 self.spec.uri.lower().startswith(("rtsp://", "rtsps://")):
@@ -344,6 +361,14 @@ class FrameSource:
                 if self._meter is not None:
                     had_timestamps = bool(self._meter.usable)
                     delay = self._meter.update(now, frame_time_s(capture))
+                if gate is not None and not gate.admit(
+                        now, frame_property(capture, FRAME_TYPE)):
+                    # 第一个关键帧之前的画面可能是灰屏，解码器不会报错。
+                    self.frames_dropped += 1
+                    self.error = f"{self.spec.stream_id}: {gate.message}"
+                    if gate.expired:
+                        return "behind"
+                    continue
                 if delay is None:
                     if had_timestamps and behind_since is not None:
                         # 已知画面晚到，时间戳却停了：不能关掉检查就放行。
@@ -374,6 +399,7 @@ class FrameSource:
             self.error = None
             self.last_frame_mono = now   # 先于 state，health() 依赖这个顺序
             self.state = "ok"
+            self._note_size(int(frame.shape[1]), int(frame.shape[0]))
             meta = FrameMeta(
                 stream_id=self.spec.stream_id,
                 frame_id=self._frame_id,
@@ -392,6 +418,16 @@ class FrameSource:
                 else:
                     next_deadline = time.monotonic()
         return "stopped" if self._stop.is_set() else "eof"
+
+    def _note_size(self, width: int, height: int) -> None:
+        if self.size == (width, height):
+            return
+        self.size = (width, height)
+        self.large_picture = width * height > LARGE_PIXELS
+        if self.large_picture:
+            LOGGER.warning("%s: the picture is %dx%d. Decoding it can be too slow for this "
+                           "device; use a stream of 1920x1080 or smaller",
+                           self.spec.stream_id, width, height)
 
     def _offer(self, frame: np.ndarray, meta: FrameMeta) -> None:
         """实时源丢旧帧，文件源等下游。"""
@@ -449,6 +485,8 @@ class FrameSource:
             "finished": self.finished,
             "error": error,
             "delay_check": self._delay_check(),
+            "size": list(self.size) if self.size else None,
+            "large_picture": self.large_picture,
         }
 
     def _delay_check(self) -> str:
@@ -465,6 +503,9 @@ def build_sources(config: dict[str, Any], capture_factory=open_capture
                   ) -> list[FrameSource]:
     """按 config 的 `sources[]` 建全部源，不 start。"""
     stale_s = stale_frame_s(config.get("modbus", {}))
+    if "rtsp_transport;udp" in os.environ.get(FFMPEG_OPTIONS[0], ""):
+        LOGGER.warning("RTSP over UDP loses packets without any error, and a damaged picture "
+                       "can read OK. Do not release parts on the OK signal; use TCP")
     return [FrameSource(SourceSpec.from_config(entry), capture_factory,
                         stall_s=stale_s)
             for entry in config["sources"]]

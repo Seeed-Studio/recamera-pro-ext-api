@@ -161,7 +161,7 @@ def test_inspection_app_starts_with_modbus_enabled(monkeypatch, fail_start):
             if self.consumed:
                 return False, None
             self.consumed = True
-            return True, np.zeros((32, 32, 3), dtype=np.uint8)
+            return True, np.eye(32, dtype=np.uint8)[..., None].repeat(3, 2) * 255
 
         def release(self):
             self.released = True

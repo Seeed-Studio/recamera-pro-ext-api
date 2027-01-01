@@ -279,7 +279,8 @@ def validate_event(payload: object) -> list[str]:
          and not isinstance(payload["inference_time_ms"], bool)
          and payload["inference_time_ms"] >= 0,
          "inference_time_ms must be a non-negative number")
-    _err(errors, payload["verdict"] in ("OK", "NG"), "verdict must be OK or NG")
+    _err(errors, payload["verdict"] in ("OK", "NG", "PENDING"),
+         "verdict must be OK, NG or PENDING")
     _err(errors, payload["coordinate_space"] == "normalized_center_wh",
          "coordinate_space must be normalized_center_wh")
     _err(errors, isinstance(payload["version"], str) and payload["version"],

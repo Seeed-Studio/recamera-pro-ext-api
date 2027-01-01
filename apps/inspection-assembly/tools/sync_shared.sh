@@ -9,6 +9,7 @@ commit=$(git -C "$repo" rev-parse "${2:-HEAD}")
 # assembly 仓库里的路径:这里的路径
 files="
 core-py/core_inspection/checks.py:core_inspection/checks.py
+core-py/core_inspection/picture.py:core_inspection/picture.py
 core-py/core_inspection/sources.py:core_inspection/sources.py
 core-py/core_inspection/types.py:core_inspection/types.py
 tests/test_sources.py:tests/test_sources.py

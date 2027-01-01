@@ -52,12 +52,19 @@ reason.
 After every start and reconnect, judging begins with the first keyframe of the video. Until then there is no result and
 both coils are 0. This applies to the camera's own stream and to external cameras. If no keyframe arrives within 30
 seconds, **View results** and the log say so, and the app connects again. Cameras that never send keyframes (intra refresh
-only) cannot be used.
+only) cannot be used. The camera's own stream has a keyframe every 10 seconds, so the first result takes up to about that
+long.
+
+### Unusable pictures
+
+If the picture is black, white or grey, or the lens is covered, there is no result: both coils go to 0 at once, MQTT sends
+`PENDING` with `pending_reason`, and **View results** shows `NO RESULT`. The limit is almost no contrast, or more than 97%
+of the picture at one brightness. A board that is almost blank can also fall under it. Blurred, badly aimed or partly
+garbled pictures are not recognized and can still be judged OK.
 
 ## Using an external camera
 
-By default **Frame source** is the camera's own stream. It does not cross a network, and this section does not apply. With
-an external RTSP camera:
+By default **Frame source** is the camera's own stream, and no setting is needed. With an external RTSP camera:
 
 - Pictures that arrive more than 2.5 seconds late are not judged, and both coils are 0. If that lasts for about 6 seconds,
   the app reconnects. On a network that is too slow there may be no verdict at all.
@@ -77,10 +84,11 @@ an external RTSP camera:
 - The app reports that it is ready only after the model has run once. Before, it did so with a broken model too.
 - The setting **Status port** can no longer be 0, because the App Center reads the app through it. The port stays closed to
   the network. A value saved before is not taken over; the default is 8129.
-- With an external camera as the frame source, the app checks how late its pictures are; see **Using an external
-  camera**. Before, on a slow or unstable network, pictures from more than ten seconds ago could be judged OK.
+- The app checks how late the pictures are; see **Using an external camera**. Before, on a slow or unstable network, pictures from more than ten seconds ago could be judged OK.
 - Judging begins with the first keyframe, for the camera's own stream too. Before, with H.265, grey or garbled pictures
   right after connecting could be judged OK.
+- Black, white, grey or covered pictures give no result. Before, they were judged OK. MQTT messages can now have the
+  verdict `PENDING` (version 2.1.0). Treat it as not inspected.
 - The camera's own stream no longer repeats pictures to reach **Inference rate limit (fps)**. If it sends 6 pictures per second,
   there are 6 verdicts per second, and a number of consecutive frames counts real pictures.
 - **View results** shows the inspected picture with the result and the time.
@@ -160,11 +168,15 @@ Until you upgrade:
 
 ### 等待关键帧
 
-每次启动和重连后，都从视频的第一个关键帧开始判定。在此之前没有结果，两个线圈都为 0。相机自己的码流和外部摄像头都是这样。30 秒等不到关键帧时，**查看结果**和日志会写明，应用随后重新连接。从不发送关键帧的摄像头（只用逐行刷新）不能使用。
+每次启动和重连后，都从视频的第一个关键帧开始判定。在此之前没有结果，两个线圈都为 0。相机自己的码流和外部摄像头都是这样。30 秒等不到关键帧时，**查看结果**和日志会写明，应用随后重新连接。从不发送关键帧的摄像头（只用逐行刷新）不能使用。相机自己的码流每 10 秒一个关键帧，所以第一个结果最慢约需 10 秒。
+
+### 无效画面
+
+画面全黑、全白、全灰或镜头被挡住时，没有结果：两个线圈立即变为 0，MQTT 发送 `PENDING` 和 `pending_reason`，**查看结果**显示 `NO RESULT`。判断标准是几乎没有明暗变化，或 97% 以上的画面是同一个亮度。近乎空白的板子也可能被算进去。模糊、没对准或局部花屏的画面识别不了，仍可能判为合格。
 
 ### 使用外部摄像头
 
-**取帧地址**默认是相机自己的码流，不经过网络，不需要看这一节。改成外部 RTSP 摄像头时：
+**取帧地址**默认是相机自己的码流，不需要设置。改成外部 RTSP 摄像头时：
 
 - 画面晚到超过 2.5 秒就不判定，两个线圈都为 0。持续约 6 秒降不下来会自动重连。网络太慢时，可能一直没有判定。
 - 5 秒不是画面年龄的绝对上限。默认设置下最坏约 7.5 秒，出现在断网恢复后带宽又刚好不够的时候。
@@ -179,8 +191,9 @@ Until you upgrade:
 - 可以使用从 SenseCraft 桌面应用推送的模型，类别和输入尺寸取自模型。
 - 模型推理成功一次后才报告“就绪”。以前模型损坏时也会先报就绪。
 - 设置项**状态端口**不能再填 0，应用中心要通过它读取应用状态。该端口仍然不对网络开放。以前保存的值不会沿用，默认 8129。
-- 取帧地址是外部摄像头时，应用会检查画面晚到多少，见**使用外部摄像头**。以前网络变慢或反复断开时，十几秒前的画面也可能被判为合格。
+- 应用会检查画面晚到多少，见**使用外部摄像头**。以前网络变慢或反复断开时，十几秒前的画面也可能被判为合格。
 - 从第一个关键帧开始判定，相机自己的码流也一样。以前用 H.265 时，刚连上的灰屏或花屏画面可能被判为合格。
+- 全黑、全白、全灰或被挡住的画面不再判为合格，而是没有结果。MQTT 消息的结论可能是 `PENDING`（版本 2.1.0），请按没有检验处理。
 - 相机自己的码流不再为了凑够**推理限速**而重复画面。码流每秒 6 帧，就每秒判定 6 次，连续帧数也按真实画面计算。
 - **查看结果**里可以看到检测画面、结论和拍摄时间。
 - 推送的模型不能用时，应用卡片的详情会写明原因和恢复办法。

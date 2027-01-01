@@ -13,6 +13,7 @@ sys.path.insert(0, str(APP_DIR))
 try:
     import result_preview
     from core_inspection.config import apply_defaults
+    from core_inspection.overlay import PENDING_COLOR
     from core_inspection.rules import Verdict
 finally:
     sys.path.remove(str(APP_DIR))
@@ -135,7 +136,7 @@ def test_runtime_hands_over_each_verdict_without_encoding():
         "classes": ["spur"], "modbus": {"enabled": False}}), detector=Detector())
     source = app.sources[0]
     taken = time.monotonic_ns()
-    source._queue.put((np.zeros((32, 32, 3), np.uint8),
+    source._queue.put((np.eye(32, dtype=np.uint8)[..., None].repeat(3, 2) * 255,
                        type("Meta", (), {"stream_id": "cam", "frame_id": 1, "width": 32,
                                          "height": 32, "capture_ns": taken})()))
     assert app.process_once(source)
@@ -146,10 +147,19 @@ def test_runtime_hands_over_each_verdict_without_encoding():
     assert app.preview._jpeg is None and app.result_preview._jpeg == b""
 
 
+def test_unusable_picture_is_shown_without_a_result(preview):
+    offer(preview, Verdict("PENDING", "picture unusable", (), pending_reason="picture_unusable"))
+    _, _, jpeg = get(preview)
+    image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    border = image[240, 1].astype(int)      # green for OK, red for NG
+    assert not is_placeholder(jpeg)
+    assert np.abs(border - PENDING_COLOR).max() < 30
+
+
 @pytest.mark.parametrize("uri, delay_check, noted", [
     ("rtsp://cam/1", False, True),
     ("rtsp://cam/1", True, False),
-    ("rtsp://127.0.0.1:5554/live/1", False, False),     # nothing to check
+    ("rtsp://127.0.0.1:5554/live/1", False, True),
 ])
 def test_picture_and_health_say_when_delay_is_not_checked(uri, delay_check, noted):
     class Detector:

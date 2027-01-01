@@ -30,6 +30,7 @@ finally:
 OK = Verdict("OK", "", ())
 STALE_S = 0.4
 HR_VALID = 12
+PICTURE = np.eye(32, dtype=np.uint8)[..., None].repeat(3, 2) * 255
 
 
 def connect(service):
@@ -115,6 +116,7 @@ class Camera:
         self.stalled = threading.Event()
         self.lost = threading.Event()
         self.opened = 0
+        self.picture = PICTURE
 
     def factory(self, spec):
         if self.lost.is_set():
@@ -128,7 +130,10 @@ class Camera:
             time.sleep(0.01)
         if self.lost.is_set():
             return False, None
-        return True, np.zeros((32, 32, 3), np.uint8)
+        return True, self.picture
+
+    def get(self, prop):
+        return float(ord("I")) if prop == sources.FRAME_TYPE else float("nan")
 
     def release(self):
         pass
@@ -200,6 +205,30 @@ def test_stalled_stream_clears_and_recovers(running):
     wait_for(lambda: coils(client) == [0, 0])
     assert app.health()["status"] == "degraded"
     camera.stalled.clear()
+    wait_for(lambda: coils(client) == [0, 1])
+    assert app.health()["status"] == "ok"
+
+
+@pytest.mark.parametrize("level", [0, 128, 255])
+def test_unusable_picture_is_no_result_and_not_sent_to_the_model(running, monkeypatch, level):
+    app, camera, detector, client, thread, _ = running
+    sent = []
+    app.model_info["onnx_sha256"] = "ab" * 32        # the payload is checked
+    failures = app.publish_failures
+    monkeypatch.setattr(app.publisher, "_deliver", lambda topic, body: sent.append(json.loads(body)))
+    monkeypatch.setattr(app.modbus, "stale_frame_s", 60.0)      # does not wait for this
+    camera.picture = np.full((32, 32, 3), level, np.uint8)
+    wait_for(lambda: coils(client) == [0, 0] and valid(client) == 0)
+    wait_for(lambda: sent and sent[-1]["verdict"] == "PENDING")
+    assert sent[-1]["pending_reason"] == "picture_unusable"
+    detector.failing = True             # would end the app if it were asked
+    done = app.unusable_frames
+    wait_for(lambda: app.unusable_frames > done + 3)
+    assert thread.is_alive() and coils(client) == [0, 0] and app.publish_failures <= failures + 1
+    health = app.health()
+    assert health["status"] == "degraded" and "unusable" in health["picture_problem"]
+    detector.failing = False
+    camera.picture = PICTURE
     wait_for(lambda: coils(client) == [0, 1])
     assert app.health()["status"] == "ok"
 

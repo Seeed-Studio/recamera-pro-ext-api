@@ -13,7 +13,7 @@ from .rules import Verdict
 from .types import InferenceResult
 
 EVENT_TYPE = "assembly_inspection_result"
-EVENT_VERSION = "2.0.0"
+EVENT_VERSION = "2.1.0"
 COORDINATE_SPACE = "normalized_center_wh"
 
 
@@ -43,6 +43,8 @@ def build_event(result: InferenceResult, verdict: Verdict, model: dict,
                        for slot, det in enumerate(detections)],
         "model": dict(model),
     }
+    if verdict.pending_reason:
+        payload["pending_reason"] = verdict.pending_reason
     payload["assembly"] = (assembly or AssemblyResult()).to_json()
     payload["dimension"] = (dimension or DimensionResult()).to_json()
     if device:

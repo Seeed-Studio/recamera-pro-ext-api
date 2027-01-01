@@ -246,6 +246,10 @@ class ModbusService:
         with self._verdict_lock:
             if not self._accepting:
                 return None
+            if verdict.verdict == "PENDING":       # 没有结果：立即清零，不等过期
+                self._verdict_mono = None
+                self.store.clear_verdict()
+                return None
             # 先记时刻再写：写到一半失败时，过期检查仍会清零。
             self._verdict_mono = (time.monotonic() if captured_mono is None
                                   else captured_mono)

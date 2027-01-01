@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # 清单写死在这里：从 SHARED.lock 里删掉一行，不能让那个文件逃过检查。
 SHARED = {
     "core_inspection/checks.py",
+    "core_inspection/picture.py",
     "core_inspection/sources.py",
     "core_inspection/types.py",
     "tests/test_sources.py",

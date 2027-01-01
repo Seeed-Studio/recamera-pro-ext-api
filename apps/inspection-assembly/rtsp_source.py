@@ -28,7 +28,8 @@ from urllib.parse import urlsplit
 
 import numpy as np
 
-from core_inspection.sources import SourceError, open_capture, redact_uri
+from core_inspection.picture import KEYFRAME_WAIT_S
+from core_inspection.sources import FRAME_TYPE, POS_MSEC, SourceError, open_capture, redact_uri
 
 LOG = logging.getLogger("inspection-assembly.rtsp")
 
@@ -38,11 +39,9 @@ DEFAULT_SUB_STREAM = "rtsp://127.0.0.1:5554/live/1"
 DEFAULT_WIDTH = 640
 DEFAULT_HEIGHT = 480
 
-#: 打开外部摄像头时的参数。探测 1 秒，不用默认的 5 秒，理由见
-#: `core_inspection.sources.FFMPEG_OPTIONS`。不用按帧并行解码：它每多一个线程就压住
-#: 一帧，4 帧/秒的摄像头会因此晚 1 秒以上，从时间戳上看不出来。
+#: 外部摄像头探测 1 秒，不用默认的 5 秒，理由见 `core_inspection.sources.FFMPEG_OPTIONS`。
 #: 相机自己的码流保持默认：它的关键帧间隔是 10 秒，探测太短可能等不到解码参数。
-EXTERNAL_INPUT = ["-analyzeduration", "1000000", "-thread_type", "slice"]
+EXTERNAL_INPUT = ["-analyzeduration", "1000000"]
 #: H.264 解码器在关键帧之前什么都不交出来，所以分不清是没有视频还是没有关键帧。
 NO_KEYFRAME = ("no keyframe in %g s, so there is no result. Set the keyframe interval of the "
                "camera to 1-2 s. A camera that never sends keyframes cannot be used. If its "
@@ -50,7 +49,6 @@ NO_KEYFRAME = ("no keyframe in %g s, so there is no result. Set the keyframe int
 
 
 def is_local_stream(url: str) -> bool:
-    """相机自己的码流不经过网络，没有延迟可查。"""
     return urlsplit(url.strip()).hostname in ("127.0.0.1", "localhost", "::1")
 
 
@@ -60,6 +58,9 @@ def filters(fps: float, scale: str, writer: int) -> str:
     连上时多半在两个关键帧之间。H.265 解码器这时缺参考帧，照样交出灰屏或花屏，不报错；
     模型在上面找不到缺陷，就会判成合格。所以第一个关键帧之前的画面一张都不放出去，等
     不到也不放。每次重连都是新的 ffmpeg，同样从头等起。
+
+    用 `key`，不用共用的 `FFMPEG_FROM_KEYFRAME`：那条看的是 I 帧。H.265 的 I 帧不一定是
+    关键帧，它之后的画面仍可能引用更早、没有收到的画面，还是花屏。
 
     限速用 `select` 只丢帧。`fps` 滤镜会给低帧率的码流补重复画面，还要等下一帧到了才
     放出这一帧。
@@ -84,7 +85,7 @@ class FfmpegCapture:
     def __init__(self, url: str = DEFAULT_SUB_STREAM,
                  width: int = DEFAULT_WIDTH, height: int = DEFAULT_HEIGHT,
                  transport: str = "tcp", fps: float = 0.0,
-                 read_timeout_s: float = 30.0) -> None:
+                 read_timeout_s: float = KEYFRAME_WAIT_S) -> None:
         self.url = url
         self.width = int(width)
         self.height = int(height)
@@ -105,6 +106,9 @@ class FfmpegCapture:
             "ffmpeg", "-loglevel", "error",
             "-rtsp_transport", transport,
             *([] if is_local_stream(url) else EXTERNAL_INPUT),
+            # 不用按帧并行解码：它每多一个线程就压住一帧，4 帧/秒的摄像头会因此晚 1 秒
+            # 以上，从时间戳上看不出来。
+            "-thread_type", "slice",
             "-i", url,
             "-an",
             "-vf", filters(self.fps, scale, writer), "-vsync", "passthrough",
@@ -182,8 +186,12 @@ class FfmpegCapture:
         self._frames += 1
 
     def get(self, prop: int) -> float:
-        """只支持 `CAP_PROP_POS_MSEC`（0）；没有时间戳时是 NaN。"""
-        return self._frame_ms if prop == 0 else 0.0
+        """`FrameSource` 要用的两个属性。没有时间戳时，时间是 NaN。
+
+        第一个关键帧之前的画面 ffmpeg 都不放出来，所以帧类型总是报 I，
+        `KeyframeGate` 直接放行。
+        """
+        return {POS_MSEC: self._frame_ms, FRAME_TYPE: float(ord("I"))}.get(prop, 0.0)
 
     def release(self) -> None:
         if self._times is not None:

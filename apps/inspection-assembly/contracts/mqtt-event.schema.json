@@ -43,8 +43,16 @@
     "verdict": {
       "enum": [
         "OK",
-        "NG"
-      ]
+        "NG",
+        "PENDING"
+      ],
+      "description": "PENDING means no result: treat the part as not inspected. pending_reason says why."
+    },
+    "pending_reason": {
+      "enum": [
+        "picture_unusable"
+      ],
+      "description": "Only with PENDING. picture_unusable: the picture is blank, black, covered or nearly uniform."
     },
     "verdict_reason": {
       "type": "string"
