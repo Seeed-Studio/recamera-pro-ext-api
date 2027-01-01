@@ -137,3 +137,16 @@ def test_executable_bit_changes_are_packaged(sample):
     repo, app, base = sample
     git(repo, "update-index", "--chmod=+x", "apps/cvsprout-link/app.py")
     assert check_versions(repo, base, git(repo, "write-tree"))
+
+
+def test_a_change_of_the_shared_app_needs_a_bump_of_both(sample):
+    repo, app, _ = sample
+    other = repo / "apps/second-app"
+    manifest(other, app_id="other")
+    value = json.loads((other / "manifest.json").read_text())
+    value["x-shares-app"] = app.name
+    (other / "manifest.json").write_text(json.dumps(value))
+    base = tree(repo)
+    (app / "app.py").write_text("# changed\n")
+    errors = check_versions(repo, base, tree(repo))
+    assert sorted(e.split(":")[0] for e in errors) == ["cvsprout-capture", "other"]

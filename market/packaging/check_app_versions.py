@@ -68,7 +68,8 @@ def _included(path, exclude):
 
 def _apps(repo, revision, *, worktree=False):
     apps = {}
-    for folder, files in _tree(repo, revision, worktree=worktree).items():
+    tree = _tree(repo, revision, worktree=worktree)
+    for folder, files in tree.items():
         if "manifest.json" not in files:
             continue
         path = f"apps/{folder}/manifest.json"
@@ -81,7 +82,9 @@ def _apps(repo, revision, *, worktree=False):
         if not isinstance(app_id, str) or not app_id or app_id in apps:
             raise ValueError(f"{path}: missing or duplicate app id {app_id!r}")
         exclude = (manifest.get("package") or {}).get("exclude") or ()
-        payload = {name: record for name, record in files.items() if _included(name, exclude)}
+        # A change of the shared app changes this package too.
+        everything = {**tree.get(build.shared_app(manifest), {}), **files}
+        payload = {name: record for name, record in everything.items() if _included(name, exclude)}
         apps[app_id] = (manifest, payload)
     return apps
 

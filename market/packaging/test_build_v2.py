@@ -277,3 +277,24 @@ def test_builder_refuses_embedded_trust_key_material(tmp_path):
     with pytest.raises(SystemExit, match="must not contain signing keys"):
         build_mod.build(source, str(output))
     assert not output.exists()
+
+
+def test_shared_app_files_are_packed_and_own_files_win(tmp_path):
+    make_source(str(tmp_path / "shared"), manifest_v2(), {
+        "code.py": b"shared", "README.md": b"shared", "models/big.rknn": b"model"})
+    value = manifest_v2(id="second", package={"exclude": ["models"]})
+    value["x-shares-app"] = "shared"
+    source = make_source(str(tmp_path / "second"), value, {"README.md": b"own"})
+    _, contents = tar_payload(build_mod.build(source, str(tmp_path / "dist")))
+    assert contents["code.py"] == b"shared" and contents["README.md"] == b"own"
+    assert json.loads(contents["manifest.json"])["id"] == "second"
+    assert "models/big.rknn" not in contents
+
+
+@pytest.mark.parametrize("name", ["missing", "../shared", "second", 3])
+def test_shared_app_must_be_another_app(tmp_path, name):
+    value = manifest_v2(id="second")
+    value["x-shares-app"] = name
+    source = make_source(str(tmp_path / "second"), value, {})
+    with pytest.raises(SystemExit, match="x-shares-app"):
+        build_mod.build(source, str(tmp_path / "dist"))
