@@ -373,16 +373,38 @@ def test_old_frames_after_a_stall_are_dropped_with_their_connection():
     assert len(released) == 2
 
 
-def test_stall_before_the_first_frame_also_drops_the_connection():
-    kept, _, _ = judged_frames([(0.5, OLD), (0, OLD)], [(0, 1), (0, 2)])
+def test_slow_first_frame_skips_twice_the_wait_on_every_connection():
+    """Held-up pictures are never judged, however often the camera is slow."""
+    slow = [(0.4, OLD), (0, OLD), (0.25, OLD), (0.25, OLD), (0.1, OLD)]
+    kept, source, released = judged_frames(slow, slow, slow + [(0.25, 1), (0, 2)])
     assert kept == [1, 2]
+    assert len(released) == 3 and source.frames_dropped == 15
 
 
-def test_camera_with_a_slow_first_frame_still_connects():
-    """A late first frame is accepted only right after one that was dropped."""
-    kept, _, _ = judged_frames([(0.5, OLD)], [(0.5, 1), (0, 2), (0.5, OLD)],
-                               [(0.5, OLD)], [(0.5, 3), (0, 4)])
-    assert kept == [1, 2, 3, 4]
+def test_time_spent_opening_the_connection_counts_as_waiting(monkeypatch):
+    class Capture:
+        frames = iter([OLD, OLD])
+
+        def read(self):
+            value = next(self.frames, None)
+            return value is not None, np.full((4, 4, 3), value or 0, np.uint8)
+
+        def release(self):
+            source._stop.set()
+
+    def slow_open(spec):
+        time.sleep(0.4)
+        return Capture()
+
+    source = FrameSource(SourceSpec("cam", "rtsp://x/y", "rtsp"), stall_s=0.3,
+                         capture_factory=slow_open, max_read_failures=1)
+    source._run()
+    assert source.frames_captured == 0 and source.frames_dropped == 2
+
+
+def test_prompt_first_frame_is_judged_at_once():
+    kept, source, _ = judged_frames([(0.1, 1), (0, 2)])
+    assert kept == [1, 2] and source.frames_dropped == 0
 
 
 @pytest.mark.parametrize("fps", [0.2, 0.5, 10])

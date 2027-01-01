@@ -97,7 +97,6 @@ class FrameSource:
         self._max_read_failures = max_read_failures
         self._reconnect_s = float(reconnect_s)
         self._stall_s = float(stall_s)
-        self._late_first_frame = False    # 上一次连接因第一帧迟到被丢弃
         self._queue: queue.Queue = queue.Queue(maxsize=1 if spec.is_live else 2)
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -130,8 +129,10 @@ class FrameSource:
     def _run(self) -> None:
         """文件源放完即止；实时源断开后一直重连，应用和 Modbus 服务保持在线。"""
         while not self._stop.is_set():
+            # 打开连接期间网络卡住同样会积压旧画面，所以从打开之前开始计时。
+            opened_at = time.monotonic()
             try:
-                self._pump(self._capture_factory(self.spec))
+                self._pump(self._capture_factory(self.spec), opened_at)
             except Exception as exc:  # noqa: BLE001 - 线程里必须把异常带出来
                 self.error = str(exc)
             if not self.spec.is_live:
@@ -146,12 +147,12 @@ class FrameSource:
             self._stop.wait(self._reconnect_s)
         self.finished = True
 
-    def _pump(self, capture) -> None:
+    def _pump(self, capture, opened_at: float) -> None:
         """从 capture 读帧，直到结束、断开或被停止。"""
         interval = 1.0 / float(self.spec.fps) if self.spec.fps else 0.0
         failures = 0
-        last_arrival = time.monotonic()    # 从连上算起，第一帧之前的停顿也要查
-        first = True
+        last_arrival: float | None = None    # 只在本次连接内比较
+        skip_until = 0.0
         next_deadline = time.monotonic()
         try:
             while not self._stop.is_set():
@@ -187,19 +188,21 @@ class FrameSource:
                     # 停顿之后，旧连接会先吐出缓冲里停顿之前的画面，拿去判定就成了
                     # 一条假的新结果。整条连接丢掉重开，缓冲随之作废。
                     now = captured_ns / 1e9
-                    stalled = now - last_arrival > self._stall_s
-                    excused = False
-                    if first:
-                        # 摄像头可能每次都要很久才出第一帧。丢过一次之后放行一次，
-                        # 否则永远连不上。
-                        excused = self._late_first_frame
-                        self._late_first_frame = stalled and not excused
-                        first = False
-                    if stalled and not excused:
-                        self.error = (f"{self.spec.stream_id}: no frame for "
-                                      f"{now - last_arrival:.1f}s")
-                        break
+                    waited = now - (last_arrival or opened_at)
+                    if waited > self._stall_s:
+                        if last_arrival is not None:
+                            self.error = (f"{self.spec.stream_id}: no frame for "
+                                          f"{waited:.1f}s")
+                            break
+                        # 第一帧来得慢，这段时间的画面可能都积压着。摄像头可能每次都
+                        # 这么慢，重连没有用；按时间跳过，留两倍时间把它们放完。
+                        skip_until = now + 2 * waited
+                        LOGGER.warning("%s: first frame took %.1fs; skipping %.1fs of video",
+                                       self.spec.stream_id, waited, 2 * waited)
                     last_arrival = now
+                    if now < skip_until:
+                        self.frames_dropped += 1
+                        continue
                 self.error = None
                 self.state = "ok"
                 meta = FrameMeta(

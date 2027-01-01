@@ -46,6 +46,11 @@ first button only reports an error.
 - The app reports that it is ready only after the model has run once. Before, it did so with a broken model too.
 - The setting **Status port** can no longer be 0, because the App Center reads the app through it. The port stays closed to
   the network. A value saved before is not taken over; the default is 8129.
+- With an external camera as the frame source, if the first picture takes more than 5 seconds after connecting, the app
+  skips the old pictures that piled up, for twice the time it waited. Both coils are 0 meanwhile. Before, when this
+  happened twice in a row, old pictures could be judged OK.
+- The app no longer starts with a network address other than RTSP, such as `http://`, as the frame source. The log gives
+  the reason.
 
 ### 0.1.6
 
@@ -119,6 +124,8 @@ Until you upgrade:
 - 可以使用从 SenseCraft 桌面应用推送的模型，类别和输入尺寸取自模型。
 - 模型推理成功一次后才报告“就绪”。以前模型损坏时也会先报就绪。
 - 设置项**状态端口**不能再填 0，应用中心要通过它读取应用状态。该端口仍然不对网络开放。以前保存的值不会沿用，默认 8129。
+- 取帧地址是外部摄像头时，如果连接后超过 5 秒才有画面，应用会跳过积压的旧画面，跳过的时间是等待时间的两倍。这段时间两个线圈都为 0。以前连续两次这样时，旧画面可能被判为合格。
+- 取帧地址填 `http://` 等非 RTSP 的网络地址时，应用不再启动，日志会写明原因。
 
 #### 0.1.6
 

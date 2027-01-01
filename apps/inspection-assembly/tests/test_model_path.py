@@ -3,6 +3,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 
 APP_DIR = Path(__file__).parents[1]
 _old_rtsp = sys.modules.pop("rtsp_source", None)
@@ -71,3 +73,17 @@ def test_missing_bundled_model_does_not_fallback(tmp_path):
     bundled = str(tmp_path / "missing-bundled.rknn")
     assert module.resolve_model_path(legacy, bundled_path=bundled,
                                     legacy_path=legacy) == legacy
+
+
+@pytest.mark.parametrize("url", ["http://cam/live.flv", "RTMP://cam/live", " udp://0.0.0.0:5000"])
+def test_network_address_other_than_rtsp_stops_the_start(url):
+    app = module.InspectionAssemblyApp()
+    app.stream_url = url
+    with pytest.raises(SystemExit, match="rtsp://"):
+        app.build_config()
+
+
+@pytest.mark.parametrize("url", [module.DEFAULT_STREAM_URL, "RTSP://user:pw@cam/1",
+                                 "/userdata/clip.mp4", "file:///userdata/clip.mp4"])
+def test_rtsp_and_local_files_are_accepted(url):
+    module.reject_network_file(url)

@@ -38,6 +38,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -83,6 +84,15 @@ def resolve_model_path(configured_path: str | None, *, bundled_path: str = DEFAU
                     configured_path, bundled_path)
         return bundled_path
     return configured_path
+
+
+def reject_network_file(url: str) -> None:
+    """非 RTSP 的网络地址会被当成本地文件，而文件源没有断流保护。"""
+    scheme = re.match(r"\s*([a-z][a-z0-9+.-]*)://", url, re.I)
+    if scheme and scheme[1].lower() not in ("rtsp", "rtsps", "file"):
+        raise SystemExit(
+            "Frame source: %s:// addresses are not supported. Use an rtsp:// address. "
+            "取帧地址不支持 %s://，请填写 rtsp:// 地址。" % (scheme[1], scheme[1]))
 
 
 class InspectionAssemblyApp(App):
@@ -165,6 +175,7 @@ class InspectionAssemblyApp(App):
         """
         from core_inspection.config import infer_kind
 
+        reject_network_file(str(self.stream_url))
         source = {
             "stream_id": str(self.stream_id),
             "uri": str(self.stream_url),
