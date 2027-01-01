@@ -22,7 +22,7 @@ The full register map is in [contracts/MODBUS.md](contracts/MODBUS.md) (Chinese)
 
 ### 0.1.6
 
-- **Check your PLC wiring if you followed the Modbus text in the app settings of 0.1.5 or earlier.** That text had the two
+- **Check your PLC wiring if you followed the Modbus text in the app settings of 0.1.4 or earlier.** That text had the two
   coils swapped. Wired that way, a PLC passes defective parts and rejects good ones.
 - The correct meaning is coil 0 = NG, coil 1 = OK. The output itself has not changed in any version. A PLC wired from
   `contracts/MODBUS.md` needs no change.
@@ -49,6 +49,6 @@ The full register map is in [contracts/MODBUS.md](contracts/MODBUS.md) (Chinese)
 
 #### 0.1.6
 
-- **如果按 0.1.5 或更早版本应用设置里的 Modbus 说明接过 PLC，请检查接线。** 旧说明把两个线圈写反了，照着接会放行不合格品、剔除合格品。
+- **如果按 0.1.4 或更早版本应用设置里的 Modbus 说明接过 PLC，请检查接线。** 旧说明把两个线圈写反了，照着接会放行不合格品、剔除合格品。
 - 正确含义是线圈 0 = NG、线圈 1 = OK。各版本的实际输出没有变，按 `contracts/MODBUS.md` 接线的 PLC 不用改。
 - 检查方法：把一块已知有缺陷的板放进画面，线圈 0 应为 1，PLC 应剔除这块板。
