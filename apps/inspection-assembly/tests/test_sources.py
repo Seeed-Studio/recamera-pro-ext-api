@@ -1,48 +1,40 @@
 """采集源：kind 切换、实时源丢旧帧、文件源不丢帧、打不开时报错。
 
-用假 capture 注入，不依赖真实摄像头 / RTSP / cv2。
+流程用假 capture 注入；解码用小段真实码流，不依赖摄像头。
 """
 from __future__ import annotations
 
-import os
 import time
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from core_inspection import sources
-from core_inspection.picture import KeyframeGate
-from core_inspection.sources import (DelayMeter, FrameSource, SourceError,
-                                     SourceSpec, build_sources)
-
-
-KEYFRAME = 1.0
+from core_inspection import sources, video
+from core_inspection.sources import DelayMeter, FrameSource, SourceSpec, build_sources
+from core_inspection.video import Picture, SourceError, UsbCamera, VideoReader
 
 
 class FakeCapture:
-    """按帧数产帧，读完返回 (False, None)，模拟文件结束。"""
+    """按帧数产帧，读完返回 None，模拟文件结束。"""
 
     def __init__(self, frames: int = 5, size=(32, 24)) -> None:
         self.total = frames
         self.index = 0
         self.size = size
-        self.released = False
+        self.closed = False
 
     def read(self):
         if self.index >= self.total:
-            return False, None
+            return None
         frame = np.full((self.size[1], self.size[0], 3), self.index % 255,
                         dtype=np.uint8)
         frame[:, self.size[0] // 2:] = 255       # 有明暗，不然算无效画面
         self.index += 1
-        return True, frame
+        return Picture(frame)
 
-    def get(self, prop):
-        return KEYFRAME if prop == sources.PACKET_IS_KEY else float("nan")
-
-    def release(self):
-        self.released = True
+    def close(self):
+        self.closed = True
 
 
 def factory_for(capture):
@@ -78,7 +70,7 @@ def test_file_source_delivers_every_frame():
     source.stop()
     assert seen == list(range(7))
     assert source.frames_dropped == 0
-    assert capture.released
+    assert capture.closed
 
 
 def test_live_source_drops_stale_frames():
@@ -161,7 +153,7 @@ def test_file_source_loop_reopens_at_eof():
     assert source.loops >= 2          # 3 帧一轮，取 7 帧至少重开两次
     assert source.stats()["loops"] == source.loops
     assert len(captures) >= 3         # 每次重开都新建了 capture
-    assert captures[0].released is True
+    assert captures[0].closed is True
 
 
 def test_file_source_without_loop_still_finishes():
@@ -182,29 +174,24 @@ def test_file_source_without_loop_still_finishes():
 
 # -- 实时源断流重连 -------------------------------------------------------
 class FlakyLiveCapture:
-    """先连不上（open 抛错）N 次，之后出 frames 帧然后读失败（断流）。"""
+    """先连不上（open 抛错）N 次，之后出 frames 帧然后断流。"""
 
     def __init__(self, open_failures: int, frames: int) -> None:
         self.open_failures = open_failures
         self.frames = frames
         self.open_calls = 0
         self.index = 0
-        self.fail_mode = False
-        self.released = False
+        self.closed = False
 
     def read(self):
-        if self.fail_mode:
-            return False, None
         if self.index >= self.frames:
-            self.fail_mode = True
-            return False, None
+            time.sleep(0.1)         # 断流前停一下，测试来得及看到 ok
+            return None
         self.index += 1
-        return True, np.zeros((24, 32, 3), dtype=np.uint8)
+        return Picture(np.zeros((24, 32, 3), dtype=np.uint8))
 
-    get = FakeCapture.get
-
-    def release(self):
-        self.released = True
+    def close(self):
+        self.closed = True
 
 
 def test_live_source_retries_open_with_backoff_and_recovers():
@@ -232,7 +219,7 @@ def test_live_source_retries_open_with_backoff_and_recovers():
 
 
 def test_live_source_reconnects_after_stream_loss():
-    """读失败到上限不终止采集线程：退避后重开，帧继续到。"""
+    """断流不终止采集线程：退避后重开，帧继续到。"""
     captures: list[FlakyLiveCapture] = []
 
     def factory(_spec):
@@ -241,14 +228,14 @@ def test_live_source_reconnects_after_stream_loss():
         return capture
 
     source = FrameSource(SourceSpec("l", "rtsp://x/y", "rtsp"), factory,
-                         max_read_failures=2, reconnect_backoff_s=0.01).start()
+                         reconnect_backoff_s=0.01).start()
     try:
         seen = [source.read(timeout=5.0) for _ in range(5)]
         assert all(item is not None for item in seen)
         assert len(captures) >= 3                # 断流后重开了
         assert source.reconnects >= 2
         assert source.stats()["state"] == "ok"
-        assert all(c.released for c in captures[:-1])   # 换掉的 capture 都释放了
+        assert all(c.closed for c in captures[:-1])   # 换掉的 capture 都释放了
     finally:
         source.stop()
 
@@ -305,8 +292,6 @@ def judged_frames(*connections, stall_s=0.2, open_s=()):
     time = Clock()
 
     class Capture:
-        pts = None
-
         def __init__(self, steps):
             self.steps = iter(steps)
 
@@ -316,16 +301,10 @@ def judged_frames(*connections, stall_s=0.2, open_s=()):
             if value is None:
                 if not pending:
                     source._stop.set()
-                return False, None
-            self.pts = pts[0] if pts else None
-            return True, np.full((4, 4, 3), value, dtype=np.uint8)
+                return None
+            return Picture(np.full((4, 4, 3), value, dtype=np.uint8), *pts)
 
-        def get(self, prop):
-            if prop == sources.PACKET_IS_KEY:
-                return KEYFRAME
-            return float("nan") if self.pts is None else self.pts * 1000.0
-
-        def release(self):
+        def close(self):
             pass
 
     pending = [Capture(steps) for steps in connections]
@@ -339,8 +318,7 @@ def judged_frames(*connections, stall_s=0.2, open_s=()):
         return pending.pop(0)
 
     source = FrameSource(SourceSpec("cam", "rtsp://x/y", "rtsp"), connect,
-                         max_read_failures=2, reconnect_backoff_s=0.01,
-                         stall_s=stall_s)
+                         reconnect_backoff_s=0.01, stall_s=stall_s)
     kept = []
     source._offer = lambda frame, meta: kept.append(int(frame[0, 0, 0]))
     source.errors = []
@@ -474,10 +452,19 @@ def test_backlog_behind_a_late_keyframe_still_counts():
 
 
 @pytest.mark.parametrize("pts", [30.0, -5.0, 1e14])
-def test_impossible_first_timestamp_falls_back_to_the_safe_estimate(pts):
-    """零点不可信时，按第一帧当零点算，宁可高估。"""
+def test_impossible_first_timestamp_is_overestimated(pts):
     got, _ = delays([(8.0, pts)])
-    assert got[0] == pytest.approx(8.0, abs=0.05)
+    assert got[0] >= 8.0
+
+
+@pytest.mark.parametrize("extra", [-0.3, -0.005, 0.0, 0.005, 0.3, 2.0])
+@pytest.mark.parametrize("wait", [12.0, 15.0, 20.0])
+def test_video_time_close_to_the_wait_is_not_delay(wait, extra):
+    """等到关键帧时，视频时间和连接时间几乎相等，多几毫秒少几毫秒结果要一样。"""
+    frames = [(wait, NEW, wait + extra)] + [
+        (0.1, NEW, wait + extra + n * 0.1) for n in range(1, 100)]
+    kept, source = judged_frames(frames, stall_s=5.0)
+    assert kept.count(NEW) == 100 and source.reconnects == 0
 
 
 @pytest.mark.parametrize("keyframe_s", [4, 10, 12, 20])
@@ -598,10 +585,7 @@ def test_capture_time_is_when_the_frame_was_taken():
     class Capture:
         def read(self):
             source._stop.set()
-            return True, np.zeros((4, 4, 3), np.uint8)
-
-        def get(self, prop):
-            return KEYFRAME if prop == sources.PACKET_IS_KEY else 0.0
+            return Picture(np.zeros((4, 4, 3), np.uint8), 0.0)
 
     now = time.monotonic()
     source._pump(Capture(), now - 1.0)
@@ -639,128 +623,220 @@ def test_plain_and_file_urls_are_still_files():
         assert SourceSpec.from_config({"stream_id": "f", "uri": uri}).kind == "file"
 
 
-# -- 打开 RTSP ------------------------------------------------------------
-@pytest.mark.parametrize("preset", [None, "rtsp_transport;udp"])
-def test_rtsp_probe_is_short_unless_the_user_set_options(monkeypatch, preset):
+# -- 取画面：真实码流 -------------------------------------------------------
+CLIP = Path(__file__).parent / "data" / "plain-i-frames.h265"
+
+
+def pictures_of(reader):
+    while (picture := reader.read()) is not None:
+        yield picture
+    reader.close()
+
+
+def join_after(clip, path, skip):
+    """从第 `skip` 帧之后接入：只留编码参数和后面的画面。"""
+    units = [b"\0\0\1" + unit for unit in clip.read_bytes().split(b"\0\0\1")[1:]]
+    pictures = [i for i, unit in enumerate(units) if (unit[3] >> 1) & 63 < 32]
+    path.write_bytes(b"".join(units[:pictures[0]] + units[pictures[skip]:]))
+    return path
+
+
+@pytest.mark.parametrize("skip", [20, 49])
+def test_only_pictures_from_the_first_keyframe_on_are_given(tmp_path, skip):
+    """第 15、35、55 帧是普通 I 帧，第 50 帧才是关键帧。
+
+    普通 I 帧之后的画面仍引用没收到的画面，解出来是坏的，放行就会被判成合格。
+    """
+    intact = [p.image.tobytes() for p in pictures_of(VideoReader(str(CLIP), live=False))]
+    joined = join_after(CLIP, tmp_path / "joined.h265", skip)
+    kept = [p.image.tobytes() for p in pictures_of(VideoReader(str(joined), live=True))]
+    assert len(intact) == 80 and kept == intact[50:]
+
+
+def test_a_stream_without_keyframes_gives_no_picture(tmp_path):
+    reader = VideoReader(str(join_after(CLIP, tmp_path / "joined.h265", 52)), live=False)
+    with pytest.raises(SourceError, match="has no keyframe. Set the camera's keyframe interval"):
+        reader.read()
+
+
+def test_waiting_for_a_keyframe_has_a_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(video, "KEYFRAME_WAIT_S", -1.0)
+    reader = VideoReader(str(join_after(CLIP, tmp_path / "joined.h265", 20)), live=True)
+    with pytest.raises(SourceError, match="no keyframe within"):
+        reader.read()
+
+
+def write_video(path, size, frames=12, codec="libx264", first_pts=0, **stream_options):
+    import av
+    with av.open(str(path), "w") as container:
+        stream = container.add_stream(codec, rate=10)
+        stream.width, stream.height = size
+        stream.pix_fmt = "yuvj420p" if codec == "mjpeg" else "yuv420p"
+        for name, value in stream_options.items():
+            setattr(stream, name, value)
+        for n in range(frames):
+            image = np.zeros((size[1], size[0], 3), np.uint8)
+            image[:, :size[0] // 2] = 40 + 10 * n
+            frame = av.VideoFrame.from_ndarray(image, format="bgr24")
+            frame.pts = first_pts + n
+            container.mux(stream.encode(frame))
+        container.mux(stream.encode())
+    return path
+
+
+def test_video_time_starts_at_the_first_data(tmp_path):
+    path = write_video(tmp_path / "late.mkv", (64, 48), first_pts=70)
+    times = [p.time_s for p in pictures_of(VideoReader(str(path), live=False))]
+    assert times == pytest.approx([n / 10 for n in range(12)], abs=0.01)
+
+
+@pytest.mark.parametrize("codec, options, types", [
+    ("libx264", "slices=4:keyint=6:scenecut=0", (1, 5)),
+    ("libx265", "slices=4:keyint=6:scenecut=0:log-level=none", range(32))])
+def test_joining_in_the_middle_of_a_keyframe_waits_for_the_next(tmp_path, codec, options, types):
+    """第一个关键帧少了开头的切片：解码器不报错，画面却是坏的，要等下一个关键帧。"""
+    name = codec.removeprefix("lib")
+    path = write_video(tmp_path / f"a.{name.replace('x', 'h')}", (256, 256), codec=codec,
+                       options={f"{name}-params": options})
+    units = path.read_bytes().split(b"\0\0\1")[1:]
+    kind = (lambda u: u[0] & 31) if codec == "libx264" else (lambda u: (u[0] >> 1) & 63)
+    first = next(i for i, unit in enumerate(units) if kind(unit) in types)
+    path.write_bytes(b"".join(b"\0\0\1" + u for i, u in enumerate(units) if i != first))
+    kept = list(pictures_of(VideoReader(str(path), live=True)))
+    assert len(kept) == 6
+
+
+def reader_of(packets, codec="h264"):
+    """换掉 VideoReader 里的码流：packets 是 (时间戳, 是否关键帧, 数据)。"""
+    class Frame:
+        rotation = 0
+
+        def __init__(self, pts, key):
+            self.pts, self.key_frame = pts, key
+
+        def reformat(self, **_kw):
+            return self
+
+        def to_ndarray(self):
+            return np.zeros((4, 4, 3), np.uint8)
+
+    class Packet:
+        def __init__(self, pts, key, data=b""):
+            self.pts, self.key, self.data = pts, key, data
+
+        def __bytes__(self):
+            return self.data
+
+        def decode(self):
+            return [Frame(self.pts, self.key)]
+
+    reader = VideoReader(str(CLIP), live=True)
+    reader._container.close()
+    reader._container = type("Container", (), {
+        "demux": lambda _s, _v: iter([Packet(*p) for p in packets]), "close": lambda _s: None})()
+    reader._stream = type("Stream", (), {
+        "time_base": 0.1, "codec_context": type("Codec", (), {"name": codec})})()
+    return reader
+
+
+TOP, LOWER, PARAMETERS = b"\0\0\1\x65\x88", b"\0\0\1\x65\x08", b"\0\0\1\x67\x42"
+
+
+@pytest.mark.parametrize("data, times", [
+    ([TOP + LOWER, TOP], [0.0, 1.0]),
+    ([PARAMETERS, PARAMETERS + TOP], [0.0, 1.0]),
+    ([LOWER + LOWER, LOWER, TOP], [2.0])])       # 接在一帧中间：丢到下一帧开头
+def test_joining_starts_at_the_top_of_a_picture(data, times):
+    reader = reader_of([(n * 10, True, d) for n, d in enumerate(data)])
+    assert [p.time_s for p in pictures_of(reader)] == times
+
+
+def test_a_picture_without_its_start_ends_the_connection():
+    """FFmpeg 把乱序的切片拆成几包，少了开头也不报错：要自己发现。"""
+    reader = reader_of([(0, True, TOP + LOWER), (10, False, LOWER), (20, False, TOP)])
+    assert reader.read().time_s == 0.0
+    with pytest.raises(SourceError, match="out of order.*Main or High profile"):
+        reader.read()
+
+
+@pytest.mark.parametrize("packets, times", [
+    # 摄像头一连上就发关键帧：第一包没有时间戳，不能让延迟检查就此关掉
+    ([(None, True), (10, False), (20, False), (30, False)], [0.0, 0.0, 1.0, 2.0]),
+    # 等关键帧期间收到的数据也算时间
+    ([(None, False), (10, False), (20, False), (30, True), (40, False)], [2.0, 3.0]),
+    # 中间缺一个
+    ([(10, True), (None, False), (30, False)], [0.0, None, 2.0]),
+    ([(None, True), (None, False)], [0.0, 0.0]),
+])
+def test_first_packet_without_a_timestamp(packets, times):
+    assert [p.time_s for p in pictures_of(reader_of(packets))] == times
+
+
+def test_a_size_change_shows_in_the_picture_and_reconnects(tmp_path):
+    """同一条连接里换了分辨率：每张都是真实尺寸，变了就重连，不判定。"""
+    path = tmp_path / "both.h264"
+    path.write_bytes(write_video(tmp_path / "a.h264", (64, 48)).read_bytes()
+                     + write_video(tmp_path / "b.h264", (128, 96)).read_bytes())
+    sizes = [p.image.shape[:2] for p in pictures_of(VideoReader(str(path), live=True))]
+    assert sizes == [(48, 64)] * 12 + [(96, 128)] * 12
+
+    source = FrameSource(SourceSpec("cam", str(path), "rtsp"))
+    kept, errors = [], []
+    source._offer = lambda frame, meta: kept.append(frame.shape[:2])
+    source._stop.wait = lambda _s: errors.append(source.error) or source._stop.set() or True
+    source._run()
+    assert kept == [(48, 64)] * 12
+    assert source.reconnects == 1 and errors == ["cam: the picture size changed from 64x48 to 128x96"]
+
+
+@pytest.mark.parametrize("name, codec", [
+    ("a.mp4", "mpeg4"), ("a.avi", "mjpeg"), ("a.mkv", "libx264")])
+def test_video_files_can_be_read(tmp_path, name, codec):
+    path = write_video(tmp_path / name, (64, 48), codec=codec)
+    images = [p.image for p in pictures_of(VideoReader(f"file:{path}", live=False))]
+    assert len(images) == 12
+    assert images[0][24, 10].tolist() == pytest.approx([40] * 3, abs=6)
+
+
+def test_errors_never_carry_the_password():
+    source = FrameSource(SourceSpec("cam", "rtsp://admin:s3cret@127.0.0.1:1/ch1", "rtsp"))
+    errors = []
+    source._stop.wait = lambda _s: errors.append(source.error) or source._stop.set() or True
+    source._run()
+    assert "Connection refused" in errors[0] and "rtsp://***@127.0.0.1" in errors[0]
+    assert "s3cret" not in errors[0]
+
+
+def test_a_missing_file_is_reported():
+    with pytest.raises(SourceError, match="cannot open source f .*No such file"):
+        sources.open_capture(SourceSpec("f", "/nowhere/clip.mp4", "file"))
+
+
+def test_usb_camera_tolerates_short_failures(monkeypatch):
     cv2 = pytest.importorskip("cv2")
-    name, default = sources.FFMPEG_OPTIONS
-    monkeypatch.setenv(name, preset or "")
-    if preset is None:
-        monkeypatch.delenv(name)
-    seen = []
+    answers = [(False, None)] * 3 + [(True, np.zeros((4, 4, 3), np.uint8))]
+    settings = {}
 
     class Capture:
-        def __init__(self, _uri, _backend, params):
-            seen.append(os.environ[name])
-            assert params == [cv2.CAP_PROP_N_THREADS, 1]     # KeyframeGate 依赖单线程解码
+        def __init__(self, index, backend):
+            assert (index, backend) == (2, cv2.CAP_V4L2)
 
         def isOpened(self):
             return True
 
-        def set(self, *_args):
-            pass
-
-    monkeypatch.setattr(cv2, "VideoCapture", Capture)
-    sources.open_capture(SourceSpec("cam", "rtsp://x/y", "rtsp"))
-    assert seen == [preset or default]
-
-
-# -- 第一个关键帧之前的画面不判定 -------------------------------------------
-GREY, GOOD = 7, 8
-
-
-def typed_frames(kind, steps, uri="rtsp://x/y"):
-    """喂 (读一帧要多久, 画面, 刚读的数据包是不是关键帧)，返回交给下游的画面和 source。"""
-    clock, pending = Clock(), [list(s) for s in steps]
-
-    class Capture:
-        def __init__(self, todo):
-            self.todo, self.key = iter(todo), 0.0
+        def set(self, prop, value):
+            settings[prop] = value
 
         def read(self):
-            delay, value, self.key = next(self.todo, (0, None, 0))
-            clock.sleep(delay)
-            if value is None:
-                if not pending:
-                    source._stop.set()
-                return False, None
-            return True, np.full((4, 4, 3), value, np.uint8)
+            return answers.pop(0) if answers else (False, None)
 
-        def get(self, prop):
-            return self.key if prop == sources.PACKET_IS_KEY else float("nan")
-
-        def release(self):
-            pass
-
-    source = FrameSource(SourceSpec("cam", uri, kind), lambda _spec: Capture(pending.pop(0)),
-                         max_read_failures=2, stall_s=5.0)
-    kept, source.errors = [], []
-    source._offer = lambda frame, meta: kept.append(int(frame[0, 0, 0]))
-    wait = source._stop.wait
-    source._stop.wait = lambda s: source.errors.append(source.error) or wait(0)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(sources, "time", clock)
-        patch.setattr(KeyframeGate, "HOLD_FRAMES", 4)
-        source._run()
-    return kept, source
-
-
-@pytest.mark.parametrize("no_flag", [0, float("nan"), -1])
-def test_pictures_before_the_first_keyframe_are_not_judged(no_flag):
-    """第一次连上和重连后都一样；取不到标志也不能放行。解码器压着的几帧也要丢。"""
-    connection = [(0.1, GREY, no_flag)] * 30 + [(0.1, GREY, 1)] + [(0.1, GREY, 0)] * 3 \
-        + [(0.1, GOOD, 0)] * 5
-    kept, source = typed_frames("rtsp", [connection, connection])
-    assert kept == [GOOD] * 10
-    assert source.frames_dropped == 68
-
-
-def test_waiting_for_a_keyframe_has_a_limit_and_says_why():
-    kept, source = typed_frames("rtsp", [[(0.1, GREY, 0)] * 320,
-                                         [(0.1, GREY, 1)] + [(0.1, GOOD, 0)] * 4])
-    assert kept == [GOOD]
-    assert source.reconnects == 1
-    assert "sent no keyframe within 30 s. Set its keyframe interval to 1-2 s" in source.errors[0]
-
-
-def test_ordinary_i_frames_do_not_open_the_gate(tmp_path):
-    """真实 H.265：第 15、35 帧是普通 I 帧，第 50 帧才是关键帧，从第 20 帧后接入。
-
-    普通 I 帧之后的画面仍引用没收到的画面，解出来是坏的，放行就会被判成合格。
-    """
-    cv2 = pytest.importorskip("cv2")
-    clip = Path(__file__).parent / "data" / "plain-i-frames.h265"
-
-    def read(path):
-        capture = sources.open_capture(SourceSpec("cam", str(path), "rtsp"))
-        while (picture := capture.read()[1]) is not None:
-            yield picture.tobytes(), chr(int(capture.get(cv2.CAP_PROP_FRAME_TYPE)))
-
-    data = clip.read_bytes()
-    units = [b"\0\0\1" + unit for unit in data.split(b"\0\0\1")[1:]]
-    pictures = [i for i, unit in enumerate(units) if (unit[3] >> 1) & 63 < 32]
-    headers = units[:pictures[0]]
-    joined = tmp_path / "joined.h265"
-    joined.write_bytes(b"".join(headers + units[pictures[20]:]))
-
-    intact = {picture for picture, _ in read(clip)}
-    after_i = list(read(joined))
-    first_i = [kind for _, kind in after_i].index("I")
-    assert any(picture not in intact for picture, _ in after_i[first_i:])    # 素材确实能复现
-
-    source = FrameSource(SourceSpec("cam", str(joined), "rtsp"), max_read_failures=2)
-    kept = []
-    source._offer = lambda frame, meta: kept.append(frame.tobytes())
-    source._stop.wait = lambda _s: source._stop.set() or True
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(KeyframeGate, "HOLD_FRAMES", 4)
-        source._run()
-    assert len(kept) > 20 and all(picture in intact for picture in kept)
-
-
-def test_usb_cameras_need_no_keyframe():
-    kept, _ = typed_frames("usb", [[(0.1, GOOD, "")] * 3], uri="/dev/video0")
-    assert kept == [GOOD] * 3
+    monkeypatch.setattr(cv2, "VideoCapture", Capture)
+    monkeypatch.setattr(video.time, "sleep", lambda _s: None)
+    camera = sources.open_capture(SourceSpec("cam", "/dev/video2", "usb", width=640))
+    assert isinstance(camera, UsbCamera) and settings[cv2.CAP_PROP_FRAME_WIDTH] == 640
+    assert camera.read().time_s is None
+    with pytest.raises(SourceError, match="read failures"):
+        camera.read()
 
 
 def test_large_pictures_are_reported(caplog):
@@ -770,9 +846,3 @@ def test_large_pictures_are_reported(caplog):
         assert source.stats()["large_picture"] is large
         assert source.stats()["size"] == list(size)
     assert "1920x1080 or smaller" in caplog.text
-
-
-def test_udp_is_warned_about(monkeypatch, caplog):
-    monkeypatch.setenv(sources.FFMPEG_OPTIONS[0], "rtsp_transport;udp")
-    build_sources({"sources": [{"stream_id": "a", "uri": "rtsp://x/y"}]})
-    assert "use TCP" in caplog.text

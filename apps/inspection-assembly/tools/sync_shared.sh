@@ -12,6 +12,7 @@ core-py/core_inspection/checks.py:core_inspection/checks.py
 core-py/core_inspection/picture.py:core_inspection/picture.py
 core-py/core_inspection/sources.py:core_inspection/sources.py
 core-py/core_inspection/types.py:core_inspection/types.py
+core-py/core_inspection/video.py:core_inspection/video.py
 tests/data/plain-i-frames.h265:tests/data/plain-i-frames.h265
 tests/test_sources.py:tests/test_sources.py
 "

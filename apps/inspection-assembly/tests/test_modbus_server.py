@@ -152,19 +152,20 @@ def test_inspection_app_starts_with_modbus_enabled(monkeypatch, fail_start):
     from core_inspection.app import InspectionApp
     from core_inspection.config import apply_defaults
     from core_inspection.types import Detection
+    from core_inspection.video import Picture
 
     class Capture:
         consumed = False
-        released = False
+        closed = False
 
         def read(self):
             if self.consumed:
-                return False, None
+                return None
             self.consumed = True
-            return True, np.eye(32, dtype=np.uint8)[..., None].repeat(3, 2) * 255
+            return Picture(np.eye(32, dtype=np.uint8)[..., None].repeat(3, 2) * 255)
 
-        def release(self):
-            self.released = True
+        def close(self):
+            self.closed = True
 
     class Detector:
         accelerator = "rknn"
@@ -201,6 +202,6 @@ def test_inspection_app_starts_with_modbus_enabled(monkeypatch, fail_start):
         assert summary["modbus"]["error"] is None
         assert summary["modbus"]["coils"] == [1, 0]
         assert summary["modbus"]["holding_registers"][:6] == [3, 1, 5000, 5000, 2000, 1000]
-        assert capture.released
+        assert capture.closed
         assert not app.modbus._server_thread.is_alive()
     assert detector.closed

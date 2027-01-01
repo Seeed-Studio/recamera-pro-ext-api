@@ -24,6 +24,7 @@ try:
     from core_inspection.modbus_map import HR_COUNT
     from core_inspection.modbus_server import ModbusService
     from core_inspection.rules import Verdict
+    from core_inspection.video import Picture
 finally:
     sys.path.remove(str(APP_DIR))
 
@@ -129,13 +130,10 @@ class Camera:
         while self.stalled.is_set() and not self.lost.is_set():
             time.sleep(0.01)
         if self.lost.is_set():
-            return False, None
-        return True, self.picture
+            raise sources.SourceError("the connection was lost")
+        return Picture(self.picture)
 
-    def get(self, prop):
-        return 1.0 if prop == sources.PACKET_IS_KEY else float("nan")
-
-    def release(self):
+    def close(self):
         pass
 
 
@@ -349,10 +347,10 @@ def test_silent_connection_ends_the_read_so_the_source_reconnects(monkeypatch):
                         lambda cmd, **kw: popen(["sleep", "60"], **kw))
     capture = module.FfmpegCapture("rtsp://x/y", read_timeout_s=0.2)
     started = time.monotonic()
-    assert capture.read() == (False, None)
-    assert capture.read() == (False, None)
+    with pytest.raises(module.SourceError, match="no video data for 0.2 s"):
+        capture.read()
     assert time.monotonic() - started < 5
-    capture.release()
+    capture.close()
 
 
 @pytest.mark.parametrize("fps", [0.2, 0.5, 10])

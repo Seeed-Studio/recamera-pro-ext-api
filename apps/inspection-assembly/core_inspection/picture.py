@@ -11,52 +11,15 @@ from __future__ import annotations
 
 import numpy as np
 
-KEYFRAME_WAIT_S = 30.0
 # 用 DeepPCB、NEU-DET、DAGM 和 H.265 灰屏定的，见 docs/IMPL-NOTES.md。
 MIN_CONTRAST = 5.0          # 灰度标准差，0-255
 MAX_ONE_LEVEL = 0.97        # 同一亮度（±3）的像素占比
 LARGE_PIXELS = 1920 * 1088
+KEYFRAME_WAIT_S = 30.0      # 连上后最多等多久关键帧
 
-# 用 ffmpeg 命令行取流时，放在 -vf 最前面，效果同 KeyframeGate。
+# 用 ffmpeg 命令行取流时，放在 -vf 最前面，从第一个关键帧开始输出。普通 I 帧不算：
+# 它后面的画面仍可以引用更早、没收到的画面。
 FFMPEG_FROM_KEYFRAME = "select='gt(selected_n,0)+key'"
-
-
-class KeyframeGate:
-    """每条连接新建一个：等到第一个关键帧才放行。
-
-    不能看画面类型是不是 I：普通 I 帧之后的画面仍可以引用更早、没有收到的画面，只有
-    关键帧之后的不会。OpenCV 不给逐帧的关键帧标志，只能问「最近读到的数据包是不是
-    关键帧」（`CAP_PROP_LRF_HAS_KEY_FRAME`）。解码器会压着几帧才输出，所以看到关键帧的
-    数据包后再丢 `HOLD_FRAMES` 帧。前提是单线程解码（`CAP_PROP_N_THREADS` 为 1）：
-    多线程会多压几帧。取不到标志时不放行。
-    """
-
-    HOLD_FRAMES = 4         # B 帧重排最多压的帧数，常见编码器是 2-3
-
-    def __init__(self, opened_at: float, limit_s: float = KEYFRAME_WAIT_S) -> None:
-        self._opened_at = opened_at
-        self._limit_s = limit_s
-        self._hold: int | None = None       # None = 还没看到关键帧
-        self.passed = False
-        self.expired = False
-
-    def admit(self, now: float, packet_is_key: bool) -> bool:
-        if self.passed:
-            return True
-        if self._hold is not None:
-            self._hold -= 1
-        elif packet_is_key:
-            self._hold = self.HOLD_FRAMES
-        self.passed = self._hold == 0
-        self.expired = self._hold is None and now - self._opened_at > self._limit_s
-        return self.passed
-
-    @property
-    def message(self) -> str:
-        if not self.expired:
-            return "waiting for the first keyframe"
-        return (f"the camera sent no keyframe within {self._limit_s:.0f} s. Set its keyframe "
-                "interval to 1-2 s and turn off smart coding or intra refresh")
 
 
 def _area_mean(a: np.ndarray, n: int) -> np.ndarray:

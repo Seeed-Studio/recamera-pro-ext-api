@@ -34,6 +34,10 @@ def reject_url_as_file(stream_id: str, uri: str, kind: str) -> None:
 def picture_limits(source: dict[str, Any]) -> tuple[float, float]:
     """取一路的 `picture_check`：(min_contrast, max_one_level)。"""
     section = source.get("picture_check") or {}
+    unknown = section.keys() - {"min_contrast", "max_one_level"}
+    if unknown:
+        raise ValueError(f"source {source.get('stream_id')}: picture_check has no setting "
+                         f"{', '.join(sorted(unknown))}")
     limits = (section.get("min_contrast", MIN_CONTRAST),
               section.get("max_one_level", MAX_ONE_LEVEL))
     for name, value, top in zip(("min_contrast", "max_one_level"), limits, (255, 1)):
@@ -42,3 +46,9 @@ def picture_limits(source: dict[str, Any]) -> tuple[float, float]:
             raise ValueError(f"source {source.get('stream_id')}: picture_check.{name} must "
                              f"be a number from 0 to {top}; got {value!r}")
     return float(limits[0]), float(limits[1])
+
+
+def picture_check_is_weak(limits: tuple[float, float]) -> bool:
+    """放得比 3 和 0.99 更宽时，H.265 灰屏也会被当成正常画面。"""
+    min_contrast, max_one_level = limits
+    return min_contrast < 3 or max_one_level > 0.99

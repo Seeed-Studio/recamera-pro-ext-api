@@ -1,7 +1,7 @@
 """视频源采集。RTSP / USB / 视频文件，每路一个独占采集线程。
 
-spec §5「单线程独占采集」：`cv2.VideoCapture` 只在它自己的线程里被调用，
-其它线程一律通过 `read()` 拿已解码好的帧，不共享 capture 句柄。
+spec §5「单线程独占采集」：打开、读、关都在采集线程里，
+其它线程一律通过 `read()` 拿已解码好的帧。
 
 实时源（rtsp/usb）只保留最新帧，堆积就丢，保证判定跟得上产线；
 文件源不丢帧（评测要可复现），采集线程在下游没取走时阻塞。
@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import queue
 import random
 import re
@@ -23,19 +22,13 @@ import numpy as np
 
 from .checks import reject_url_as_file, stale_frame_s
 from .config import infer_kind
-from .picture import LARGE_PIXELS, KeyframeGate
+from .picture import LARGE_PIXELS
 from .types import FrameMeta
+from .video import SourceError, UsbCamera, VideoReader
 
 LOGGER = logging.getLogger(__name__)
 
 LIVE_KINDS = ("rtsp", "usb")
-
-# OpenCV 打开 RTSP 时的参数，用户自己设了环境变量就以它为准。探测 1 秒，不用 FFmpeg
-# 默认的 5 秒：关键帧在探测结束后才来时，视频时间从探测结束处算起，延迟会多算整个
-# 探测时长。5 秒正好超过上限，关键帧间隔长的摄像头会反复重连。
-FFMPEG_OPTIONS = ("OPENCV_FFMPEG_CAPTURE_OPTIONS",
-                  "rtsp_transport;tcp|analyzeduration;1000000")
-
 
 def redact_uri(text: str) -> str:
     """去掉 `scheme://用户:密码@` 里的凭据。/healthz 与面板没有登录，不能带出密码。"""
@@ -77,53 +70,14 @@ class SourceSpec:
         return self.kind in LIVE_KINDS
 
 
-def open_capture(spec: SourceSpec):
-    """按 kind 打开 cv2.VideoCapture。厂商/后端差异都收敛在这里。"""
-    import cv2
-
-    if spec.kind == "usb":
-        index = int(spec.uri.rsplit("video", 1)[-1]) if "video" in spec.uri \
-            else int(spec.uri)
-        capture = cv2.VideoCapture(index, cv2.CAP_V4L2)
-    else:
-        backend = ()
-        if spec.kind == "rtsp":
-            os.environ.setdefault(*FFMPEG_OPTIONS)
-            # 单线程解码：多线程会多压几帧才输出，KeyframeGate 就对不准是哪一帧。
-            backend = (cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
-        capture = cv2.VideoCapture(spec.uri, *backend)
-    if not capture.isOpened():
-        raise SourceError(f"cannot open source {spec.stream_id}: "
-                          f"{redact_uri(spec.uri)}")
-    if spec.width:
-        capture.set(cv2.CAP_PROP_FRAME_WIDTH, int(spec.width))
-    if spec.height:
-        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, int(spec.height))
-    if spec.fps and spec.is_live:
-        capture.set(cv2.CAP_PROP_FPS, float(spec.fps))
-    if spec.is_live:
-        capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    return capture
-
-
-class SourceError(RuntimeError):
-    """采集源打开失败或读取连续失败。"""
-
-
-POS_MSEC, PACKET_IS_KEY = 0, 67    # cv2.CAP_PROP_POS_MSEC / CAP_PROP_LRF_HAS_KEY_FRAME
-
-
-def frame_property(capture, number: int) -> float | None:
-    """刚读出的这一帧的 OpenCV 属性；拿不到返回 None。"""
-    get = getattr(capture, "get", None)
-    value = float(get(number)) if get is not None else math.nan
-    return value if math.isfinite(value) else None
-
-
-def frame_time_s(capture) -> float | None:
-    """刚读出的这一帧在视频流里的时间（秒）；拿不到返回 None。"""
-    value = frame_property(capture, POS_MSEC)
-    return None if value is None else value / 1000.0
+def open_capture(spec: SourceSpec) -> VideoReader | UsbCamera:
+    try:
+        if spec.kind == "usb":
+            return UsbCamera(spec.uri, spec.width, spec.height, spec.fps)
+        return VideoReader(spec.uri, live=spec.kind == "rtsp")
+    except SourceError as exc:
+        raise SourceError(f"cannot open source {spec.stream_id} "
+                          f"({redact_uri(spec.uri)}): {exc}") from None
 
 
 class DelayMeter:
@@ -163,12 +117,13 @@ class DelayMeter:
         if self.usable is False:
             return None
         if self._base is None and pts is not None:
-            # 视频时间不可能比连接时间还长；超出范围说明零点不可信，按第一帧当零点算。
-            zero = 0.0 if 0 <= pts <= arrival - self._opened_at else pts
-            self._base = self._opened_at - zero
+            # 视频时间比连接时间还长，说明最早的数据在连接之前就拍了，至少早这么多。
+            # 多出来的部分算成延迟：几毫秒的误差只算几毫秒，差很多时宁可高估。
+            connected = arrival - self._opened_at
+            self.delay = abs(connected - pts) if pts >= 0 else connected
+            self._base = arrival - pts - self.delay
             self._arrival, self._pts = arrival, pts
             self._window = (arrival, arrival - pts)
-            self.delay = arrival - pts - self._base
             return self.delay
         if pts is None or pts == self._pts:
             self._stuck += 1
@@ -213,13 +168,11 @@ class FrameSource:
     """
 
     def __init__(self, spec: SourceSpec, capture_factory=open_capture,
-                 max_read_failures: int = 30,
                  reconnect_backoff_s: float = 0.5,
                  max_backoff_s: float = 10.0,
                  stall_s: float = 5.0) -> None:
         self.spec = spec
         self._capture_factory = capture_factory
-        self._max_read_failures = max_read_failures
         self._reconnect_backoff_s = float(reconnect_backoff_s)
         self._max_backoff_s = float(max_backoff_s)
         self._stall_s = float(stall_s)
@@ -288,12 +241,13 @@ class FrameSource:
             backoff = self._reconnect_backoff_s
             outcome = self._pump(capture, opened_at)
             try:
-                capture.release()
+                capture.close()
             except Exception:  # noqa: BLE001
                 pass
-            if outcome == "stopped" or not self.spec.is_live:
-                if outcome != "stopped":
-                    self.finished = True
+            if self._stop.is_set():
+                return
+            if not self.spec.is_live:
+                self.finished = True
                 return
             # 实时源断流：退避后重开。文件源 loop 重开在 _pump 内部处理。
             self.state = "reconnecting"
@@ -307,25 +261,26 @@ class FrameSource:
     def _pump(self, capture, opened_at: float) -> str:
         """从 capture 读帧直到结束。返回 stopped / eof / failed / behind。"""
         interval = 1.0 / float(self.spec.fps) if self.spec.fps else 0.0
-        failures = 0
         next_deadline = time.monotonic()
         last_arrival: float | None = None        # 只在本次连接内比较
         behind_since: float | None = None
         skip_until = 0.0
-        # USB 摄像头给的每一帧都是完整画面，没有关键帧的问题。
-        gate = KeyframeGate(opened_at) if self.spec.kind == "rtsp" else None
+        size: tuple[int, int] | None = None
         self._meter = None
-        if self.spec.kind == "rtsp" and self.spec.delay_check and \
-                self.spec.uri.lower().startswith(("rtsp://", "rtsps://")):
+        if self.spec.kind == "rtsp" and self.spec.delay_check:
             self._meter = DelayMeter(opened_at, self._stall_s)
         while not self._stop.is_set():
-            ok, frame = capture.read()
-            if not ok or frame is None:
+            try:
+                picture = capture.read()
+            except SourceError as exc:
+                self.error = f"{self.spec.stream_id}: {exc}"
+                return "failed"
+            if picture is None:
                 if self.spec.loop and not self.spec.is_live:
                     # 文件放完就重开：72 h soak 需要一段连续输入，
                     # 否则源结束进程退出，容器 restart 会把"进程重启"这个
                     # soak 指标污染掉。
-                    capture.release()
+                    capture.close()
                     try:
                         capture = self._capture_factory(self.spec)
                     except Exception as exc:  # noqa: BLE001 - 重开失败要报出来
@@ -337,18 +292,19 @@ class FrameSource:
                     self.loops += 1
                     continue
                 if self.spec.is_live:
-                    failures += 1
-                    if failures >= self._max_read_failures:
-                        self.error = (f"{self.spec.stream_id}: "
-                                      f"{failures} consecutive read failures")
-                        return "failed"
-                    time.sleep(0.05)
-                    continue
+                    self.error = f"{self.spec.stream_id}: the camera ended the stream"
+                    return "failed"
                 return "eof"  # 文件读完
-            failures = 0
+            frame = picture.image
             captured_ns = time.monotonic_ns()
             now = captured_ns / 1e9
             if self.spec.is_live:
+                # 中途换了尺寸就当成断流，重连后重新等关键帧、重新量延迟。
+                if size is not None and size != frame.shape[1::-1]:
+                    self.error = (f"{self.spec.stream_id}: the picture size changed from "
+                                  f"{size[0]}x{size[1]} to {frame.shape[1]}x{frame.shape[0]}")
+                    return "failed"
+                size = frame.shape[1::-1]
                 # 停顿之后，旧连接会先吐出网络和解码器里积压的旧画面，拿去判定就成了
                 # 假的新结果。所以整条连接丢掉重开。
                 if last_arrival is not None and now - last_arrival > self._stall_s:
@@ -363,15 +319,7 @@ class FrameSource:
                 delay, had_timestamps = None, False
                 if self._meter is not None:
                     had_timestamps = bool(self._meter.usable)
-                    delay = self._meter.update(now, frame_time_s(capture))
-                if gate is not None and not gate.admit(
-                        now, frame_property(capture, PACKET_IS_KEY) == 1):
-                    # 第一个关键帧之前的画面可能是灰屏，解码器不会报错。
-                    self.frames_dropped += 1
-                    self.error = f"{self.spec.stream_id}: {gate.message}"
-                    if gate.expired:
-                        return "behind"
-                    continue
+                    delay = self._meter.update(now, picture.time_s)
                 if delay is None:
                     if had_timestamps and behind_since is not None:
                         # 已知画面晚到，时间戳却停了：不能关掉检查就放行。
@@ -420,7 +368,7 @@ class FrameSource:
                     time.sleep(delay)
                 else:
                     next_deadline = time.monotonic()
-        return "stopped" if self._stop.is_set() else "eof"
+        return "stopped"
 
     def _note_size(self, width: int, height: int) -> None:
         if self.size == (width, height):
@@ -506,9 +454,6 @@ def build_sources(config: dict[str, Any], capture_factory=open_capture
                   ) -> list[FrameSource]:
     """按 config 的 `sources[]` 建全部源，不 start。"""
     stale_s = stale_frame_s(config.get("modbus", {}))
-    if "rtsp_transport;udp" in os.environ.get(FFMPEG_OPTIONS[0], ""):
-        LOGGER.warning("RTSP over UDP loses packets without any error, and a damaged picture "
-                       "can read OK. Do not release parts on the OK signal; use TCP")
     return [FrameSource(SourceSpec.from_config(entry), capture_factory,
                         stall_s=stale_s)
             for entry in config["sources"]]

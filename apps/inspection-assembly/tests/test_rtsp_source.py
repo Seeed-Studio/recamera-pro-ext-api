@@ -1,6 +1,5 @@
 import importlib.util
 import io
-import math
 import os
 import sys
 import time
@@ -67,12 +66,11 @@ def test_device_ffmpeg_command_omits_unsupported_timeout(monkeypatch):
                                    read_timeout_s=5)
 
     assert "-rw_timeout" not in calls["cmd"]
-    assert not capture.isOpened()
-    capture.release()
+    capture.close()
     assert proc.killed
 
 
-def test_read_collects_a_full_frame_and_release_closes_pipe(monkeypatch):
+def test_read_collects_a_full_frame_and_close_ends_ffmpeg(monkeypatch):
     # The fake pipe has no file descriptor to wait on; it always has data.
     monkeypatch.setattr(module, "select",
                         SimpleNamespace(select=lambda r, w, x, timeout: (r, w, x)))
@@ -81,10 +79,9 @@ def test_read_collects_a_full_frame_and_release_closes_pipe(monkeypatch):
     monkeypatch.setattr(module.subprocess, "Popen", lambda *_args, **_kwargs: proc)
     capture = module.FfmpegCapture("rtsp://camera/live/1", width=2, height=1)
 
-    ok, frame = capture.read()
-    assert ok
+    frame = capture.read().image
     np.testing.assert_array_equal(frame, np.frombuffer(raw, dtype=np.uint8).reshape(1, 2, 3))
-    capture.release()
+    capture.close()
     assert proc.killed
     assert proc.wait_timeout == 5
     assert proc.stdout.closed
@@ -98,7 +95,7 @@ def test_every_stream_starts_at_a_keyframe(monkeypatch, url, options):
     calls = []
     monkeypatch.setattr(module.subprocess, "Popen",
                         lambda cmd, **kwargs: calls.append((cmd, kwargs)) or FakeProcess())
-    module.FfmpegCapture(url, fps=10).release()
+    module.FfmpegCapture(url, fps=10).close()
     [(cmd, kwargs)] = calls
     before, after = cmd[:cmd.index("-i")], cmd[cmd.index("-i"):]
     # Input options only count before -i.
@@ -156,11 +153,11 @@ def test_every_frame_comes_with_its_own_time(tmp_path, monkeypatch):
         ("frame:2    pts:360000000000 pts_time:360000", 3)])
     seen = []
     for _ in range(3):
-        ok, frame = capture.read()
-        seen.append((ok, int(frame[0, 0, 0]), capture.get(0)))
-    assert seen == [(True, 1, 1500.0), (True, 2, -40.0), (True, 3, 360000000.0)]
+        image, time_s = capture.read()
+        seen.append((int(image[0, 0, 0]), time_s))
+    assert seen == [(1, 1.5), (2, -0.04), (3, 360000.0)]
     times = capture._times
-    capture.release()
+    capture.close()
     with pytest.raises(OSError):
         os.fstat(times)
 
@@ -170,10 +167,9 @@ def test_times_of_several_frames_may_arrive_together(tmp_path, monkeypatch):
     capture = timed_capture(tmp_path, monkeypatch, [(both, 1), ("", 2)])
     seen = []
     for _ in range(2):
-        capture.read()
-        seen.append(capture.get(0))
-    capture.release()
-    assert seen == [100.0, 200.0]
+        seen.append(capture.read().time_s)
+    capture.close()
+    assert seen == [0.1, 0.2]
 
 
 @pytest.mark.parametrize("line", [
@@ -182,10 +178,9 @@ def test_times_of_several_frames_may_arrive_together(tmp_path, monkeypatch):
 ])
 def test_a_missing_time_is_no_time(tmp_path, monkeypatch, line):
     capture = timed_capture(tmp_path, monkeypatch, [(line, 7)])
-    ok, frame = capture.read()
-    assert ok and frame[0, 0, 0] == 7
-    assert math.isnan(capture.get(0))
-    capture.release()
+    image, time_s = capture.read()
+    assert image[0, 0, 0] == 7 and time_s is None
+    capture.close()
 
 
 def open_source(monkeypatch, url="rtsp://admin:s3cret@cam/1", read_timeout_s=30.0):
@@ -201,21 +196,21 @@ def open_source(monkeypatch, url="rtsp://admin:s3cret@cam/1", read_timeout_s=30.
 def test_picture_that_was_waited_for_is_the_first_one_read(tmp_path, monkeypatch):
     timed_capture(tmp_path, monkeypatch, [
         ("frame:0    pts:100000 pts_time:0.1", 1),
-        ("frame:1    pts:200000 pts_time:0.2", 2)]).release()
+        ("frame:1    pts:200000 pts_time:0.2", 2)]).close()
     capture = open_source(monkeypatch)
     seen = []
     for _ in range(2):
-        ok, frame = capture.read()
-        seen.append((ok, int(frame[0, 0, 0]), capture.get(0)))
-    capture.release()
-    assert seen == [(True, 1, 100.0), (True, 2, 200.0)]
+        image, time_s = capture.read()
+        seen.append((int(image[0, 0, 0]), time_s))
+    capture.close()
+    assert seen == [(1, 0.1), (2, 0.2)]
 
 
 @pytest.mark.parametrize("keyframe", [CUT, CUT + b"x" * 3_000_000])
 def test_joining_inside_a_keyframe_connects_again(tmp_path, monkeypatch, keyframe):
     """The decoder reports no error, but every picture up to the next keyframe is bad."""
     timed_capture(tmp_path, monkeypatch, [("frame:0    pts:100000 pts_time:0.1", 1)],
-                  keyframe).release()
+                  keyframe).close()
     with pytest.raises(module.SourceError, match="in the middle of a keyframe") as error:
         open_source(monkeypatch)
     assert "s3cret" not in str(error.value)
@@ -226,12 +221,12 @@ def test_joining_inside_a_keyframe_connects_again(tmp_path, monkeypatch, keyfram
     H265, H265 + b"\0\0\1", b"no start code"])
 def test_whole_keyframe_is_accepted_at_once(tmp_path, monkeypatch, keyframe):
     timed_capture(tmp_path, monkeypatch, [("frame:0    pts:100000 pts_time:0.1", 1)],
-                  keyframe).release()
+                  keyframe).close()
     started = time.monotonic()
     capture = open_source(monkeypatch)
     assert capture._keyframe_seen.is_set() and time.monotonic() - started < 0.9
-    assert capture.read()[0]
-    capture.release()
+    assert capture.read().image[0, 0, 0] == 1
+    capture.close()
 
 
 def test_no_keyframe_is_a_reason_not_a_picture(tmp_path, monkeypatch):
@@ -248,17 +243,17 @@ def test_stream_that_cannot_be_opened_is_another_reason(tmp_path, monkeypatch):
         open_source(monkeypatch)
 
 
-def test_picture_size_change_ends_the_connection(tmp_path, monkeypatch, caplog):
+def test_picture_size_change_ends_the_connection(tmp_path, monkeypatch):
     """ffmpeg rebuilds its filters then, and counts pictures from 0 again."""
     capture = timed_capture(tmp_path, monkeypatch, [
         ("frame:0    pts:100000  pts_time:0.1", 1),
         ("frame:1    pts:200000  pts_time:0.2", 2),
         ("frame:0    pts:300000  pts_time:0.3", 3),
         ("frame:1    pts:400000  pts_time:0.4", 4)])
-    assert [capture.read()[0] for _ in range(4)] == [True, True, False, False]
-    capture._proc.wait(5)               # ended, not left behind
-    assert caplog.text.count("picture size or format") == 1
-    capture.release()
+    assert [capture.read().time_s for _ in range(2)] == [0.1, 0.2]
+    with pytest.raises(module.SourceError, match="picture size or format changed"):
+        capture.read()
+    capture.close()
 
 
 def test_source_connects_again_after_a_picture_size_change(tmp_path, monkeypatch):
@@ -266,7 +261,7 @@ def test_source_connects_again_after_a_picture_size_change(tmp_path, monkeypatch
     from core_inspection import sources
     timed_capture(tmp_path, monkeypatch, [
         ("frame:0    pts:100000  pts_time:0.1", 1),
-        ("frame:0    pts:200000  pts_time:0.2", 2)]).release()
+        ("frame:0    pts:200000  pts_time:0.2", 2)]).close()
     opened = []
 
     def factory(spec):
@@ -275,7 +270,7 @@ def test_source_connects_again_after_a_picture_size_change(tmp_path, monkeypatch
 
     source = sources.FrameSource(
         sources.SourceSpec("cam", "rtsp://cam/1", "rtsp", width=2, height=1, fps=10),
-        capture_factory=factory, max_read_failures=2, reconnect_backoff_s=0.01)
+        capture_factory=factory, reconnect_backoff_s=0.01)
     seen = []
     source._offer = lambda frame, meta: seen.append(int(frame[0, 0, 0]))
     source.start()
@@ -308,3 +303,18 @@ def test_password_of_the_camera_is_not_logged(monkeypatch, caplog):
     with caplog.at_level("INFO"):
         module.FfmpegCapture("rtsp://admin:s3cret@cam/1")
     assert "cam/1" in caplog.text and "s3cret" not in caplog.text
+
+
+def test_local_files_are_read_without_pyav(tmp_path):
+    cv2 = pytest.importorskip("cv2")
+    clip = str(tmp_path / "clip.avi")
+    writer = cv2.VideoWriter(clip, cv2.VideoWriter_fourcc(*"MJPG"), 10, (64, 48))
+    for _ in range(3):
+        writer.write(np.full((48, 64, 3), 120, np.uint8))
+    writer.release()
+    capture = module.capture_factory(SimpleNamespace(stream_id="cam", uri=clip))
+    assert [capture.read().image.shape for _ in range(3)] == [(48, 64, 3)] * 3
+    assert capture.read() is None
+    capture.close()
+    with pytest.raises(module.SourceError, match="cannot be opened"):
+        module.capture_factory(SimpleNamespace(stream_id="cam", uri=str(tmp_path / "no.avi")))

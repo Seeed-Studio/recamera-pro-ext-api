@@ -1,6 +1,6 @@
 """reCamera Pro 的取帧口：ffmpeg 子进程解 rkipc 的 H.265 子码流，吐 BGR 原始帧。
 
-`core_inspection.sources.open_capture` 用 `cv2.VideoCapture`，在这块板上打不开
+`core_inspection.video` 用 PyAV，相机上没有；设备的 OpenCV 也打不开
 RTSP：设备自带的 OpenCV 4.6.0 没有 ffmpeg 后端，`isOpened()` 直接 False。这里换掉
 的只是「怎么拿到一帧 BGR」，`FrameSource` 的线程模型、丢帧策略、失败重试全部沿用
 core——`InspectionApp(capture_factory=...)` 就是给这种平台差异留的口子。
@@ -19,7 +19,6 @@ H.265→JPEG 转码，同一台设备实测单次 4.9-10.0 s，接进常驻链�
 from __future__ import annotations
 
 import logging
-import math
 import os
 import re
 import select
@@ -30,7 +29,8 @@ from urllib.parse import urlsplit
 import numpy as np
 
 from core_inspection.picture import FFMPEG_FROM_KEYFRAME, KEYFRAME_WAIT_S
-from core_inspection.sources import PACKET_IS_KEY, POS_MSEC, SourceError, open_capture, redact_uri
+from core_inspection.sources import redact_uri
+from core_inspection.video import Picture, SourceError, starts_a_picture
 
 LOG = logging.getLogger("inspection-assembly.rtsp")
 
@@ -40,7 +40,7 @@ DEFAULT_SUB_STREAM = "rtsp://127.0.0.1:5554/live/1"
 DEFAULT_WIDTH = 640
 DEFAULT_HEIGHT = 480
 
-#: 外部摄像头探测 1 秒，不用默认的 5 秒，理由见 `core_inspection.sources.FFMPEG_OPTIONS`。
+#: 外部摄像头探测 1 秒，不用默认的 5 秒：只影响首个画面的快慢。
 #: 相机自己的码流保持默认：它的关键帧间隔是 10 秒，探测太短可能等不到解码参数。
 EXTERNAL_INPUT = ["-analyzeduration", "1000000"]
 #: H.264 解码器在关键帧之前什么都不交出来，所以分不清是没有视频还是没有关键帧。
@@ -73,17 +73,6 @@ def filters(fps: float, scale: str, writer: int) -> str:
     return ",".join(steps)
 
 
-def starts_a_picture(data: bytes, codec: str) -> bool | None:
-    """这包数据的第一个切片是不是画面的开头；没有切片时返回 None。
-
-    与 edge-inspection-assembly 的 `core_inspection.video` 同名同义，那份定稿后改为引用它。
-    """
-    for unit in data.split(b"\0\0\1")[1:]:
-        if codec == "h264" and unit[0] & 31 in (1, 5):
-            return bool(unit[1] & 128)              # first_mb_in_slice 为 0
-    return None
-
-
 def log_errors(stderr) -> None:
     """把 ffmpeg 的报错写进应用日志。它会原样打出取帧地址，要先去掉密码。"""
     with stderr:
@@ -92,10 +81,10 @@ def log_errors(stderr) -> None:
 
 
 class FfmpegCapture:
-    """`cv2.VideoCapture` 接口的一个子集，够 `core_inspection.sources.FrameSource` 用。
+    """一条 RTSP 连接，接口是 `core_inspection.sources.FrameSource` 要的 `read()` 和 `close()`。
 
-    另有一条管道带出每帧在视频流里的时间，`get(0)` 返回它，`DelayMeter` 据此发现画面
-    晚到。时间从最早收到的数据算起，与 OpenCV 相同。
+    第一张一定是完整的关键帧。另有一条管道带出每帧在视频流里的时间，`DelayMeter` 据此发现
+    画面晚到。时间从最早收到的数据算起。
     """
 
     def __init__(self, url: str = DEFAULT_SUB_STREAM,
@@ -106,19 +95,16 @@ class FfmpegCapture:
         self.width = int(width)
         self.height = int(height)
         self.fps = float(fps or 0.0)
-        self.read_timeout_s = float(read_timeout_s)
+        self._read_timeout_s = float(read_timeout_s)
         self._frame_bytes = self.width * self.height * 3
         # `core_inspection.sources` 的节拍限速对 live 源不生效（它只给文件源补
         # sleep），所以 RTSP 这一路的限速必须在解码这一层做：ffmpeg 的滤镜
         # 直接少吐帧，进 NPU 的量与 CPU 上的拷贝量一起降下来。
-        self._frame_ms = math.nan
         self._frames = 0
-        self._first = None          # 打开时已经读出的第一帧
-        self.timed_out = False
-        self.cut_keyframe = False           # 接入时正好在第一个关键帧的中间
+        self._first: Picture | None = None      # 打开时已经读出的第一帧
+        self._cut_keyframe = False          # 接入时正好在第一个关键帧的中间
         self._keyframe_seen = threading.Event()
         keyframe, keyframe_writer = os.pipe()
-        self._stream_changed = False
         self._times, writer = os.pipe()     # 每帧的时间
         self._unread = b""
         scale = "scale=%d:%d" % (self.width, self.height)
@@ -150,35 +136,36 @@ class FfmpegCapture:
         LOG.info("ffmpeg capture started: %s -> %dx%d bgr24",
                  redact_uri(url), self.width, self.height)
 
-    def isOpened(self) -> bool:  # noqa: N802 - cv2.VideoCapture 的接口名
-        return self._proc is not None and self._proc.poll() is None
-
-    def set(self, *_args) -> bool:  # noqa: A003 - 尺寸由构造时的 scale 决定
-        return False
-
-    def _read_exact(self):
+    def _read_exact(self) -> bytes:
         """读满一整帧。管道 `read(n)` 只保证至多 n 字节，见模块 docstring。"""
         buf = bytearray()
         stdout = self._proc.stdout
         while len(buf) < self._frame_bytes:
-            # 连接没断却一直不来数据时，ffmpeg 会永远等下去；结束它，让上层重连。
-            if not select.select([stdout], [], [], self.read_timeout_s)[0]:
-                LOG.warning("no video data for %gs, restarting ffmpeg",
-                            self.read_timeout_s)
-                self.timed_out = True
-                self._proc.kill()
-                return None
+            # 连接没断却一直不来数据时，ffmpeg 会永远等下去；报错让上层重连。
+            if not select.select([stdout], [], [], self._read_timeout_s)[0]:
+                raise SourceError(f"no video data for {self._read_timeout_s:g} s")
             chunk = stdout.read(self._frame_bytes - len(buf))
             if not chunk:
-                return None
+                raise SourceError("the stream ended; the app log has the details")
             buf += chunk
-        return buf
+        return bytes(buf)
 
-    def wait_first_frame(self) -> bool:
-        """等到第一帧（一定是关键帧）。它留给下一次 `read()`。"""
-        self._first = self.read()
+    def wait_first_frame(self) -> None:
+        """等到第一帧，留给下一次 `read()`。等不到时说明原因。"""
+        if not select.select([self._proc.stdout], [], [], self._read_timeout_s)[0]:
+            raise SourceError(NO_KEYFRAME % self._read_timeout_s)
+        try:
+            first = self.read()
+        except SourceError:
+            raise SourceError(
+                "the stream could not be opened, or it ended before the first keyframe; the app "
+                "log has the details. If this stays, check the address and the login") from None
         # ffmpeg 先写原始数据，再写解码后的画面，所以这里一般不用等。
-        return self._first[0] and not (self._keyframe_seen.wait(1.0) and self.cut_keyframe)
+        if self._keyframe_seen.wait(1.0) and self._cut_keyframe:
+            raise SourceError(
+                "the connection began in the middle of a keyframe, connecting again. If this "
+                "repeats, set the camera to H.264 Main or High profile")
+        self._first = first
 
     def _check_keyframe(self, pipe: int) -> None:
         """看第一个关键帧的开头有没有缺。
@@ -189,37 +176,26 @@ class FfmpegCapture:
         """
         with open(pipe, "rb", buffering=0) as stream:
             head = stream.read(65536) + b"\0\0"        # 数据可能正好断在切片开头
-            self.cut_keyframe = starts_a_picture(head, "h264") is False
+            self._cut_keyframe = starts_a_picture(head, "h264") is False
             self._keyframe_seen.set()
             while stream.read(65536):           # 读到结束，管道写满会堵住 ffmpeg
                 pass
 
-    def read(self):
+    def read(self) -> Picture:
         if self._first is not None:
             first, self._first = self._first, None
             return first
-        if self._proc is None or self._stream_changed:
-            return False, None
-        try:
-            raw = self._read_exact()
-        except (OSError, ValueError):
-            return False, None
-        if raw is None:
-            return False, None
-        self._read_time()
-        if self._stream_changed:
-            LOG.warning("the picture size or format of %s changed, connecting again",
-                        redact_uri(self.url))
-            self._proc.kill()
-            return False, None
-        frame = np.frombuffer(bytes(raw), dtype=np.uint8)
-        return True, frame.reshape(self.height, self.width, 3)
+        raw = self._read_exact()
+        time_s = self._read_time()
+        frame = np.frombuffer(raw, dtype=np.uint8)
+        return Picture(frame.reshape(self.height, self.width, 3), time_s)
 
-    def _read_time(self) -> None:
+    def _read_time(self) -> float | None:
         """这一帧的时间。ffmpeg 先写时间再写画面，所以读完画面时它已经在管道里。
 
-        视频中途换分辨率或格式时，ffmpeg 会重建滤镜，帧号从 0 重新数。帧号对不上就说明
-        时间和画面不再一一对应，没法再判断画面晚了多少，所以整条连接重来。
+        视频中途换分辨率或格式时，ffmpeg 会重建滤镜，帧号从 0 重新数。画面都缩放到同一
+        尺寸，从画面上看不出来。帧号对不上就说明时间和画面不再一一对应，没法再判断画面
+        晚了多少，所以整条连接重来。
         """
         # 每帧两行，第二行是附带的 metadata。几帧的时间可能一起到，多读的留给下一帧。
         while (self._unread.count(b"\n") < 2
@@ -230,20 +206,12 @@ class FfmpegCapture:
             self._unread += chunk
         line, _, self._unread = (self._unread.split(b"\n", 2) + [b"", b""])[:3]
         found = re.match(rb"frame:(\d+) +pts:(-?\d+|NOPTS) ", line)
-        self._stream_changed = bool(found) and int(found[1]) != self._frames
-        has_time = bool(found) and found[2] != b"NOPTS"
-        self._frame_ms = int(found[2]) / 1000.0 if has_time else math.nan
+        if found and int(found[1]) != self._frames:
+            raise SourceError("the picture size or format changed")
         self._frames += 1
+        return int(found[2]) / 1e6 if found and found[2] != b"NOPTS" else None
 
-    def get(self, prop: int) -> float:
-        """`FrameSource` 要用的两个属性。没有时间戳时，时间是 NaN。
-
-        第一个关键帧之前的画面 ffmpeg 都不放出来，所以总是报「是关键帧」。
-        `KeyframeGate` 随后仍会丢掉每次连上后的头 4 帧。
-        """
-        return {POS_MSEC: self._frame_ms, PACKET_IS_KEY: 1.0}.get(prop, 0.0)
-
-    def release(self) -> None:
+    def close(self) -> None:
         if self._times is not None:
             os.close(self._times)
             self._times = None
@@ -263,31 +231,42 @@ class FfmpegCapture:
                     pass
 
 
+class VideoFile:
+    """本地视频文件，用 OpenCV 读。"""
+
+    def __init__(self, uri: str) -> None:
+        import cv2
+
+        self._capture = cv2.VideoCapture(uri)
+        if not self._capture.isOpened():
+            raise SourceError("the video file cannot be opened")
+
+    def read(self) -> Picture | None:
+        ok, image = self._capture.read()
+        return Picture(image) if ok else None
+
+    def close(self) -> None:
+        self._capture.release()
+
+
 def capture_factory(spec):
     """`core_inspection.sources.FrameSource` 要的工厂。宽高取 `sources[]` 里的声明。
 
-    只有 RTSP 走 ffmpeg 子进程。指向本地文件时交回 core 的 `open_capture`：设备的
-    OpenCV 打不开 RTSP，但打得开本地视频文件，而回放验收（拿一段已标注的素材喂
-    这条常驻链路）需要的正是后者。
+    只有 RTSP 走 ffmpeg 子进程。回放验收（拿一段已标注的素材喂这条常驻链路）用本地文件，
+    设备的 OpenCV 打得开。
     """
     if not str(spec.uri).lower().startswith(("rtsp://", "rtsps://")):
-        return open_capture(spec)
+        return VideoFile(spec.uri)
 
     capture = FfmpegCapture(spec.uri,
                             width=spec.width or DEFAULT_WIDTH,
                             height=spec.height or DEFAULT_HEIGHT,
                             fps=float(getattr(spec, "fps", 0) or 0))
-    if capture.wait_first_frame():
-        return capture
-    capture.release()
-    if capture.cut_keyframe:
-        reason = ("the connection began in the middle of a keyframe, connecting again. If this "
-                  "repeats, set the camera to H.264 Main or High profile")
-    elif capture.timed_out:
-        reason = NO_KEYFRAME % capture.read_timeout_s
-    else:
-        reason = ("the stream could not be opened, or it ended before the first keyframe; "
-                  "the app log has the details. If this stays, check the address and the login")
-    message = "%s: %s (%s)" % (spec.stream_id, reason, redact_uri(spec.uri))
-    LOG.warning("%s", message)
-    raise SourceError(message)
+    try:
+        capture.wait_first_frame()
+    except SourceError as exc:
+        capture.close()
+        message = f"{spec.stream_id}: {exc} ({redact_uri(spec.uri)})"
+        LOG.warning("%s", message)
+        raise SourceError(message) from None
+    return capture
