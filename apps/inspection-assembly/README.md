@@ -43,6 +43,13 @@ What the PLC sees after the upgrade:
 - Old pictures that the decoder releases after an interruption are no longer judged.
 - Writing coils or registers now returns an exception. Remove such writes from the PLC program.
 
+Good to know:
+
+- To go back from 0.1.6 to an older version, uninstall the app and install the older version from the store. Settings are
+  kept. Installing an older version directly over 0.1.6 is refused.
+- If the Modbus port is already in use, the start action still reports success and the app fails shortly after. Check the
+  app status after starting; the app log gives the reason.
+
 Until you upgrade:
 
 - Treat a failed read, or a heartbeat (HR 6 and HR 7) that stops, as no result. **This does not detect a frozen picture:
@@ -85,6 +92,11 @@ Until you upgrade:
 - 摄像头断流后应用保持运行并自动重连。以前应用会退出，PLC 连接断开。
 - 中断之后解码器吐出的旧画面不再参与判定。
 - 写线圈或寄存器会收到异常响应，请去掉 PLC 程序里的写操作。
+
+其他说明：
+
+- 从 0.1.6 退回旧版：需要卸载后从商店重装，设置会保留。直接在 0.1.6 上安装旧版会被拒绝。
+- Modbus 端口被占用时，启动操作仍返回成功，应用随后才失败。启动后请查看应用状态，原因在应用日志里。
 
 升级之前的临时办法：
 
