@@ -118,6 +118,9 @@ def postprocess(raw: np.ndarray, input_size: tuple[int, int], ratio: float,
     """
     from .types import Detection  # 局部导入避免循环依赖
 
+    if not np.isfinite(raw).all():
+        # NaN 与阈值比较总是不成立，检出 0 个缺陷，会被当成合格。
+        raise ValueError("model output has NaN or infinite values")
     input_w, input_h = input_size
     rows = raw[0] if decoded else decode_outputs(raw, input_h, input_w, strides)
     boxes = xywh_to_xyxy(rows[:, 0:4])

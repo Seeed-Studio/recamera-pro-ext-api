@@ -24,6 +24,7 @@ import os
 import re
 import select
 import subprocess
+import threading
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -72,6 +73,13 @@ def filters(fps: float, scale: str, writer: int) -> str:
     return ",".join(steps)
 
 
+def log_errors(stderr) -> None:
+    """把 ffmpeg 的报错写进应用日志。它会原样打出取帧地址，要先去掉密码。"""
+    with stderr:
+        for line in stderr:
+            LOG.warning("ffmpeg: %s", redact_uri(line.decode("utf-8", "replace").rstrip()))
+
+
 class FfmpegCapture:
     """`cv2.VideoCapture` 接口的一个子集，够 `core_inspection.sources.FrameSource` 用。
 
@@ -96,6 +104,7 @@ class FfmpegCapture:
         self._frames = 0
         self._first = None          # 打开时已经读出的第一帧
         self.timed_out = False
+        self._stream_changed = False
         self._times, writer = os.pipe()     # 每帧的时间
         self._unread = b""
         scale = "scale=%d:%d" % (self.width, self.height)
@@ -111,11 +120,12 @@ class FfmpegCapture:
             "-vf", filters(self.fps, scale, writer), "-vsync", "passthrough",
             "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
         ]
-        # 直接继承 supervisor 的 stderr，ffmpeg 的启动/解码错误才能进入 app.log；
-        # 不使用 PIPE，避免无人 drain 时把子进程堵死。
         self._proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=None,
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             bufsize=0, pass_fds=(writer,))
+        # 一直读到 ffmpeg 退出：没人读的管道写满后会把它堵死。
+        threading.Thread(target=log_errors, args=(self._proc.stderr,),
+                         name="ffmpeg-errors", daemon=True).start()
         os.close(writer)            # 只留给 ffmpeg，它退出时这边才读得到结尾
         LOG.info("ffmpeg capture started: %s -> %dx%d bgr24",
                  redact_uri(url), self.width, self.height)
@@ -153,7 +163,7 @@ class FfmpegCapture:
         if self._first is not None:
             first, self._first = self._first, None
             return first
-        if self._proc is None:
+        if self._proc is None or self._stream_changed:
             return False, None
         try:
             raw = self._read_exact()
@@ -162,11 +172,20 @@ class FfmpegCapture:
         if raw is None:
             return False, None
         self._read_time()
+        if self._stream_changed:
+            LOG.warning("the picture size or format of %s changed, connecting again",
+                        redact_uri(self.url))
+            self._proc.kill()
+            return False, None
         frame = np.frombuffer(bytes(raw), dtype=np.uint8)
         return True, frame.reshape(self.height, self.width, 3)
 
     def _read_time(self) -> None:
-        """这一帧的时间。ffmpeg 先写时间再写画面，所以读完画面时它已经在管道里。"""
+        """这一帧的时间。ffmpeg 先写时间再写画面，所以读完画面时它已经在管道里。
+
+        视频中途换分辨率或格式时，ffmpeg 会重建滤镜，帧号从 0 重新数。帧号对不上就说明
+        时间和画面不再一一对应，没法再判断画面晚了多少，所以整条连接重来。
+        """
         # 每帧两行，第二行是附带的 metadata。几帧的时间可能一起到，多读的留给下一帧。
         while (self._unread.count(b"\n") < 2
                and select.select([self._times], [], [], 1.0)[0]):
@@ -175,11 +194,10 @@ class FfmpegCapture:
                 break
             self._unread += chunk
         line, _, self._unread = (self._unread.split(b"\n", 2) + [b"", b""])[:3]
-        found = re.match(rb"frame:(\d+) +pts:(-?\d+) ", line)
-        if found and int(found[1]) == self._frames:
-            self._frame_ms = int(found[2]) / 1000.0
-        else:
-            self._frame_ms = math.nan
+        found = re.match(rb"frame:(\d+) +pts:(-?\d+|NOPTS) ", line)
+        self._stream_changed = bool(found) and int(found[1]) != self._frames
+        has_time = bool(found) and found[2] != b"NOPTS"
+        self._frame_ms = int(found[2]) / 1000.0 if has_time else math.nan
         self._frames += 1
 
     def get(self, prop: int) -> float:

@@ -79,7 +79,7 @@ def test_missing_bundled_model_does_not_fallback(tmp_path):
 def test_network_address_other_than_rtsp_stops_the_start(url):
     app = module.InspectionAssemblyApp()
     app.stream_url = url
-    with pytest.raises(SystemExit, match="rtsp://"):
+    with pytest.raises(SystemExit, match="取帧地址只支持 rtsp://"):
         app.build_config()
 
 
@@ -98,3 +98,15 @@ def test_delay_is_checked_unless_turned_off(url):
     assert app.build_config()["sources"][0]["delay_check"] is True
     app.delay_check = False
     assert app.build_config()["sources"][0]["delay_check"] is False
+
+
+def test_start_log_has_no_password(monkeypatch, caplog):
+    app = module.InspectionAssemblyApp()
+    app.stream_url = "rtsp://admin:s3cret@cam/1"
+    app._model = module.DeviceModel(path="/m.rknn", classes=("spur",), size=640, onnx_sha256="")
+    app._service = type("Service", (), {"run": lambda self: {
+        "status": "ok", "frames_processed": 1, "ng_frames": 0, "uptime_s": 1}})()
+    monkeypatch.setattr(app, "_install_stop_handlers", lambda: None)
+    with caplog.at_level("INFO"):
+        app.run()
+    assert "cam/1" in caplog.text and "s3cret" not in caplog.text

@@ -142,6 +142,7 @@ class InspectionApp:
         self._last_preview = 0.0
         self.stale_frames_dropped = 0
         self.unusable_frames = 0
+        self.inferences = 0             # 无效画面不推理，不算在内
         self.picture_problem = ""        # 最近一帧画面无效的原因
         self._last_verdict_mono: float | None = None
         self._stop = False
@@ -155,7 +156,6 @@ class InspectionApp:
         stale = (self._last_verdict_mono is not None
                  and time.monotonic() - self._last_verdict_mono
                  > self.modbus.stale_frame_s)
-        inferred = self.frames_processed - self.unusable_frames   # 无效画面没有推理
         health = {
             "status": ("degraded" if stale or self.picture_problem
                        else "ok" if self.frames_processed else "starting"),
@@ -164,13 +164,14 @@ class InspectionApp:
             "frames_processed": self.frames_processed,
             "stale_frames_dropped": self.stale_frames_dropped,
             "unusable_frames": self.unusable_frames,
+            "inferences": self.inferences,
             "picture_problem": self.picture_problem,
             "ng_frames": self.ng_frames,
             "missing_frames": self.missing_frames,
             "dimension_failure_frames": self.dimension_failure_frames,
             "fps": round(self.frames_processed / uptime, 3) if uptime > 0 else 0.0,
-            "inference_ms_avg": (round(self.inference_ms_total / inferred, 3)
-                                 if inferred else 0.0),
+            "inference_ms_avg": (round(self.inference_ms_total / self.inferences, 3)
+                                 if self.inferences else 0.0),
             "capture_to_coil_ms_p50": (round(latency[len(latency) // 2], 3)
                                        if latency else None),
             "model": self.model_info,
@@ -286,6 +287,8 @@ class InspectionApp:
         })
         self.frames_processed += 1
         self.inference_ms_total += inference_ms
+        if not bad:
+            self.inferences += 1
         if verdict.is_ng:
             self.ng_frames += 1
         if verdict.missing_count:

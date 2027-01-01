@@ -222,10 +222,11 @@ def test_unusable_picture_is_no_result_and_not_sent_to_the_model(running, monkey
     wait_for(lambda: sent and sent[-1]["verdict"] == "PENDING")
     assert sent[-1]["pending_reason"] == "picture_unusable"
     detector.failing = True             # would end the app if it were asked
-    done = app.unusable_frames
+    done, inferences = app.unusable_frames, app.inferences
     wait_for(lambda: app.unusable_frames > done + 3)
     assert thread.is_alive() and coils(client) == [0, 0] and app.publish_failures <= failures + 1
     health = app.health()
+    assert health["inferences"] == inferences
     assert health["status"] == "degraded" and "unusable" in health["picture_problem"]
     detector.failing = False
     camera.picture = PICTURE

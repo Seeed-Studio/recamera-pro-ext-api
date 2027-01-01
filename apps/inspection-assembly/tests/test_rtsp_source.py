@@ -1,7 +1,9 @@
 import importlib.util
+import io
 import math
 import os
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -35,6 +37,7 @@ class FakeStdout:
 class FakeProcess:
     def __init__(self, payload=b"", running=True):
         self.stdout = FakeStdout(payload)
+        self.stderr = io.BytesIO()
         self._running = running
         self.killed = False
         self.wait_timeout = None
@@ -50,7 +53,7 @@ class FakeProcess:
         self.wait_timeout = timeout
 
 
-def test_device_ffmpeg_command_omits_unsupported_timeout_and_inherits_stderr(monkeypatch):
+def test_device_ffmpeg_command_omits_unsupported_timeout(monkeypatch):
     calls = {}
     proc = FakeProcess(running=False)
 
@@ -64,7 +67,6 @@ def test_device_ffmpeg_command_omits_unsupported_timeout_and_inherits_stderr(mon
                                    read_timeout_s=5)
 
     assert "-rw_timeout" not in calls["cmd"]
-    assert calls["kwargs"]["stderr"] is None
     assert not capture.isOpened()
     capture.release()
     assert proc.killed
@@ -166,10 +168,9 @@ def test_times_of_several_frames_may_arrive_together(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("line", [
     "frame:0    pts:NOPTS   pts_time:NOPTS",
-    "frame:5    pts:100000  pts_time:0.1",        # belongs to another picture
     "",
 ])
-def test_a_time_that_is_missing_or_not_of_this_frame_is_no_time(tmp_path, monkeypatch, line):
+def test_a_missing_time_is_no_time(tmp_path, monkeypatch, line):
     capture = timed_capture(tmp_path, monkeypatch, [(line, 7)])
     ok, frame = capture.read()
     assert ok and frame[0, 0, 0] == 7
@@ -212,6 +213,61 @@ def test_stream_that_cannot_be_opened_is_another_reason(tmp_path, monkeypatch):
     fake_ffmpeg(tmp_path, monkeypatch, "#!/bin/sh\nexit 1\n")
     with pytest.raises(module.SourceError, match="could not be opened"):
         open_source(monkeypatch)
+
+
+def test_picture_size_change_ends_the_connection(tmp_path, monkeypatch, caplog):
+    """ffmpeg rebuilds its filters then, and counts pictures from 0 again."""
+    capture = timed_capture(tmp_path, monkeypatch, [
+        ("frame:0    pts:100000  pts_time:0.1", 1),
+        ("frame:1    pts:200000  pts_time:0.2", 2),
+        ("frame:0    pts:300000  pts_time:0.3", 3),
+        ("frame:1    pts:400000  pts_time:0.4", 4)])
+    assert [capture.read()[0] for _ in range(4)] == [True, True, False, False]
+    capture._proc.wait(5)               # ended, not left behind
+    assert caplog.text.count("picture size or format") == 1
+    capture.release()
+
+
+def test_source_connects_again_after_a_picture_size_change(tmp_path, monkeypatch):
+    """On the new connection late pictures are noticed again."""
+    from core_inspection import sources
+    timed_capture(tmp_path, monkeypatch, [
+        ("frame:0    pts:100000  pts_time:0.1", 1),
+        ("frame:0    pts:200000  pts_time:0.2", 2)]).release()
+    opened = []
+
+    def factory(spec):
+        opened.append(module.capture_factory(spec))
+        return opened[-1]
+
+    source = sources.FrameSource(
+        sources.SourceSpec("cam", "rtsp://cam/1", "rtsp", width=2, height=1, fps=10),
+        capture_factory=factory, max_read_failures=2, reconnect_backoff_s=0.01)
+    seen = []
+    source._offer = lambda frame, meta: seen.append(int(frame[0, 0, 0]))
+    source.start()
+    deadline = time.monotonic() + 20
+    while len(opened) < 3 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    source.stop()
+    assert len(opened) >= 3 and source.reconnects >= 2
+    assert set(seen) == {1}                 # nothing after the change was judged
+
+
+def test_password_is_removed_from_what_ffmpeg_writes(tmp_path, monkeypatch, caplog):
+    url = "rtsp://admin:s3/cr@et@cam/1"
+    fake_ffmpeg(tmp_path, monkeypatch,
+                '#!/bin/sh\nfor a; do case "$a" in rtsp:*) u=$a;; esac; done\n'
+                'echo "$u: Server returned 404 Not Found" >&2\n'
+                'echo "[tcp @ 0x1] Connection to ${u}?x failed" >&2\nexit 1\n')
+    with caplog.at_level("INFO"), pytest.raises(module.SourceError):
+        open_source(monkeypatch, url)
+    deadline = time.monotonic() + 5
+    while "0x1" not in caplog.text and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert "404 Not Found" in caplog.text and "0x1" in caplog.text
+    for secret in ("admin", "s3", "cr@et"):
+        assert secret not in caplog.text
 
 
 def test_password_of_the_camera_is_not_logged(monkeypatch, caplog):

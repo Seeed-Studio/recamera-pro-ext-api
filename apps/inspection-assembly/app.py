@@ -330,9 +330,12 @@ class InspectionAssemblyApp(App):
                 "model_sha256": health["model"].get("artifact_sha256", ""),
                 "classes": list(model.classes),
                 **{key: health[key] for key in (
-                    "frames_processed", "ng_frames", "inference_ms_avg", "uptime_s")},
-                "sources": [{key: source.get(key) for key in (
-                    "stream_id", "error", "delay_check")}
+                    "frames_processed", "inferences", "ng_frames", "inference_ms_avg",
+                    "uptime_s")},
+                # 画面无效时模型没有推理，对上位机来说和没有画面一样。
+                "sources": [{"stream_id": source["stream_id"],
+                             "error": source["error"] or health["picture_problem"] or None,
+                             "delay_check": source["delay_check"]}
                             for source in health["sources"]],
             },
         }

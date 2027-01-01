@@ -4,6 +4,9 @@
 
 Detects six kinds of PCB defects on the camera and reports OK or NG over MQTT and Modbus TCP.
 
+**The bundled model only knows bare circuit boards without components. For your own product, change the model first**; see
+[Using your own model](#using-your-own-model).
+
 ## Modbus coils
 
 | Coil 0 (NG) | Coil 1 (OK) | Meaning |
@@ -29,7 +32,10 @@ desktop app (Devices, Push Model & Config). It needs firmware V1.3.4 or later.
 
 - Convert the model with `platforms/rknn/export_recamera_model.py` of the edge-inspection-assembly repository. It writes an
   `.rknn` and a `.json` description with the classes, the input size and the hashes. Push both together.
-- The camera keeps up to four pushed models. The setting **Uploaded model** holds the ID of the one in use. Enter an earlier
+- After every change of the model, first try a board with a known defect: coil 0 must read 1. A model that was converted
+  wrongly can find nothing at all and judge every board OK. The app cannot tell this from good boards.
+- The camera keeps up to four pushed models, but at most three of them fp16: a fourth one does not fit in the memory set
+  aside for the app and is refused. INT8 models need less. The setting **Uploaded model** holds the ID of the one in use. Enter an earlier
   ID to go back to it, or clear the field for the bundled model. The app restarts, and both coils are 0 until the first result.
 - If the model cannot be loaded or has another output format, the app does not start. It does not fall back to the bundled
   model by itself. To recover, open **Configure > Runtime**, clear **Uploaded model**, save, and select **Retry** on the
@@ -57,10 +63,15 @@ long.
 
 ### Unusable pictures
 
-If the picture is black, white or grey, or the lens is covered, there is no result: both coils go to 0 at once, MQTT sends
+If the picture is all black, white or grey, or the lens is completely covered, there is no result: both coils go to 0 at once, MQTT sends
 `PENDING` with `pending_reason`, and **View results** shows `NO RESULT`. The limit is almost no contrast, or more than 97%
-of the picture at one brightness. A board that is almost blank can also fall under it. Blurred, badly aimed or partly
-garbled pictures are not recognized and can still be judged OK.
+of the picture at one brightness. A board that is almost blank can also fall under it.
+
+These are not recognized and can still be judged OK:
+
+- **No board in the picture**, for example only the conveyor. The line has to make sure that a board is there.
+- A lens that is not completely covered: a hand in front of it, light at the edges, or a dark corner.
+- Blurred, badly aimed or partly garbled pictures.
 
 ## Using an external camera
 
@@ -71,6 +82,7 @@ By default **Frame source** is the camera's own stream, and no setting is needed
 - 5 seconds is not a hard limit for the age of a picture. With the default settings the worst case is about 7.5 seconds,
   after an outage when the bandwidth is then just too low.
 - Set the keyframe interval of the camera to 1-2 seconds. The first result has to wait for a keyframe.
+- If the picture size or format changes while the app runs, it reconnects, and there is no result until the next keyframe.
 - If the camera sends no usable video time, the app cannot check for late pictures, and **View results** shows
   `delay not checked` in the picture. Outages are still noticed, a slow network is not.
 - If the app keeps reconnecting on a good network and a shorter keyframe interval does not help, turn off **Check for late
@@ -84,17 +96,21 @@ By default **Frame source** is the camera's own stream, and no setting is needed
 - The app reports that it is ready only after the model has run once. Before, it did so with a broken model too.
 - The setting **Status port** can no longer be 0, because the App Center reads the app through it. The port stays closed to
   the network. A value saved before is not taken over; the default is 8129.
-- The app checks how late the pictures are; see **Using an external camera**. Before, on a slow or unstable network, pictures from more than ten seconds ago could be judged OK.
+- The app checks how late the pictures are; see **Using an external camera**. Before, on a slow or unstable network,
+  pictures from more than ten seconds ago could be judged OK.
 - Judging begins with the first keyframe, for the camera's own stream too. Before, with H.265, grey or garbled pictures
   right after connecting could be judged OK.
-- Black, white, grey or covered pictures give no result. Before, they were judged OK. MQTT messages can now have the
+- All black, white or grey pictures give no result. Before, they were judged OK. MQTT messages can now have the
   verdict `PENDING` (version 2.1.0). Treat it as not inspected.
 - The camera's own stream no longer repeats pictures to reach **Inference rate limit (fps)**. If it sends 6 pictures per second,
   there are 6 verdicts per second, and a number of consecutive frames counts real pictures.
 - **View results** shows the inspected picture with the result and the time.
+- A model whose output has invalid numbers counts as broken. Before, every picture was judged OK.
+- The password of an external camera no longer appears in the app log. Logs written before still have it.
 - If a pushed model cannot be used, the details on the app card give the reason and how to recover.
 - The app no longer starts with a network address other than RTSP, such as `http://`, as the frame source. The log gives
   the reason.
+- To go back to 0.1.6, uninstall the app first. Settings are kept. Installing 0.1.6 directly over 0.1.7 is refused.
 
 ### 0.1.6
 
@@ -135,6 +151,8 @@ Until you upgrade:
 
 在摄像头上检测六类 PCB 缺陷，通过 MQTT 和 Modbus TCP 输出 OK 或 NG。
 
+**随包模型只认没装元件的裸电路板，用在自己的产品上要先换模型**，见[使用自己的模型](#使用自己的模型)。
+
 ### Modbus 线圈
 
 | 线圈 0（NG） | 线圈 1（OK） | 含义 |
@@ -155,7 +173,8 @@ Until you upgrade:
 没有选择其他模型时，应用使用随包模型。从 0.1.7 起，可以从 SenseCraft 桌面应用推送模型（设备管理 → 推送模型与配置）。相机固件需为 V1.3.4 或更高版本。
 
 - 用 edge-inspection-assembly 仓库的 `platforms/rknn/export_recamera_model.py` 转换模型。它生成 `.rknn` 和一份 `.json` 说明（类别、输入尺寸、哈希），推送时两个一起选。
-- 相机最多保留 4 个推送的模型。设置项**已上传的模型**保存正在使用的模型 ID。填回以前的 ID 就能换回去，清空则使用随包模型。应用会重启，第一个结果出来之前两个线圈都为 0。
+- 每次换模型后，先用一块已知有缺陷的板子试一次，线圈 0 应为 1。转换出错的模型可能什么都检不出，把每块板都判为合格，应用分不清这和真的没有缺陷。
+- 相机最多保留 4 个推送的模型，其中 fp16 最多 3 个：第 4 个超出给应用预留的内存，会被拒绝。INT8 占用较少。设置项**已上传的模型**保存正在使用的模型 ID。填回以前的 ID 就能换回去，清空则使用随包模型。应用会重启，第一个结果出来之前两个线圈都为 0。
 - 模型加载失败或输出格式不符时，应用不会启动，也不会自动改用随包模型。恢复办法：打开**配置 → 运行时**，清空**已上传的模型**并保存，再点应用卡片上的**重试**。
 - 应用卡片的**详情**里有失败原因。相机自动重试 3 次后，卡片只显示 `restart budget exhausted`，点一次**重试**就能再看到原因。
 - 模型没有签名，只推送可信来源的模型。
@@ -172,7 +191,13 @@ Until you upgrade:
 
 ### 无效画面
 
-画面全黑、全白、全灰或镜头被挡住时，没有结果：两个线圈立即变为 0，MQTT 发送 `PENDING` 和 `pending_reason`，**查看结果**显示 `NO RESULT`。判断标准是几乎没有明暗变化，或 97% 以上的画面是同一个亮度。近乎空白的板子也可能被算进去。模糊、没对准或局部花屏的画面识别不了，仍可能判为合格。
+画面全黑、全白、全灰或镜头完全遮住时，没有结果：两个线圈立即变为 0，MQTT 发送 `PENDING` 和 `pending_reason`，**查看结果**显示 `NO RESULT`。判断标准是几乎没有明暗变化，或 97% 以上的画面是同一个亮度。近乎空白的板子也可能被算进去。
+
+下面几种识别不了，仍可能判为合格：
+
+- **画面里没有板子**，例如只有传送带。有没有板子，要由产线确认。
+- 镜头没有完全遮住：手挡在前面、边缘漏光、四角偏暗。
+- 模糊、没对准或局部花屏的画面。
 
 ### 使用外部摄像头
 
@@ -181,6 +206,7 @@ Until you upgrade:
 - 画面晚到超过 2.5 秒就不判定，两个线圈都为 0。持续约 6 秒降不下来会自动重连。网络太慢时，可能一直没有判定。
 - 5 秒不是画面年龄的绝对上限。默认设置下最坏约 7.5 秒，出现在断网恢复后带宽又刚好不够的时候。
 - 请把摄像头的关键帧间隔设为 1–2 秒。要等到关键帧才有第一个结果。
+- 运行中画面的分辨率或格式变了，应用会重连，到下一个关键帧之前没有结果。
 - 摄像头不提供可用的视频时间时，应用无法检查延迟，**查看结果**的画面上会写 `delay not checked`。断流仍能发现，网络变慢发现不了。
 - 网络正常却反复重连，而且缩短关键帧间隔也没有用时，可以在**配置 → 运行时**关闭**检查画面延迟**。
 
@@ -193,11 +219,14 @@ Until you upgrade:
 - 设置项**状态端口**不能再填 0，应用中心要通过它读取应用状态。该端口仍然不对网络开放。以前保存的值不会沿用，默认 8129。
 - 应用会检查画面晚到多少，见**使用外部摄像头**。以前网络变慢或反复断开时，十几秒前的画面也可能被判为合格。
 - 从第一个关键帧开始判定，相机自己的码流也一样。以前用 H.265 时，刚连上的灰屏或花屏画面可能被判为合格。
-- 全黑、全白、全灰或被挡住的画面不再判为合格，而是没有结果。MQTT 消息的结论可能是 `PENDING`（版本 2.1.0），请按没有检验处理。
+- 全黑、全白或全灰的画面不再判为合格，而是没有结果。MQTT 消息的结论可能是 `PENDING`（版本 2.1.0），请按没有检验处理。
 - 相机自己的码流不再为了凑够**推理限速**而重复画面。码流每秒 6 帧，就每秒判定 6 次，连续帧数也按真实画面计算。
 - **查看结果**里可以看到检测画面、结论和拍摄时间。
+- 模型输出含无效数值时，按模型损坏处理。以前每张画面都会判为合格。
+- 外部摄像头的密码不再出现在应用日志里。以前写下的日志里仍然有。
 - 推送的模型不能用时，应用卡片的详情会写明原因和恢复办法。
 - 取帧地址填 `http://` 等非 RTSP 的网络地址时，应用不再启动，日志会写明原因。
+- 从 0.1.7 退回 0.1.6：需要先卸载，设置会保留；直接在 0.1.7 上安装 0.1.6 会被拒绝。
 
 #### 0.1.6
 

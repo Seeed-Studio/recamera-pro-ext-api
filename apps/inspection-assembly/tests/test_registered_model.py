@@ -46,6 +46,7 @@ class FakeRknn:
 
     inputs: list = []
     channels = 7
+    bad_value = None        # in one place of the output
 
     def load_rknn(self, path):
         return 0 if Path(path).read_bytes().startswith(b"RKNN") else -1
@@ -57,6 +58,8 @@ class FakeRknn:
         FakeRknn.inputs.append(inputs[0])
         out = np.zeros((1, 2100, self.channels), np.float32)
         out[0, 0] = [80, 40, 32, 16, 0.9, 0.1, 1.0][:self.channels]
+        if self.bad_value is not None:
+            out[0, 700, 2] = self.bad_value
         return [out]
 
     def release(self):
@@ -70,6 +73,7 @@ def camera(app_module, tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "APPMGR_DIR", str(tmp_path / "appmgr"))
     FakeRknn.inputs = []
     FakeRknn.channels = 7
+    FakeRknn.bad_value = None
     api = types.ModuleType("rknnlite.api")
     api.RKNNLite = FakeRknn
     monkeypatch.setitem(sys.modules, "rknnlite", types.ModuleType("rknnlite"))
@@ -121,6 +125,8 @@ def test_registered_model_brings_its_classes_and_size(app_module, camera):
     ({"onnx_sha256": ""}, "onnx_sha256"),
     ({"postprocess": {"kind": "yolo-decoded", "box_format": "xywh", "objectness": True,
                       "scores": "logits"}}, "output format"),
+    ({"outputs": [{"name": "detections", "shape": [1, 7, 2100], "dtype": "float32",
+                   "layout": "BCN", "role": "detections"}]}, "output format"),
 ])
 def test_a_description_from_elsewhere_is_refused(app_module, camera, changes, message):
     from device_model import ModelError
@@ -159,6 +165,10 @@ def test_ready_only_after_an_inference_and_endpoints_name_the_model(app_module, 
         assert runtime["inspection"]["model_id"] == "line/v2"
         assert runtime["inspection"]["model_sha256"] == sha
         assert runtime["inspection"]["frames_processed"] == 0
+        assert runtime["inspection"]["inferences"] == 0
+        assert runtime["inspection"]["sources"][0]["error"] is None
+        app._service.picture_problem = "picture unusable: dark"
+        assert "unusable" in get("/app-center/workflow-runtime")["inspection"]["sources"][0]["error"]
         preview = runtime["preview"]
         url = (f"http://127.0.0.1:{port}/app-center/workflow-preview?pipeline_id="
                f"{preview['pipeline_id']}&output={preview['outputs'][0]['id']}")
@@ -182,11 +192,16 @@ def test_registered_model_gets_rgb_and_its_boxes_are_not_decoded_again(app_modul
         [80 / 320, 40 / 320, 32 / 320, 16 / 320])
 
 
-@pytest.mark.parametrize("break_it", ["file", "output"])
-def test_a_broken_model_fails_before_ready(app_module, camera, break_it):
-    camera(data=b"RKNN-model" if break_it == "output" else b"JUNK")
+@pytest.mark.parametrize("break_it", ["file", "output", "nan", "inf", "changed later"])
+def test_a_broken_model_fails_before_ready(app_module, camera, tmp_path, break_it):
+    camera(data=b"JUNK" if break_it == "file" else b"RKNN-model")
     if break_it == "output":
         FakeRknn.channels = 6
+    elif break_it in ("nan", "inf"):
+        FakeRknn.bad_value = float(break_it)
+    elif break_it == "changed later":
+        [stored] = tmp_path.rglob("model.rknn")
+        stored.write_bytes(b"RKNN-other")
     with pytest.raises(SystemExit) as stop:
         make_app(app_module, model_id="line/v2").prepare_runtime()
     assert_says_how_to_recover(str(stop.value), "line/v2")
