@@ -109,18 +109,19 @@ def multiclass_nms(boxes_xyxy: np.ndarray, scores: np.ndarray,
 def postprocess(raw: np.ndarray, input_size: tuple[int, int], ratio: float,
                 classes: tuple[str, ...], score_threshold: float = 0.25,
                 nms_threshold: float = 0.45, orig_size: tuple[int, int] | None = None,
-                strides: tuple[int, ...] = DEFAULT_STRIDES) -> list:
+                strides: tuple[int, ...] = DEFAULT_STRIDES,
+                decoded: bool = False) -> list:
     """完整后处理：解码 -> obj*cls 打分 -> 逐类 NMS -> 归一化 Detection 列表。
 
     `ratio` 是 letterbox 缩放比（原图 -> 输入图）。`orig_size` 为 (width, height)，
-    缺省时按 input_size / ratio 推算。
+    缺省时按 input_size / ratio 推算。`decoded`：模型已把框解码成输入图像像素。
     """
     from .types import Detection  # 局部导入避免循环依赖
 
     input_w, input_h = input_size
-    decoded = decode_outputs(raw, input_h, input_w, strides)
-    boxes = xywh_to_xyxy(decoded[:, 0:4])
-    scores = decoded[:, 4:5] * decoded[:, 5:]
+    rows = raw[0] if decoded else decode_outputs(raw, input_h, input_w, strides)
+    boxes = xywh_to_xyxy(rows[:, 0:4])
+    scores = rows[:, 4:5] * rows[:, 5:]
     if scores.shape[1] != len(classes):
         raise ValueError(
             f"model has {scores.shape[1]} classes but class table has {len(classes)}")

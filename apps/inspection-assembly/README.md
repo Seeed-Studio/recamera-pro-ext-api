@@ -22,7 +22,30 @@ Detects six kinds of PCB defects on the camera and reports OK or NG over MQTT an
 
 The full register map is in [contracts/MODBUS.md](contracts/MODBUS.md) (Chinese).
 
+## Using your own model
+
+The app runs its bundled model unless another one is selected. From 0.1.7 on, a model can be pushed from the SenseCraft
+desktop app (Devices, Push Model & Config). It needs firmware V1.3.4 or later.
+
+- Convert the model with `platforms/rknn/export_recamera_model.py` of the edge-inspection-assembly repository. It writes an
+  `.rknn` and a `.json` description with the classes, the input size and the hashes. Push both together.
+- The camera keeps up to four pushed models. The setting **Uploaded model** holds the ID of the one in use. Enter an earlier
+  ID to go back to it, or clear the field for the bundled model. The app restarts, and both coils are 0 until the first result.
+- If the model cannot be loaded or has another output format, the app does not start. It does not fall back to the bundled
+  model by itself.
+- Models are not signed. Only push models from a source you trust.
+
+On firmware V1.3.4 the card of the app also shows **Edit workflow** and a model list. This app has no workflows, so the
+first button only reports an error.
+
 ## Release notes
+
+### 0.1.7
+
+- The app can run models pushed from the SenseCraft desktop app. Classes and input size come from the model.
+- The app reports that it is ready only after the model has run once. Before, it did so with a broken model too.
+- The setting **Status port** can no longer be 0, because the App Center reads the app through it. The port stays closed to
+  the network. A value saved before is not taken over; the default is 8129.
 
 ### 0.1.6
 
@@ -78,7 +101,24 @@ Until you upgrade:
 
 完整寄存器表见 [contracts/MODBUS.md](contracts/MODBUS.md)。
 
+### 使用自己的模型
+
+没有选择其他模型时，应用使用随包模型。从 0.1.7 起，可以从 SenseCraft 桌面应用推送模型（设备管理 → 推送模型与配置）。相机固件需为 V1.3.4 或更高版本。
+
+- 用 edge-inspection-assembly 仓库的 `platforms/rknn/export_recamera_model.py` 转换模型。它生成 `.rknn` 和一份 `.json` 说明（类别、输入尺寸、哈希），推送时两个一起选。
+- 相机最多保留 4 个推送的模型。设置项**已上传的模型**保存正在使用的模型 ID。填回以前的 ID 就能换回去，清空则使用随包模型。应用会重启，第一个结果出来之前两个线圈都为 0。
+- 模型加载失败或输出格式不符时，应用不会启动，也不会自动改用随包模型。
+- 模型没有签名，只推送可信来源的模型。
+
+固件 V1.3.4 上，应用卡片还会显示**编辑工作流**和模型列表。本应用没有工作流，点前一个按钮只会报错。
+
 ### 更新说明
+
+#### 0.1.7
+
+- 可以使用从 SenseCraft 桌面应用推送的模型，类别和输入尺寸取自模型。
+- 模型推理成功一次后才报告“就绪”。以前模型损坏时也会先报就绪。
+- 设置项**状态端口**不能再填 0，应用中心要通过它读取应用状态。该端口仍然不对网络开放。以前保存的值不会沿用，默认 8129。
 
 #### 0.1.6
 

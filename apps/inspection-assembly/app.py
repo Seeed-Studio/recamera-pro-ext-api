@@ -31,7 +31,7 @@ ffmpeg 拉 RTSP 子码流（`rtsp_source.py`）。
 
 **模型已内嵌（bundled）。** `.rknn` 随应用安装在本应用目录的 `models/` 下，manifest
 的 `artifacts[]` 声明安装文件。配置里的 `model_path` 只有在用户明确填写时才覆盖
-这个随包路径。
+这个随包路径；`model_id` 选用应用中心登记过的模型（`device_model.py`）。
 """
 from __future__ import annotations
 
@@ -45,6 +45,7 @@ import time
 from kit.app import App, run_app
 
 import rtsp_source
+from device_model import DeviceModel, registered_model
 
 APP_ID = "inspection-assembly"
 
@@ -98,6 +99,7 @@ class InspectionAssemblyApp(App):
         super().__init__()
         # config_schema 的默认值。`_bind_params` 在 start() 里按 config.json 覆盖，
         # apply:"live" 的项在 SIGHUP 时重新绑定到同名属性上。
+        self.model_id = ""
         self.model_path = DEFAULT_MODEL_PATH
         self.stream_url = DEFAULT_STREAM_URL
         self.stream_id = "recamera-pro"
@@ -106,7 +108,7 @@ class InspectionAssemblyApp(App):
         self.min_score = 0.35
         self.min_defects = 1
         self.consecutive_frames = 1
-        self.web_port = 8129
+        self.port = 8129
         self.mqtt_host = ""
         self.mqtt_port = 1883
         self.mqtt_topic = ""
@@ -116,6 +118,7 @@ class InspectionAssemblyApp(App):
         self.modbus_port = 502
         self.modbus_unit_id = 1
 
+        self._model: DeviceModel | None = None
         self._service = None                 # core_inspection.app.InspectionApp
         self._stop = threading.Event()
 
@@ -146,6 +149,14 @@ class InspectionAssemblyApp(App):
             raise SystemExit("assembly_file must hold a JSON object")
         return {k: data[k] for k in ("assembly", "dimension") if k in data}
 
+    def select_model(self) -> DeviceModel:
+        """填了 model_id 用登记过的模型，否则用 model_path（默认随包）。"""
+        model_id = str(self.model_id or "").strip()
+        if model_id:
+            return registered_model(APP_ID, model_id)
+        return DeviceModel(path=resolve_model_path(str(self.model_path)), classes=CLASSES,
+                           size=640, onnx_sha256=ONNX_SHA256)
+
     def build_config(self) -> dict:
         """appmgr 的扁平 config.json → `contracts/config.schema.json` 的形状。
 
@@ -168,20 +179,23 @@ class InspectionAssemblyApp(App):
             # `all sources exhausted`，进程正常退出，面板上看起来像应用自己崩了。
             source["loop"] = True
         source.update(self._load_assembly())
+        if self._model is None:
+            self._model = self.select_model()
+        model = self._model
         config = {
             "sources": [source],
             "model": {
-                "path": str(self.model_path),
+                "path": model.path,
                 "accelerator": "rknn",
-                "input_size": [640, 640],
+                "input_size": [model.size, model.size],
                 # 后处理在这个阈值上就把框丢了，判定引擎再也看不到它们：检测阈值
                 # 必须不高于判定用的冻结阈值，否则面板上把 min_score 调到 0.25
                 # 以下不会有任何效果，还会安静地多判 OK。
                 "score_threshold": min(0.25, float(self.min_score)),
                 "nms_threshold": 0.45,
-                "onnx_sha256": ONNX_SHA256,
+                "onnx_sha256": model.onnx_sha256,
             },
-            "classes": list(CLASSES),
+            "classes": list(model.classes),
             "rules": {
                 "ng_classes": [],
                 "min_score": float(self.min_score),
@@ -202,8 +216,8 @@ class InspectionAssemblyApp(App):
             },
             # 面板只绑回环：设备上的 nginx 是对外那一层，应用自己的状态口不该
             # 直接暴露在局域网上。
-            "web": {"enabled": self.web_port > 0, "bind": "127.0.0.1",
-                    "port": int(self.web_port), "preview_fps": 2},
+            "web": {"enabled": True, "bind": "127.0.0.1",
+                    "port": int(self.port), "preview_fps": 2},
         }
         if self.mqtt_host:
             config["mqtt"] = {
@@ -258,35 +272,84 @@ class InspectionAssemblyApp(App):
                 # 非主线程装不上处理器。装不上就退回默认动作，不是致命的。
                 pass
 
+    # -- 应用中心代读的两个端点 ------------------------------------------- #
+    def app_center_models(self) -> dict:
+        """GET /app-center/models。能答上来，说明当前模型已经推理过一次。"""
+        model = self._model
+        if model is None or not model.model_id:
+            return {"validation": {}}
+        return {"validation": {model.model_id: {
+            "status": "ready", "sha256": model.sha256, "error": None}}}
+
+    def app_center_runtime(self) -> dict:
+        """GET /app-center/workflow-runtime。上位机据此确认新模型在处理画面。"""
+        service, model = self._service, self._model
+        if service is None or model is None:
+            return {"service_only": False, "deployment": {"status": "starting"},
+                    "video": None, "latest": None}
+        health = service.health()
+        return {
+            "service_only": False,
+            "deployment": {"status": "running"},
+            "video": None,
+            "latest": None,
+            "inspection": {
+                "model_id": model.model_id,
+                "model_sha256": health["model"].get("artifact_sha256", ""),
+                "classes": list(model.classes),
+                **{key: health[key] for key in (
+                    "frames_processed", "ng_frames", "inference_ms_avg", "uptime_s")},
+                "sources": [{key: source.get(key) for key in ("stream_id", "error")}
+                            for source in health["sources"]],
+            },
+        }
+
     # -- 主循环 ----------------------------------------------------------- #
-    def run(self) -> None:
+    def prepare_runtime(self) -> None:
+        """appmgr 收到「就绪」之前：加载模型并推理一次。
+
+        模型坏了要在这里失败，应用中心才会报启动失败，而不是先报成功再退出。
+        """
         from core_inspection.config import apply_defaults, validate
-
-        self.model_path = resolve_model_path(str(self.model_path))
-
-        if not os.path.isfile(str(self.model_path)):
-            raise SystemExit(
-                "no model at %s. The configured .rknn path does not exist; "
-                "the bundled model is at %s. "
-                "配置的模型路径不存在；随包模型位于 %s。"
-                % (self.model_path, DEFAULT_MODEL_PATH, DEFAULT_MODEL_PATH))
 
         raw = self.build_config()
         validate(raw)
         config = apply_defaults(raw)
 
+        if not os.path.isfile(self._model.path):
+            raise SystemExit(
+                "no model at %s. The configured .rknn path does not exist; "
+                "the bundled model is at %s. "
+                "配置的模型路径不存在；随包模型位于 %s。"
+                % (self._model.path, DEFAULT_MODEL_PATH, DEFAULT_MODEL_PATH))
+
+        from backends.rknn.detector import RknnDetector
         from core_inspection.app import InspectionApp
 
         # 取帧口换成 ffmpeg 子进程：设备自带的 OpenCV 打不开 RTSP。采集线程、
         # 丢帧策略、失败重试仍然是 core 的（`rtsp_source.py`）。
-        self._service = InspectionApp(config, device_name=APP_ID,
+        model = config["model"]
+        detector = RknnDetector(
+            model["path"], classes=tuple(config["classes"]),
+            input_size=tuple(model["input_size"]),
+            score_threshold=model["score_threshold"],
+            nms_threshold=model["nms_threshold"],
+            onnx_sha256=model["onnx_sha256"], decoded=self._model.decoded)
+        detector.warmup(1)
+        self._service = InspectionApp(config, device_name=APP_ID, detector=detector,
                                       capture_factory=rtsp_source.capture_factory)
+        self._service.web.json_routes.update({
+            "/app-center/models": self.app_center_models,
+            "/app-center/workflow-runtime": self.app_center_runtime})
+
+    def run(self) -> None:
         # supervisor 停应用是 TERM→(15 s)→KILL。kit 不装 TERM 处理器，默认动作
         # 直接终止进程，NPU 句柄、Modbus 监听与采集线程都不走释放路径。接上它，
         # `stop` 就走正常收尾。
         self._install_stop_handlers()
         LOG.info("inspection-assembly starting: model=%s source=%s modbus=%s",
-                 os.path.basename(str(self.model_path)), self.stream_url,
+                 self._model.model_id or os.path.basename(self._model.path),
+                 self.stream_url,
                  "%s:%s" % (self.modbus_port, self.modbus_unit_id)
                  if self.modbus_enabled else "off")
         try:

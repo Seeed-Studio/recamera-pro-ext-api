@@ -1,9 +1,9 @@
 {
   "id": "inspection-assembly",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "manifest_version": 2,
   "release": {
-    "sequence": 5,
+    "sequence": 6,
     "channel": "stable"
   },
   "name": "Assembly Inspection",
@@ -410,6 +410,16 @@
         "title_zh": "运行时",
         "items": [
           {
+            "key": "model_id",
+            "type": "string",
+            "apply": "restart",
+            "title": "Uploaded model",
+            "title_zh": "已上传的模型",
+            "default": "",
+            "help": "ID of a model registered for this app in the App Center. Empty uses the bundled model. Pushing a model from the SenseCraft desktop app fills this in. To go back to the previous model, enter its ID again or clear the field.",
+            "help_zh": "在应用中心为本应用登记的模型 ID。留空使用随包模型。从 SenseCraft 桌面应用推送模型时会自动填写。要换回之前的模型，填回它的 ID，或清空此项。"
+          },
+          {
             "key": "model_path",
             "type": "string",
             "apply": "restart",
@@ -439,20 +449,33 @@
             "help_zh": "可选。指向一个 JSON 文件，内含 assembly（应有件与 ROI）与 dimension 两段，形状按 contracts/config.schema.json。留空即只做检测与 OK/NG 判定，不做缺件比对与尺寸测量——这两项要按工位标注 ROI，通用表单填不了。"
           },
           {
-            "key": "web_port",
+            "key": "port",
             "type": "integer",
             "apply": "restart",
             "title": "Status port",
             "title_zh": "状态端口",
             "default": 8129,
-            "min": 0,
+            "min": 1024,
             "max": 65535,
-            "help": "Loopback-only HTTP panel: /healthz and /metrics report source, verdict and publish counters. 0 disables it. The supervisor does not restart a crashed app, so 'the process is alive' is not the same as 'verdicts are still going out'.",
-            "help_zh": "只绑回环的 HTTP 面板：/healthz 与 /metrics 报采集、判定与发布计数。填 0 关闭。supervisor 不会自动重启崩溃的应用，所以「进程还活着」并不等于「判定还在发」。"
+            "help": "HTTP port on the camera itself, not reachable from the network. The App Center reads the running model and the frame count from it.",
+            "help_zh": "只在相机本机监听的 HTTP 端口，网络上访问不到。应用中心从这里读取当前模型和已处理帧数。"
+          },
+          {
+            "key": "workflow_parameters",
+            "type": "string",
+            "apply": "restart",
+            "title": "Reserved",
+            "title_zh": "保留项",
+            "default": "{}",
+            "help": "Not used by this app. Keep it as {}: the App Center of firmware V1.3.4 does not save settings without it.",
+            "help_zh": "本应用不使用此项，请保持为 {}。固件 V1.3.4 的应用中心缺少它时无法保存设置。"
           }
         ]
       }
     ]
+  },
+  "x-workflow-ui": {
+    "version": 1
   },
   "capabilities": [
     "output"
@@ -519,7 +542,7 @@
       }
     ],
     "limits": {
-      "memory_mb": 192,
+      "memory_mb": 256,
       "cpu_percent": 300,
       "storage_mb": 128,
       "shutdown_grace_sec": 10
