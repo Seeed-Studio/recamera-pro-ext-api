@@ -73,6 +73,17 @@ def filters(fps: float, scale: str, writer: int) -> str:
     return ",".join(steps)
 
 
+def starts_a_picture(data: bytes, codec: str) -> bool | None:
+    """这包数据的第一个切片是不是画面的开头；没有切片时返回 None。
+
+    与 edge-inspection-assembly 的 `core_inspection.video` 同名同义，那份定稿后改为引用它。
+    """
+    for unit in data.split(b"\0\0\1")[1:]:
+        if codec == "h264" and unit[0] & 31 in (1, 5):
+            return bool(unit[1] & 128)              # first_mb_in_slice 为 0
+    return None
+
+
 def log_errors(stderr) -> None:
     """把 ffmpeg 的报错写进应用日志。它会原样打出取帧地址，要先去掉密码。"""
     with stderr:
@@ -104,6 +115,9 @@ class FfmpegCapture:
         self._frames = 0
         self._first = None          # 打开时已经读出的第一帧
         self.timed_out = False
+        self.cut_keyframe = False           # 接入时正好在第一个关键帧的中间
+        self._keyframe_seen = threading.Event()
+        keyframe, keyframe_writer = os.pipe()
         self._stream_changed = False
         self._times, writer = os.pipe()     # 每帧的时间
         self._unread = b""
@@ -119,13 +133,19 @@ class FfmpegCapture:
             "-an",
             "-vf", filters(self.fps, scale, writer), "-vsync", "passthrough",
             "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
+            # 第一个关键帧不解码，原样再给一份，只给这一包，见 `_check_keyframe`。
+            "-map", "0:v:0", "-c", "copy", "-frames:v", "1", "-flush_packets", "1",
+            "-f", "data", f"pipe:{keyframe_writer}",
         ]
         self._proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            bufsize=0, pass_fds=(writer,))
+            bufsize=0, pass_fds=(writer, keyframe_writer))
+        os.close(keyframe_writer)
         # 一直读到 ffmpeg 退出：没人读的管道写满后会把它堵死。
         threading.Thread(target=log_errors, args=(self._proc.stderr,),
                          name="ffmpeg-errors", daemon=True).start()
+        threading.Thread(target=self._check_keyframe, args=(keyframe,),
+                         name="ffmpeg-keyframe", daemon=True).start()
         os.close(writer)            # 只留给 ffmpeg，它退出时这边才读得到结尾
         LOG.info("ffmpeg capture started: %s -> %dx%d bgr24",
                  redact_uri(url), self.width, self.height)
@@ -157,7 +177,22 @@ class FfmpegCapture:
     def wait_first_frame(self) -> bool:
         """等到第一帧（一定是关键帧）。它留给下一次 `read()`。"""
         self._first = self.read()
-        return self._first[0]
+        # ffmpeg 先写原始数据，再写解码后的画面，所以这里一般不用等。
+        return self._first[0] and not (self._keyframe_seen.wait(1.0) and self.cut_keyframe)
+
+    def _check_keyframe(self, pipe: int) -> None:
+        """看第一个关键帧的开头有没有缺。
+
+        一帧分成多个切片时，接入可能正好落在关键帧中间。H.264 解码器少了前面的切片也照样
+        当成关键帧，到下一个关键帧之前画面都是坏的，不报错。H.265 缺了它会丢掉整帧，
+        不用查；按 H.264 看它的数据也认不出切片。
+        """
+        with open(pipe, "rb", buffering=0) as stream:
+            head = stream.read(65536) + b"\0\0"        # 数据可能正好断在切片开头
+            self.cut_keyframe = starts_a_picture(head, "h264") is False
+            self._keyframe_seen.set()
+            while stream.read(65536):           # 读到结束，管道写满会堵住 ffmpeg
+                pass
 
     def read(self):
         if self._first is not None:
@@ -245,7 +280,10 @@ def capture_factory(spec):
     if capture.wait_first_frame():
         return capture
     capture.release()
-    if capture.timed_out:
+    if capture.cut_keyframe:
+        reason = ("the connection began in the middle of a keyframe, connecting again. If this "
+                  "repeats, set the camera to H.264 Main or High profile")
+    elif capture.timed_out:
         reason = NO_KEYFRAME % capture.read_timeout_s
     else:
         reason = ("the stream could not be opened, or it ended before the first keyframe; "

@@ -109,13 +109,18 @@ def test_every_stream_starts_at_a_keyframe(monkeypatch, url, options):
     # Nothing before the first keyframe, however long that takes.
     assert filters.startswith(FFMPEG_FROM_KEYFRAME + ",settb=1/1000000,select=")
     assert "fps=" not in filters                    # it would repeat pictures
-    [writer] = kwargs["pass_fds"]
+    writer, keyframe_writer = kwargs["pass_fds"]
     assert filters.endswith(f"file=pipe\\\\:{writer}")
+    # A copy of the first keyframe only, after the pictures.
+    extra = cmd[cmd.index("-") + 1:]
+    assert extra[extra.index("-c") + 1] == "copy" and extra[extra.index("-frames:v") + 1] == "1"
+    assert extra[-1] == f"pipe:{keyframe_writer}"
 
 
 FAKE_FFMPEG = """#!{python}
 import re, os, sys
 writer = int(re.search(r"pipe\\\\\\\\:(\\d+)", " ".join(sys.argv))[1])
+os.write(int(sys.argv[-1].split(":")[1]), {keyframe})
 for line, pixel in {frames}:
     if line:
         os.write(writer, (line + "\\nk=1\\n").encode())
@@ -132,10 +137,15 @@ def fake_ffmpeg(tmp_path, monkeypatch, script):
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
 
-def timed_capture(tmp_path, monkeypatch, frames):
+WHOLE = b"\0\0\0\1\x67SPS\0\0\1\x68PPS\0\0\1\x65\x88data\0\0\1\x65\x0cdata"
+CUT = b"\0\0\0\1\x67SPS\0\0\1\x68PPS\0\0\1\x65\x0cdata"      # the first slice is missing
+H265 = b"\0\0\0\1\x40\x01VPS\0\0\1\x26\x01\x2fdata"
+
+
+def timed_capture(tmp_path, monkeypatch, frames, keyframe=WHOLE):
     """A real child process that writes times and pictures like ffmpeg does."""
     fake_ffmpeg(tmp_path, monkeypatch,
-                FAKE_FFMPEG.format(python=sys.executable, frames=frames))
+                FAKE_FFMPEG.format(python=sys.executable, frames=frames, keyframe=keyframe))
     return module.FfmpegCapture("rtsp://cam/1", width=2, height=1, fps=10)
 
 
@@ -199,6 +209,29 @@ def test_picture_that_was_waited_for_is_the_first_one_read(tmp_path, monkeypatch
         seen.append((ok, int(frame[0, 0, 0]), capture.get(0)))
     capture.release()
     assert seen == [(True, 1, 100.0), (True, 2, 200.0)]
+
+
+@pytest.mark.parametrize("keyframe", [CUT, CUT + b"x" * 3_000_000])
+def test_joining_inside_a_keyframe_connects_again(tmp_path, monkeypatch, keyframe):
+    """The decoder reports no error, but every picture up to the next keyframe is bad."""
+    timed_capture(tmp_path, monkeypatch, [("frame:0    pts:100000 pts_time:0.1", 1)],
+                  keyframe).release()
+    with pytest.raises(module.SourceError, match="in the middle of a keyframe") as error:
+        open_source(monkeypatch)
+    assert "s3cret" not in str(error.value)
+
+
+@pytest.mark.parametrize("keyframe", [
+    WHOLE, WHOLE + b"x" * 3_000_000,            # more than fits in the pipe
+    H265, H265 + b"\0\0\1", b"no start code"])
+def test_whole_keyframe_is_accepted_at_once(tmp_path, monkeypatch, keyframe):
+    timed_capture(tmp_path, monkeypatch, [("frame:0    pts:100000 pts_time:0.1", 1)],
+                  keyframe).release()
+    started = time.monotonic()
+    capture = open_source(monkeypatch)
+    assert capture._keyframe_seen.is_set() and time.monotonic() - started < 0.9
+    assert capture.read()[0]
+    capture.release()
 
 
 def test_no_keyframe_is_a_reason_not_a_picture(tmp_path, monkeypatch):
