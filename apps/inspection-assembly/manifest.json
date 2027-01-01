@@ -377,8 +377,8 @@
             "title": "Serve Modbus TCP",
             "title_zh": "开启 Modbus TCP",
             "default": true,
-            "help": "Expose the verdict as Modbus TCP holding registers and coils so a PLC can read it without a broker. Coil 0 is NG and coil 1 is OK. When both are 0 there is no valid result, for example before the first frame: never treat that as a pass. If frames stop arriving, the coils keep the last verdict. HR 0-11 carry defect class, counts, position, heartbeat and size; the register map is in contracts/MODBUS.md. This text had the two coils swapped in 0.1.4 and earlier. The coils themselves have not changed. If you wired a PLC from the old text, check the wiring.",
-            "help_zh": "把判定以 Modbus TCP 的保持寄存器与线圈暴露出去，PLC 不需要 broker 也能读。线圈 0 是 NG、线圈 1 是 OK。两个都为 0 表示没有有效结果（例如第一帧还没处理完），不能当合格。画面中断时，线圈会停在最后一次判定。HR 0-11 是缺陷类别、计数、位置、心跳与尺寸，寄存器表见 contracts/MODBUS.md。0.1.4 及更早版本的这段说明把两个线圈写反了，线圈本身的输出没有变；如果按旧说明接过 PLC，请检查接线。"
+            "help": "Expose the verdict as Modbus TCP holding registers and coils so a PLC can read it without a broker. Coil 0 is NG and coil 1 is OK. When both are 0 there is no valid result: never treat that as a pass. This happens before the first verdict and after 5 seconds without a new one. Clients can only read. HR 0-11 carry defect class, counts, position, heartbeat and size, HR 12 is 1 while the verdict is valid; the register map is in contracts/MODBUS.md. This text had the two coils swapped in 0.1.4 and earlier. The meaning of the coils has not changed. If you wired a PLC from the old text, check the wiring.",
+            "help_zh": "把判定以 Modbus TCP 的保持寄存器与线圈暴露出去，PLC 不需要 broker 也能读。线圈 0 是 NG、线圈 1 是 OK。两个都为 0 表示没有有效结果，不能当合格：第一次判定之前、超过 5 秒没有新判定时都是这样。PLC 只能读，不能写。HR 0-11 是缺陷类别、计数、位置、心跳与尺寸，HR 12 为 1 表示判定有效，寄存器表见 contracts/MODBUS.md。0.1.4 及更早版本的这段说明把两个线圈写反了，线圈的含义没有变；如果按旧说明接过 PLC，请检查接线。"
           },
           {
             "key": "modbus_port",

@@ -254,6 +254,12 @@
           "type": "number",
           "exclusiveMinimum": 0,
           "default": 1.0
+        },
+        "stale_frame_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 5.0,
+          "description": "超过这个秒数没有新判定时，清空两个判定线圈和 HR 12"
         }
       },
       "additionalProperties": false

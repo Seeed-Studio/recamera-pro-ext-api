@@ -137,17 +137,25 @@ class InspectionApp:
         self._preview_interval = (1.0 / float(config["web"].get("preview_fps", 5))
                                  if config["web"].get("enabled", True) else 0.0)
         self._last_preview = 0.0
+        self.stale_frames_dropped = 0
+        self._last_verdict_mono: float | None = None
         self._stop = False
 
     # -- 健康状态 ---------------------------------------------------------
     def health(self) -> dict[str, Any]:
         uptime = time.monotonic() - self.started_at
         latency = sorted(self.latency_samples_ms)
+        # 判定停了就不能再报 ok：进程和 HTTP 面板此时都还活着。
+        stale = (self._last_verdict_mono is not None
+                 and time.monotonic() - self._last_verdict_mono
+                 > self.modbus.stale_frame_s)
         health = {
-            "status": "ok" if self.frames_processed else "starting",
+            "status": ("degraded" if stale
+                       else "ok" if self.frames_processed else "starting"),
             "device": self.device_name,
             "uptime_s": round(uptime, 2),
             "frames_processed": self.frames_processed,
+            "stale_frames_dropped": self.stale_frames_dropped,
             "ng_frames": self.ng_frames,
             "missing_frames": self.missing_frames,
             "dimension_failure_frames": self.dimension_failure_frames,
@@ -184,6 +192,7 @@ class InspectionApp:
 
     def stop(self) -> None:
         self._stop = True
+        self.modbus.invalidate()      # 下面的收尾可能要几秒，先撤掉判定
         for source in self.sources:
             source.stop()
         self.web.stop()
@@ -205,6 +214,12 @@ class InspectionApp:
             return False
         frame, meta = item
         detections = self.detector.detect(frame)
+        age_s = (time.monotonic_ns() - meta.capture_ns) / 1e9
+        if source.spec.is_live and age_s > self.modbus.stale_frame_s:
+            self.stale_frames_dropped += 1
+            LOGGER.warning("verdict on %s frame %s dropped: frame is %.1fs old",
+                           meta.stream_id, meta.frame_id, age_s)
+            return True
         inference_ms = float(getattr(self.detector, "last_inference_ms", 0.0))
         # 两个模块都跑在 CPU 上，不进推理路径；关掉时各自返回 enabled=False。
         assembly = compare(detections, self.assembly_configs[meta.stream_id])
@@ -214,6 +229,7 @@ class InspectionApp:
 
         # 契约要求先落寄存器再翻线圈；ModbusStore.apply 在同一把锁里做完。
         self.modbus.apply_verdict(verdict, dimension=dimension)
+        self._last_verdict_mono = time.monotonic()
         coil_ns = time.monotonic_ns()
         pipeline_ms = (coil_ns - meta.capture_ns) / 1e6
         self.latency_samples_ms.append(pipeline_ms)

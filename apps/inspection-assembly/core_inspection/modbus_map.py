@@ -20,6 +20,9 @@ UINT16_MAX = 0xFFFF
 
 COIL_NG = 0
 COIL_OK = 1
+
+# 判定有效标志，在 HR 0–11 之外：1 = 有新鲜判定，0 = 没有。旧版本这里恒为 0。
+HR_VERDICT_VALID = 12
 HR_PRIMARY_CLASS = 0
 HR_DEFECT_COUNT = 1
 HR_BBOX_CX = 2

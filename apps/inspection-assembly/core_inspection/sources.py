@@ -8,6 +8,7 @@ spec §5「单线程独占采集」：`cv2.VideoCapture` 只在它自己的线�
 """
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 import time
@@ -19,7 +20,14 @@ import numpy as np
 from .config import infer_kind
 from .types import FrameMeta
 
+LOGGER = logging.getLogger(__name__)
+
 LIVE_KINDS = ("rtsp", "usb")
+
+# 实时源停顿超过 STALL_S 后，先丢掉 RESUME_S 内的帧：连接断开或恢复时，解码器会
+# 吐出缓冲里停顿之前的旧画面，拿去判定就成了一条假的新结果。
+STALL_S = 5.0
+RESUME_S = 0.5
 
 
 @dataclass(frozen=True)
@@ -86,10 +94,12 @@ class FrameSource:
     """
 
     def __init__(self, spec: SourceSpec, capture_factory=open_capture,
-                 max_read_failures: int = 30) -> None:
+                 max_read_failures: int = 30,
+                 reconnect_s: float = 1.0) -> None:
         self.spec = spec
         self._capture_factory = capture_factory
         self._max_read_failures = max_read_failures
+        self._reconnect_s = float(reconnect_s)
         self._queue: queue.Queue = queue.Queue(maxsize=1 if spec.is_live else 2)
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -97,6 +107,10 @@ class FrameSource:
         self.frames_captured = 0
         self.frames_dropped = 0
         self.loops = 0
+        self.state = "idle"       # idle / ok / reconnecting / error
+        self.reconnects = 0
+        self._last_arrival: float | None = None
+        self._resume_at = 0.0
         self.finished = False
         self.error: str | None = None
 
@@ -118,12 +132,33 @@ class FrameSource:
 
     # -- 采集线程 ---------------------------------------------------------
     def _run(self) -> None:
-        try:
-            capture = self._capture_factory(self.spec)
-        except Exception as exc:  # noqa: BLE001 - 线程里必须把异常带出来
-            self.error = str(exc)
-            self.finished = True
-            return
+        """文件源放完即止；实时源断开后一直重连，应用和 Modbus 服务保持在线。"""
+        while not self._stop.is_set():
+            try:
+                self._pump(self._capture_factory(self.spec))
+            except Exception as exc:  # noqa: BLE001 - 线程里必须把异常带出来
+                self.error = str(exc)
+            if not self.spec.is_live:
+                if self.error is not None:
+                    self.state = "error"
+                break
+            if self._stop.is_set():
+                break
+            self.state = "reconnecting"
+            self.reconnects += 1
+            LOGGER.warning("%s: reconnecting: %s", self.spec.stream_id, self.error)
+            self._stop.wait(self._reconnect_s)
+        self.finished = True
+
+    def _is_flushed_frame(self, now: float) -> bool:
+        """停顿之后的头一小段画面可能是旧的。"""
+        if self._last_arrival is not None and now - self._last_arrival > STALL_S:
+            self._resume_at = now + RESUME_S
+        self._last_arrival = now
+        return now < self._resume_at
+
+    def _pump(self, capture) -> None:
+        """从 capture 读帧，直到结束、断开或被停止。"""
         interval = 1.0 / float(self.spec.fps) if self.spec.fps else 0.0
         failures = 0
         next_deadline = time.monotonic()
@@ -156,6 +191,10 @@ class FrameSource:
                         continue
                     break  # 文件读完
                 failures = 0
+                if self.spec.is_live and self._is_flushed_frame(time.monotonic()):
+                    continue
+                self.error = None
+                self.state = "ok"
                 meta = FrameMeta(
                     stream_id=self.spec.stream_id,
                     frame_id=self._frame_id,
@@ -174,7 +213,6 @@ class FrameSource:
                     else:
                         next_deadline = time.monotonic()
         finally:
-            self.finished = True
             try:
                 capture.release()
             except Exception:  # noqa: BLE001 - 释放失败不该盖住真正的错误
@@ -222,6 +260,8 @@ class FrameSource:
             "frames_dropped": self.frames_dropped,
             "loops": self.loops,
             "finished": self.finished,
+            "state": self.state,
+            "reconnects": self.reconnects,
             "error": self.error,
         }
 

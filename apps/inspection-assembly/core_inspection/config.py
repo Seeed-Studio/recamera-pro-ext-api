@@ -21,7 +21,8 @@ ASSEMBLY_DEFAULTS = {"match_distance": 0.15, "min_score": 0.25,
                      "report_extra": True}
 MQTT_DEFAULTS = {"port": 1883, "qos": 0, "retain": False, "tls": False}
 MODBUS_DEFAULTS = {"enabled": False, "bind": "0.0.0.0", "port": 502,
-                   "unit_id": 1, "heartbeat_interval_s": 1.0}
+                   "unit_id": 1, "heartbeat_interval_s": 1.0,
+                   "stale_frame_s": 5.0}
 VLM_DEFAULTS = {"enabled": False, "base_url": "http://127.0.0.1:8100",
                 "timeout_ms": 4000, "language": "zh", "max_sentences": 4,
                 "max_tokens": 320, "queue_size": 2, "breaker_failures": 5,
