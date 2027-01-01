@@ -153,14 +153,17 @@ def border(jpeg):
 
 
 def test_result_that_does_not_reach_the_plc_is_not_shown_as_ok(preview):
-    port = [0]
-    preview._port_in_use = lambda: port[0]
+    problem = [""]
+    preview._port = lambda: (502, problem[0])
     offer(preview, OK)
     assert np.abs(border(get(preview)[2]) - PENDING_COLOR).max() > 60
-    port[0] = 502
+    problem[0] = "in use"
     assert np.abs(border(get(preview)[2]) - PENDING_COLOR).max() < 30      # at once
     assert preview.headers[-1] == ("PENDING", "port 502 in use, not on the PLC")
-    port[0] = 0
+    problem[0] = "not available"
+    get(preview)
+    assert preview.headers[-1] == ("PENDING", "port 502 not available, not on the PLC")
+    problem[0] = ""
     assert np.abs(border(get(preview)[2]) - PENDING_COLOR).max() > 60
 
 
@@ -185,11 +188,11 @@ def test_model_classes_and_warnings_are_always_below_the_picture(monkeypatch, ch
     empty = cv2.imdecode(np.frombuffer(get(shown)[2], np.uint8), cv2.IMREAD_COLOR)
     offer(shown, OK)
     picture = cv2.imdecode(np.frombuffer(get(shown)[2], np.uint8), cv2.IMREAD_COLOR)
-    assert made == [("steel/1", ("crazing", "划痕"), 0, 640)]      # drawn once
+    assert made == [("steel/1", ("crazing", "划痕"), 0, "", 640)]      # drawn once
     for image in (empty, picture):
         assert image.shape[0] > 480 + 80 and image[480:].max() > 200
     assert np.abs(empty[484:].astype(int) - picture[484:]).mean() < 3
-    conflict = real("steel/1", ("crazing",), 502, 640)
+    conflict = real("steel/1", ("crazing",), 502, "in use", 640)
     assert conflict.shape[0] >= picture.shape[0] - 480 + 2 * 22     # says what to do
     assert conflict[:22, :, 0].max() < 150 < conflict[:22, :, 2].max()      # yellow
 
@@ -198,7 +201,7 @@ def test_without_a_chinese_font_the_english_text_is_complete(monkeypatch):
     monkeypatch.setattr(result_preview, "FONT", "/missing.ttf")
     written = []
     monkeypatch.setattr(cv2, "putText", lambda image, text, *_: written.append(text))
-    result_preview.footer("应用自带 bundled (x)", ("open", "short"), 502, 640)
+    result_preview.footer("应用自带 bundled (x)", ("open", "short"), 502, "in use", 640)
     text = " ".join(written)
     assert text.isascii() and "Model: bundled (x) Finds: open, short A part must be" in text
     assert text.startswith("Port 502 is in use by another app.")

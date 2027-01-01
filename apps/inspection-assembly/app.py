@@ -354,11 +354,13 @@ class QualityInspectionApp(App):
             shown = textwrap.shorten(f"{shown}: {', '.join(model.classes)}", 160, placeholder=" …")
         deployment = {"status": "running", "target_fps": service.result_preview.fps,
                       "workflow_id": shown}
-        if service.modbus.port_in_use:
+        problem = service.modbus.problem
+        if problem:
             # 卡片只显示前两行，所以先各写一句短的，全文在「详情」里。
             deployment["error"] = {"message": " ".join(
                 line.format(port=service.modbus.port)
-                for line in ("Port {port} in use, not on the PLC.", *result_preview.PORT_IN_USE))}
+                for line in (f"Port {{port}} {problem}, not on the PLC.",
+                             *result_preview.NOT_READ[problem]))}
         return {
             "service_only": False,
             "deployment": deployment,

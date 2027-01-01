@@ -36,18 +36,25 @@ WARNINGS = (
 NOT_ON_PLC = Verdict("PENDING", "", ())
 
 
-PORT_IN_USE = (
-    "{port} 端口正被另一个应用使用，PLC 读到的不是本应用的结果。请在应用中心停止另一个质检应用，"
-    "本应用几秒后自动恢复。",
-    "Port {port} is in use by another app. The PLC does not read the results of this app. Stop the "
-    "other inspection app in the App Center; this app then recovers within a few seconds.")
+NOT_READ = {    # 按 `ModbusService.problem`
+    "in use": (
+        "{port} 端口正被另一个应用使用，PLC 读到的不是本应用的结果。请在应用中心停止另一个质检应用，"
+        "本应用几秒后自动恢复。",
+        "Port {port} is in use by another app. The PLC does not read the results of this app. Stop "
+        "the other inspection app in the App Center; this app then recovers within a few seconds."),
+    "not available": (
+        "{port} 端口暂时打不开，PLC 读不到本应用的结果。应用会自动重试；一直不恢复时，请重启应用，"
+        "原因在应用日志里。",
+        "Port {port} cannot be opened. The PLC does not read the results of this app. The app keeps "
+        "trying. If that does not help, restart the app; the log gives the reason."),
+}
 GREY, YELLOW = (235, 235, 235), (255, 210, 60)      # RGB
 
 
-def footer(model: str, classes: tuple, port: int, width: int):
+def footer(model: str, classes: tuple, port: int, problem: str, width: int):
     """画面下面的说明：端口冲突、当前模型、它能识别的类别、使用前提。返回 BGR 图。"""
     names = ", ".join(classes)
-    lines = [(line.format(port=port), YELLOW) for line in PORT_IN_USE if port]
+    lines = [(line.format(port=port), YELLOW) for line in NOT_READ.get(problem, ())]
     lines += [(f"模型 Model: {model}", GREY), (f"能识别 Finds: {names}", GREY)]
     lines += [(line, GREY) for line in WARNINGS]
     try:
@@ -92,17 +99,17 @@ class ResultPreview:
     fps = 2         # 每秒最多编码几次，也是告诉控制台的取图频率
 
     def __init__(self, stale_s: float, note=lambda: "", problem=lambda: "",
-                 port_in_use=lambda: 0, model: str = "", classes: tuple = ()) -> None:
+                 port=lambda: (0, ""), model: str = "", classes: tuple = ()) -> None:
         self.pipeline_id = uuid.uuid4().hex     # 每次启动都变，旧的 ETag 随之失效
         self._stale_s = float(stale_s)
         self._note = note           # 画面上要一并说明的话
         self._problem = problem     # 没有新画面的原因
-        self._port_in_use = port_in_use     # 被别的应用占着的 Modbus 端口，没有则为 0
+        self._port = port           # Modbus 端口，和 PLC 为什么读不到（读得到时为空）
         self._model = (model, classes)
-        self._footer = (None, None)     # ((端口, 宽度), 图)
+        self._footer = (None, None)     # ((端口, 问题, 宽度), 图)
         self._latest = None         # (拍摄时刻, 画面, 检测框, 判定)
         self._lock = threading.Lock()
-        self._shown = (None, None, None, 0)     # 缓存里的图：(是否新画面, 拍摄时刻, 原因, 端口)
+        self._shown = (None, None, None, None)     # 缓存里的图：(是否新画面, 拍摄时刻, 原因, 端口)
         self._jpeg = b""
         self._seq = 0
         self._encoded_at = 0.0
@@ -124,7 +131,7 @@ class ResultPreview:
         captured = latest[0] if latest else None
         fresh = captured is not None and self._fresh(captured)
         problem = "" if fresh else self._problem()
-        port = self._port_in_use()
+        port = self._port()
         if self._shown == (fresh, captured, problem, port):
             return
         if fresh:
@@ -134,8 +141,8 @@ class ResultPreview:
                 return
             _, frame, detections, verdict = latest
             header = f"{clock(captured)}{self._note()} | {verdict.reason}"
-            if port:        # 结论没有送到 PLC，不能显示成合格或不合格
-                verdict, header = NOT_ON_PLC, f"port {port} in use, not on the PLC"
+            if port[1]:     # 结论没有送到 PLC，不能显示成合格或不合格
+                verdict, header = NOT_ON_PLC, "port %s %s, not on the PLC" % port
             image = draw(frame, detections, verdict, header)
         else:
             import cv2
@@ -148,7 +155,7 @@ class ResultPreview:
             for i, line in enumerate(textwrap.wrap(problem, 66)[:5]):
                 cv2.putText(image, line, (20, 370 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX,
                             0.5, (200, 200, 200), 1, cv2.LINE_AA)
-        key = (port, image.shape[1])
+        key = (*port, image.shape[1])
         if self._footer[0] != key:
             self._footer = (key, footer(*self._model, *key))
         self._jpeg = encode_jpeg(np.vstack((image, self._footer[1])))
@@ -180,7 +187,7 @@ class PreviewingInspectionApp(InspectionApp):
         super().__init__(*args, **kwargs)
         self.result_preview = ResultPreview(self.modbus.stale_frame_s, self._delay_note,
                                             self._source_problem,
-                                            lambda: self.modbus.port_in_use and self.modbus.port,
+                                            lambda: (self.modbus.port, self.modbus.problem),
                                             model_label, tuple(self.config["classes"]))
         self.web.raw_routes["/app-center/workflow-preview"] = self.result_preview.respond
 

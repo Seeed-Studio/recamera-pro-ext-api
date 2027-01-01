@@ -252,18 +252,23 @@ def test_messages_carry_the_type_of_the_app(app_module, camera, monkeypatch):
         "inspection-surface": "surface_inspection_result"}[app_module.APP_ID], "NG")]
 
 
-def test_runtime_says_when_the_plc_reads_another_app(app_module, camera, monkeypatch):
+@pytest.mark.parametrize("problem, text", [
+    ("in use", ("端口正被另一个应用使用，PLC 读到的不是本应用的结果", "is in use by another app")),
+    ("not available", ("端口暂时打不开，PLC 读不到本应用的结果", "cannot be opened"))])
+def test_runtime_says_when_the_plc_does_not_read_this_app(app_module, camera, monkeypatch,
+                                                          problem, text):
     camera()
     app = make_app(app_module, model_id="line/v2")
     app.prepare_runtime()
     deployment = app.app_center_runtime()["deployment"]
     assert "error" not in deployment and deployment["workflow_id"] == "line/v2: scratch, dent"
     modbus = app._service.modbus
-    monkeypatch.setattr(modbus, "port_in_use", True)
+    monkeypatch.setattr(modbus, "problem", problem)
     message = app.app_center_runtime()["deployment"]["error"]["message"]
-    assert f"{modbus.port} 端口正被另一个应用使用，PLC 读到的不是本应用的结果" in message
-    assert f"Port {modbus.port} is in use by another app" in message and "{" not in message
-    assert app._service.result_preview._port_in_use() == modbus.port
+    assert f"{modbus.port} {text[0]}" in message and f"Port {modbus.port} {text[1]}" in message
+    assert message.startswith(f"Port {modbus.port} {problem}, not on the PLC.")
+    assert "{" not in message
+    assert app._service.result_preview._port() == (modbus.port, problem)
     assert app._service.health()["status"] == "degraded"
     assert app._service.result_preview._model == ("line/v2", ("scratch", "dent"))
 

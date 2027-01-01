@@ -374,7 +374,7 @@ def test_occupied_port_is_reported_and_the_app_keeps_running():
                             capture_factory=Camera().factory)
         summary = app.run(duration_s=1)
     assert summary["frames_processed"] > 0 and summary["status"] == "degraded"
-    assert summary["modbus"]["port_in_use"] and summary["modbus"]["writes"] == 0
+    assert summary["modbus"]["problem"] == "in use" and summary["modbus"]["writes"] == 0
 
 
 def test_config_schema_accepts_the_limit():

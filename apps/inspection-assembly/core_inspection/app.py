@@ -159,7 +159,7 @@ class InspectionApp:
                  and time.monotonic() - self._last_verdict_mono
                  > self.modbus.stale_frame_s)
         health = {
-            "status": ("degraded" if stale or self.picture_problem or self.modbus.port_in_use
+            "status": ("degraded" if stale or self.picture_problem or self.modbus.problem
                        else "ok" if self.frames_processed else "starting"),
             "device": self.device_name,
             "uptime_s": round(uptime, 2),
