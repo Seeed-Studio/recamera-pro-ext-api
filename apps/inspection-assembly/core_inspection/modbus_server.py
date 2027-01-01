@@ -8,7 +8,9 @@ PLC 侧只要看到线圈翻转，寄存器里就已经是同一次判定的数�
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
+import socket
 import threading
 import time
 from typing import Any
@@ -25,6 +27,8 @@ FX_HOLDING = 3
 
 # 检查判定是否过期的最长间隔；清零最多比 stale_frame_s 晚这么久。
 STALE_CHECK_S = 0.25
+# 端口被占用时，隔多久再试一次。
+PORT_RETRY_S = 2.0
 
 
 def build_context(unit_id: int = 1, action=None):
@@ -170,6 +174,8 @@ class ModbusService:
         self._accepting = False
         self._verdict_mono: float | None = None  # 线圈上那次判定的画面时刻；清零后 None
         self.error: str | None = None
+        # 端口被别的程序占着：PLC 读到的是那个程序的数据。应用照常运行，空出来后自动接上。
+        self.port_in_use = False
 
     def start(self) -> None:
         if not self.enabled:
@@ -179,6 +185,7 @@ class ModbusService:
         self._stop.clear()
         self._ready.clear()
         self.error = None
+        self.store = None
         self._accepting = True
         self._server_thread = threading.Thread(target=self._serve, daemon=True,
                                                name="modbus-server")
@@ -195,12 +202,42 @@ class ModbusService:
 
     def _serve(self) -> None:
         try:
-            asyncio.run(self._serve_async())
-        except Exception as exc:  # noqa: BLE001 - 端口占用/权限不足要报出来
+            while True:
+                try:
+                    asyncio.run(self._serve_async())
+                    return
+                except Exception:  # noqa: BLE001
+                    if self.store is not None or not self._port_taken():
+                        raise
+                if not self._wait_for_port():
+                    return
+        except Exception as exc:  # noqa: BLE001 - 权限不足等要报出来
             self.error = str(exc)
             LOGGER.error("Modbus server stopped: %s", exc)
         finally:
             self._ready.set()
+
+    def _port_taken(self) -> bool:
+        """pymodbus 不说启动失败的原因，所以自己试一次。"""
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind((self.bind, self.port))
+                probe.listen()
+            except OSError as exc:
+                return exc.errno == errno.EADDRINUSE
+        return False
+
+    def _wait_for_port(self) -> bool:
+        """等到端口空出来。停止服务时返回 False。"""
+        self.port_in_use = True
+        LOGGER.error("port %s is in use by another app: the PLC does not read the results of "
+                     "this app. Trying again every %g s", self.port, PORT_RETRY_S)
+        self._ready.set()
+        while not self._stop.wait(PORT_RETRY_S):
+            if not self._port_taken():
+                return True
+        return False
 
     async def _serve_async(self) -> None:
         from pymodbus.server import ModbusTcpServer
@@ -212,6 +249,7 @@ class ModbusService:
             await self._server.serve_forever(background=True)
             self.store = ModbusStore(self._server, self._loop, self._guard,
                                      self.unit_id)
+            self.port_in_use = False
             LOGGER.info("Modbus TCP server on %s:%s unit=%s",
                         self.bind, self.port, self.unit_id)
             self._ready.set()
@@ -225,6 +263,9 @@ class ModbusService:
         next_beat = time.monotonic() + self.heartbeat_interval_s
         while not self._stop.wait(
                 min(max(next_beat - time.monotonic(), 0.0), STALE_CHECK_S)):
+            if self.store is None:          # 还在等端口
+                next_beat = time.monotonic() + self.heartbeat_interval_s
+                continue
             try:
                 self.clear_if_stale()
                 now = time.monotonic()
@@ -242,6 +283,8 @@ class ModbusService:
         if not self.enabled:
             return None
         if self.store is None:
+            if self.port_in_use:
+                return None
             raise RuntimeError("Modbus server has not started")
         with self._verdict_lock:
             if not self._accepting:
@@ -307,6 +350,7 @@ class ModbusService:
             "port": self.port,
             "unit_id": self.unit_id,
             "running": running,
+            "port_in_use": self.port_in_use,
             "writes": self.store.writes if self.store is not None else 0,
             "verdict_valid": self._verdict_mono is not None,
             "verdict_cleared": (self.store.verdict_cleared

@@ -360,7 +360,7 @@ def test_stall_limit_does_not_grow_with_a_low_frame_rate(fps):
     assert sources.build_sources(config)[0]._stall_s == 5.0
 
 
-def test_occupied_port_stops_the_app_instead_of_reporting_ok():
+def test_occupied_port_is_reported_and_the_app_keeps_running():
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))
         busy.listen()
@@ -372,8 +372,9 @@ def test_occupied_port_stops_the_app_instead_of_reporting_ok():
             "web": {"enabled": False}})
         app = InspectionApp(config, detector=Detector(),
                             capture_factory=Camera().factory)
-        with pytest.raises(RuntimeError, match="Modbus server failed to start"):
-            app.run(duration_s=2)
+        summary = app.run(duration_s=1)
+    assert summary["frames_processed"] > 0 and summary["status"] == "degraded"
+    assert summary["modbus"]["port_in_use"] and summary["modbus"]["writes"] == 0
 
 
 def test_config_schema_accepts_the_limit():

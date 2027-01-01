@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import socket
 import sys
+import threading
 import time
 
 import numpy as np
@@ -16,9 +17,13 @@ APP_DIR = Path(__file__).parents[1]
 sys.path.insert(0, str(APP_DIR))
 try:
     from core_inspection.modbus_map import HR_COUNT, ModbusFrame
+    from core_inspection import modbus_server
     from core_inspection.modbus_server import ModbusService
+    from core_inspection.rules import Verdict
 finally:
     sys.path.remove(str(APP_DIR))
+
+OK, NG = Verdict("OK", "", ()), Verdict("NG", "", ())
 
 
 @pytest.fixture
@@ -125,20 +130,74 @@ def test_stopping_another_service_does_not_stop_this_server(service):
         assert not client.read_holding_registers(0, count=HR_COUNT, device_id=7).isError()
 
 
-def test_port_conflict_is_reported_and_does_not_leave_threads():
+def test_waits_for_a_port_that_another_app_uses(monkeypatch):
+    """The PLC reads the other app until that one stops. Then this app takes over by itself."""
+    monkeypatch.setattr(modbus_server, "PORT_RETRY_S", 0.05)
+    other = ModbusService({"enabled": True, "bind": "127.0.0.1", "port": 0, "unit_id": 7})
+    other.start()
+    port = other._server.transport.sockets[0].getsockname()[1]
+    service = ModbusService({"enabled": True, "bind": "127.0.0.1", "port": port, "unit_id": 7})
+    try:
+        other.apply_verdict(OK)
+        service.start()                         # does not fail
+        assert service.apply_verdict(NG) is None
+        status = service.status()
+        assert status["port_in_use"] and not status["running"] and status["error"] is None
+        with ModbusTcpClient("127.0.0.1", port=port) as client:
+            assert client.read_coils(0, count=2, device_id=7).bits[:2] == [False, True]
+        other.stop()
+        deadline = time.monotonic() + 5
+        while service.status()["port_in_use"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        with ModbusTcpClient("127.0.0.1", port=port) as client:
+            # Nothing of the other app is left, and nothing old of this one.
+            assert client.read_coils(0, count=2, device_id=7).bits[:2] == [False, False]
+            service.apply_verdict(NG)
+            assert client.read_coils(0, count=2, device_id=7).bits[:2] == [True, False]
+    finally:
+        other.stop()
+        service.stop()
+    assert not service._server_thread.is_alive() and not service._beat_thread.is_alive()
+
+
+def test_two_apps_that_start_together_never_share_the_port(monkeypatch):
+    monkeypatch.setattr(modbus_server, "PORT_RETRY_S", 0.05)
+    for _ in range(10):
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+        both = [ModbusService({"enabled": True, "bind": "127.0.0.1", "port": port})
+                for _ in range(2)]
+        starts = [threading.Thread(target=one.start) for one in both]
+        for start in starts:
+            start.start()
+        for start in starts:
+            start.join()
+        try:
+            assert sorted(one.status()["port_in_use"] for one in both) == [False, True]
+        finally:
+            for one in both:
+                one.stop()
+
+
+def test_stopping_while_the_port_is_in_use_leaves_no_threads():
     with socket.socket() as occupied:
         occupied.bind(("127.0.0.1", 0))
         occupied.listen()
         service = ModbusService({"enabled": True, "bind": "127.0.0.1",
                                  "port": occupied.getsockname()[1]})
-        try:
-            with pytest.raises(RuntimeError, match="Modbus server failed to start"):
-                service.start()
-            assert service.error
-            assert service._beat_thread is None
-            assert not service._server_thread.is_alive()
-        finally:
-            service.stop()
+        service.start()
+        assert service.status()["port_in_use"]
+        service.stop()
+    assert not service._server_thread.is_alive() and not service._beat_thread.is_alive()
+
+
+def test_other_start_problems_are_still_reported():
+    service = ModbusService({"enabled": True, "bind": "192.0.2.1", "port": 15020})
+    with pytest.raises(RuntimeError, match="Modbus server failed to start"):
+        service.start()
+    assert not service._server_thread.is_alive() and service._beat_thread is None
 
 
 @pytest.mark.parametrize("fail_start", [False, True])
