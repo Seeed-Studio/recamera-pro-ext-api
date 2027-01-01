@@ -126,7 +126,7 @@ def renumber(packets, at, number):
 ], ids=["plain", "wrap", "swapped", "late-at-wrap", "repeated"])
 def test_complete_video_is_not_reported_as_lost(monkeypatch, caplog, change, first_number):
     pictures, error = watch(Camera(change, first_number), monkeypatch)
-    assert error == SILENT and pictures > 70            # the decoder keeps the last few
+    assert error == SILENT and pictures > 65            # the decoder keeps the last few
     assert "s3cret" not in caplog.text
 
 

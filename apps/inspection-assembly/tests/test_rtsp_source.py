@@ -206,7 +206,7 @@ def test_picture_that_was_waited_for_is_the_first_one_read(tmp_path, monkeypatch
     assert seen == [(1, 0.1), (2, 0.2)]
 
 
-@pytest.mark.parametrize("keyframe", [CUT, CUT + b"x" * 3_000_000])
+@pytest.mark.parametrize("keyframe", [CUT, CUT + b"x" * 3_000_000], ids=["small", "large"])
 def test_joining_inside_a_keyframe_connects_again(tmp_path, monkeypatch, keyframe):
     """The decoder reports no error, but every picture up to the next keyframe is bad."""
     timed_capture(tmp_path, monkeypatch, [("frame:0    pts:100000 pts_time:0.1", 1)],
@@ -218,7 +218,8 @@ def test_joining_inside_a_keyframe_connects_again(tmp_path, monkeypatch, keyfram
 
 @pytest.mark.parametrize("keyframe", [
     WHOLE, WHOLE + b"x" * 3_000_000,            # more than fits in the pipe
-    H265, H265 + b"\0\0\1", b"no start code"])
+    H265, H265 + b"\0\0\1", b"no start code"],
+    ids=["small", "large", "h265", "cut-at-a-start-code", "no-start-code"])
 def test_whole_keyframe_is_accepted_at_once(tmp_path, monkeypatch, keyframe):
     timed_capture(tmp_path, monkeypatch, [("frame:0    pts:100000 pts_time:0.1", 1)],
                   keyframe).close()
