@@ -94,10 +94,8 @@ class Camera:
             pass                                # the client has left
 
 
-def watch(camera, monkeypatch, external=True):
+def watch(camera):
     """How many pictures came, and the error that ended the connection."""
-    if external:
-        monkeypatch.setattr(module, "is_local_stream", lambda url: False)
     capture = module.FfmpegCapture(camera.url, width=64, height=48, read_timeout_s=4)
     pictures = 0
     try:
@@ -134,8 +132,8 @@ def renumber(packets, at, number):
     (lambda p: swap(p, 60, 4), 65500),
     (lambda p: p[:60] + p[57:58] + p[60:], 100),    # an old packet once more
 ], ids=["plain", "wrap", "swapped", "late-at-wrap", "repeated"])
-def test_complete_video_is_not_reported_as_lost(monkeypatch, caplog, change, first_number):
-    pictures, error = watch(Camera(change, first_number), monkeypatch)
+def test_complete_video_is_not_reported_as_lost(caplog, change, first_number):
+    pictures, error = watch(Camera(change, first_number))
     assert error == SILENT and pictures > 65            # the decoder keeps the last few
     assert "s3cret" not in caplog.text
 
@@ -147,27 +145,34 @@ def test_complete_video_is_not_reported_as_lost(monkeypatch, caplog, change, fir
     lambda p: renumber(p, 60, 5),
     lambda p: renumber(p, 60, 1060 + 40000),    # ffmpeg takes what comes after for old packets
 ], ids=["one", "many", "restart-higher", "restart-lower", "more-than-half-the-numbers"])
-def test_lost_data_ends_the_connection(monkeypatch, caplog, change):
+def test_lost_data_ends_the_connection(caplog, change):
     started = time.monotonic()
-    pictures, error = watch(Camera(change, 1000), monkeypatch)
+    pictures, error = watch(Camera(change, 1000))
     assert error == LOST and pictures < 60
     assert time.monotonic() - started < 4       # does not wait for the read timeout
     assert "s3cret" not in caplog.text + error and "127.0.0.1" not in error
 
 
-def test_loss_of_the_own_stream_is_noticed(monkeypatch):
-    """The camera drops data too when the app reads too slowly."""
-    camera = Camera(lambda p: p[:60] + p[61:])
-    assert watch(camera, monkeypatch, external=False)[1] == LOST
+@pytest.mark.parametrize("missed", [0, 10, 40])
+def test_time_counts_from_the_first_data_not_from_the_first_keyframe(missed):
+    """Otherwise waiting for a keyframe looks like late pictures, and the app reconnects."""
+    camera = Camera(lambda packets: [
+        (n, p) for n, p in packets if struct.unpack(">I", p[4:8])[0] >= missed * 9000])
+    capture = module.FfmpegCapture(camera.url, width=64, height=48, read_timeout_s=10)
+    try:
+        # Pictures 0 and 50 are keyframes, and there are ten per second.
+        assert capture.read().time_s == pytest.approx((50 - missed) / 10 if missed else 0, abs=0.25)
+    finally:
+        capture.close()
 
 
-def test_lost_sound_does_not_end_the_connection(monkeypatch):
-    pictures, error = watch(Camera(audio_gap=10), monkeypatch)
+def test_lost_sound_does_not_end_the_connection():
+    pictures, error = watch(Camera(audio_gap=10))
     assert error == SILENT and pictures > 65
 
 
-def test_lost_picture_data_next_to_sound_is_noticed(monkeypatch):
-    assert watch(Camera(lambda p: p[:60] + p[61:], audio_gap=10), monkeypatch)[1] == LOST
+def test_lost_picture_data_next_to_sound_is_noticed():
+    assert watch(Camera(lambda p: p[:60] + p[61:], audio_gap=10))[1] == LOST
 
 
 def test_loss_is_noticed_while_the_log_cannot_be_written():
@@ -208,8 +213,8 @@ def test_repeated_lines_count_and_are_logged_once(caplog):
 
 
 @pytest.mark.xfail(strict=True, reason="ffmpeg takes the packet after number 0 for the first one")
-def test_loss_right_after_number_zero_is_not_noticed(monkeypatch):
+def test_loss_right_after_number_zero_is_not_noticed():
     """Known limit, see the README: one loss in 65536 on average."""
     camera = Camera(lambda p: p[:61] + p[62:], first_number=65536 - 60)
     assert camera.packets[60][0] == 0
-    assert watch(camera, monkeypatch)[1] == LOST
+    assert watch(camera)[1] == LOST

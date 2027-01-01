@@ -87,11 +87,8 @@ def test_read_collects_a_full_frame_and_close_ends_ffmpeg(monkeypatch):
     assert proc.stdout.closed
 
 
-@pytest.mark.parametrize("url, options", [
-    (module.DEFAULT_SUB_STREAM, []),
-    ("rtsp://cam/1", ["-analyzeduration", "1000000"]),
-])
-def test_every_stream_starts_at_a_keyframe(monkeypatch, url, options):
+@pytest.mark.parametrize("url", [module.DEFAULT_SUB_STREAM, "rtsp://cam/1"])
+def test_every_stream_starts_at_a_keyframe(monkeypatch, url):
     calls = []
     monkeypatch.setattr(module.subprocess, "Popen",
                         lambda cmd, **kwargs: calls.append((cmd, kwargs)) or FakeProcess())
@@ -99,9 +96,11 @@ def test_every_stream_starts_at_a_keyframe(monkeypatch, url, options):
     [(cmd, kwargs)] = calls
     before, after = cmd[:cmd.index("-i")], cmd[cmd.index("-i"):]
     # Input options only count before -i.
-    assert before == ["ffmpeg", "-loglevel", "repeat+level+warning", "-rtsp_transport", "tcp", *options,
-                      "-reorder_queue_size", "8", "-allowed_media_types", "video",
-                      "-thread_type", "slice"]     # no frames held back
+    assert before == ["ffmpeg", "-loglevel", "repeat+level+warning", "-rtsp_transport", "tcp",
+                      *module.INPUT_OPTIONS]
+    # Without it, the own stream of a reCamera Pro counted its time from the first keyframe, and
+    # the app reconnected. A test camera does not show this.
+    assert "-copyts" in module.INPUT_OPTIONS
     assert after[after.index("-vsync") + 1] == "passthrough"
     filters = after[after.index("-vf") + 1]
     # Nothing before the first keyframe, however long that takes.

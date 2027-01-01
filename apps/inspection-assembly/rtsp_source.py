@@ -26,7 +26,6 @@ import select
 import subprocess
 import threading
 import time
-from urllib.parse import urlsplit
 
 import numpy as np
 
@@ -42,23 +41,26 @@ DEFAULT_SUB_STREAM = "rtsp://127.0.0.1:5554/live/1"
 DEFAULT_WIDTH = 640
 DEFAULT_HEIGHT = 480
 
-#: 外部摄像头探测 1 秒，不用默认的 5 秒：只影响首个画面的快慢。
-#: 相机自己的码流保持默认：它的关键帧间隔是 10 秒，探测太短可能等不到解码参数。
-EXTERNAL_INPUT = ["-analyzeduration", "1000000"]
-#: 服务器发不出去时会丢掉积压的数据，走 TCP 也一样；相机自己的码流在应用读得太慢时也会丢。
-#: 画面从此坏到下一个关键帧，解码器不报错。开了重排队列，ffmpeg 才会报告包序号有缺口，见
-#: `log_errors`。不收声音：ffmpeg 报丢包时不分音频和视频，只丢了声音也会反复重连。
-CHECK_PACKETS = ["-reorder_queue_size", "8", "-allowed_media_types", "video"]
+INPUT_OPTIONS = [
+    # 只影响首个画面的快慢：最多分析 1 秒，不测帧率。
+    "-analyzeduration", "1000000", "-fpsprobesize", "0",
+    # 时间从最早收到的数据算起。不加的话，没有声音时 ffmpeg 可能从第一个关键帧算起，等关键帧
+    # 的那段时间就成了延迟，会反复重连。在 reCamera Pro 上实测遇到过。
+    "-copyts",
+    # 服务器发不出去时会丢掉积压的数据，走 TCP 也一样；相机自己的码流在应用读得太慢时也会丢。
+    # 画面从此坏到下一个关键帧，解码器不报错。开了重排队列，ffmpeg 才会报告包序号有缺口，见
+    # `log_errors`。不收声音：ffmpeg 报丢包时不分音频和视频，只丢了声音也会反复重连。
+    "-reorder_queue_size", "8", "-allowed_media_types", "video",
+    # 不用按帧并行解码：它每多一个线程就压住一帧，4 帧/秒的摄像头会因此晚 1 秒以上，从时间戳
+    # 上看不出来。
+    "-thread_type", "slice",
+]
 #: H.264 解码器在关键帧之前什么都不交出来，所以分不清是没有视频还是没有关键帧。
 NO_KEYFRAME = ("no keyframe in %g s, so there is no result. Set the keyframe interval of the "
                "camera to 1-2 s. A camera that never sends keyframes cannot be used. If its "
                "interval is short, no video arrives: check the network")
 
 LOST_DATA = "the network lost video data"
-
-def is_local_stream(url: str) -> bool:
-    return urlsplit(url.strip()).hostname in ("127.0.0.1", "localhost", "::1")
-
 
 def filters(fps: float, scale: str, writer: int) -> str:
     """从第一个关键帧开始、限速、并把每帧时间（微秒）写进管道 `writer` 的滤镜。
@@ -146,10 +148,7 @@ class FfmpegCapture:
             # repeat：相同的行不合并成「Last message repeated」，不然会漏掉丢包的警告。
             "ffmpeg", "-loglevel", "repeat+level+warning",
             "-rtsp_transport", transport,
-            *([] if is_local_stream(url) else EXTERNAL_INPUT), *CHECK_PACKETS,
-            # 不用按帧并行解码：它每多一个线程就压住一帧，4 帧/秒的摄像头会因此晚 1 秒
-            # 以上，从时间戳上看不出来。
-            "-thread_type", "slice",
+            *INPUT_OPTIONS,
             "-i", url,
             "-an",
             "-vf", filters(self.fps, scale, writer), "-vsync", "passthrough",
