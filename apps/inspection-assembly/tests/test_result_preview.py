@@ -1,4 +1,5 @@
 """The picture in the "View results" window of the App Center."""
+import glob
 import re
 import sys
 import time
@@ -145,6 +146,73 @@ def test_runtime_hands_over_each_verdict_without_encoding():
     assert app.result_preview._problem() == source.error
     assert app.result_preview._latest[3].verdict == "OK"
     assert app.preview._jpeg is None and app.result_preview._jpeg == b""
+
+
+def border(jpeg):
+    return cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)[240, 1].astype(int)
+
+
+def test_result_that_does_not_reach_the_plc_is_not_shown_as_ok(preview):
+    port = [0]
+    preview._port_in_use = lambda: port[0]
+    offer(preview, OK)
+    assert np.abs(border(get(preview)[2]) - PENDING_COLOR).max() > 60
+    port[0] = 502
+    assert np.abs(border(get(preview)[2]) - PENDING_COLOR).max() < 30      # at once
+    assert preview.headers[-1] == ("PENDING", "port 502 in use, not on the PLC")
+    port[0] = 0
+    assert np.abs(border(get(preview)[2]) - PENDING_COLOR).max() > 60
+
+
+def fonts():
+    return [f for f in (result_preview.FONT, *glob.glob(
+        "/usr/share/fonts/**/NotoSansCJK-Regular.ttc", recursive=True)) if Path(f).is_file()]
+
+
+@pytest.mark.parametrize("chinese", [True, False])
+def test_model_classes_and_warnings_are_always_below_the_picture(monkeypatch, chinese):
+    if chinese:
+        pytest.importorskip("PIL")
+        if not fonts():
+            pytest.skip("no Chinese font here")
+        monkeypatch.setattr(result_preview, "FONT", fonts()[0])
+    else:
+        monkeypatch.setattr(result_preview, "FONT", "/missing.ttf")
+    made = []
+    real = result_preview.footer
+    monkeypatch.setattr(result_preview, "footer", lambda *a: made.append(a) or real(*a))
+    shown = result_preview.ResultPreview(STALE_S, model="steel/1", classes=("crazing", "划痕"))
+    empty = cv2.imdecode(np.frombuffer(get(shown)[2], np.uint8), cv2.IMREAD_COLOR)
+    offer(shown, OK)
+    picture = cv2.imdecode(np.frombuffer(get(shown)[2], np.uint8), cv2.IMREAD_COLOR)
+    assert made == [("steel/1", ("crazing", "划痕"), 0, 640)]      # drawn once
+    for image in (empty, picture):
+        assert image.shape[0] > 480 + 80 and image[480:].max() > 200
+    assert np.abs(empty[484:].astype(int) - picture[484:]).mean() < 3
+    conflict = real("steel/1", ("crazing",), 502, 640)
+    assert conflict.shape[0] >= picture.shape[0] - 480 + 2 * 22     # says what to do
+    assert conflict[:22, :, 0].max() < 150 < conflict[:22, :, 2].max()      # yellow
+
+
+def test_without_a_chinese_font_the_english_text_is_complete(monkeypatch):
+    monkeypatch.setattr(result_preview, "FONT", "/missing.ttf")
+    written = []
+    monkeypatch.setattr(cv2, "putText", lambda image, text, *_: written.append(text))
+    result_preview.footer("应用自带 bundled (x)", ("open", "short"), 502, 640)
+    text = " ".join(written)
+    assert text.isascii() and "Model: bundled (x) Finds: open, short A part must be" in text
+    assert text.startswith("Port 502 is in use by another app.")
+
+
+def test_a_long_class_list_is_wrapped_and_complete():
+    class Font:
+        def getlength(self, text):
+            return 8 * len(text)
+
+    text = "能识别 Finds: " + ", ".join(f"class_{i}" for i in range(80))
+    rows = result_preview.wrap(text, Font(), 624)
+    assert all(len(row) * 8 <= 624 for row in rows)
+    assert " ".join(rows).replace(" ", "") == text.replace(" ", "")
 
 
 def test_unusable_picture_is_shown_without_a_result(preview):

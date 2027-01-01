@@ -40,6 +40,7 @@ import logging
 import os
 import re
 import sys
+import textwrap
 import threading
 import time
 from contextlib import contextmanager
@@ -47,6 +48,7 @@ from urllib.parse import quote
 
 from kit.app import App, run_app
 
+import result_preview
 import rtsp_source
 from core_inspection.checks import reject_url_as_file
 from core_inspection.sources import redact_uri
@@ -308,6 +310,13 @@ class QualityInspectionApp(App):
         LOG.info("rules reloaded: min_score=%s min_defects=%s consecutive=%s",
                  self.min_score, self.min_defects, self.consecutive_frames)
 
+    def model_label(self) -> str:
+        """「查看结果」里显示的模型名称。"""
+        if self._model is NO_MODEL:
+            return "没有选择模型 no model"
+        return self._model.model_id or (
+            f"应用自带 bundled ({os.path.basename(self._model.path).split('.')[0]})")
+
     def _install_stop_handlers(self) -> None:
         import signal
 
@@ -339,9 +348,20 @@ class QualityInspectionApp(App):
             return {"service_only": False, "deployment": {"status": "starting"},
                     "video": None, "latest": None}
         health = service.health()
+        # 控制台把 workflow_id 和 error 显示在应用卡片上。
+        shown = self.model_label()
+        if model is not NO_MODEL:
+            shown = textwrap.shorten(f"{shown}: {', '.join(model.classes)}", 160, placeholder=" …")
+        deployment = {"status": "running", "target_fps": service.result_preview.fps,
+                      "workflow_id": shown}
+        if service.modbus.port_in_use:
+            # 卡片只显示前两行，所以先各写一句短的，全文在「详情」里。
+            deployment["error"] = {"message": " ".join(
+                line.format(port=service.modbus.port)
+                for line in ("Port {port} in use, not on the PLC.", *result_preview.PORT_IN_USE))}
         return {
             "service_only": False,
-            "deployment": {"status": "running", "target_fps": service.result_preview.fps},
+            "deployment": deployment,
             "preview": service.result_preview.describe(),
             "video": None,
             "latest": None,
@@ -382,7 +402,6 @@ class QualityInspectionApp(App):
                 % (self._model.path, DEFAULT_MODEL_PATH, DEFAULT_MODEL_PATH))
 
         from backends.rknn.detector import RknnDetector
-        from result_preview import PreviewingInspectionApp
 
         # 取帧口换成 ffmpeg 子进程：设备自带的 OpenCV 打不开 RTSP。采集线程、
         # 丢帧策略、失败重试仍然是 core 的（`rtsp_source.py`）。
@@ -395,10 +414,10 @@ class QualityInspectionApp(App):
                 nms_threshold=model["nms_threshold"],
                 onnx_sha256=model["onnx_sha256"], decoded=self._model.decoded)
             detector.warmup(1)
-        self._service = PreviewingInspectionApp(
+        self._service = result_preview.PreviewingInspectionApp(
             config, device_name=APP_ID, detector=detector,
             capture_factory=rtsp_source.capture_factory,
-            event_type=MANIFEST["x-event-type"])
+            event_type=MANIFEST["x-event-type"], model_label=self.model_label())
         self._service.web.json_routes.update({
             "/app-center/models": self.app_center_models,
             "/app-center/workflow-runtime": self.app_center_runtime})

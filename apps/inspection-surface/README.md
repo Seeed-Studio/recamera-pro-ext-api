@@ -25,6 +25,16 @@ external cameras and limits.
 
 The full register map is in [contracts/MODBUS.md](../inspection-assembly/contracts/MODBUS.md) (Chinese).
 
+## Run one inspection app at a time
+
+Assembly Inspection and Surface Inspection both use port 502. The firmware lets them run at the same time, but the PLC then
+reads only the app that was started first. The registers do not show which app that is.
+
+- Before you start one of them, stop the other one.
+- The app that does not get the port keeps running. Its card shows a red message. **View results** says
+  `port 502 in use, not on the PLC` in the picture and, below it, what to do. It then shows neither OK nor NG. MQTT still sends its results.
+- After you stop the other app, this one takes over the port within a few seconds. Both coils are 0 until its first result.
+
 ## Adding a model
 
 You need firmware V1.3.4 or later and two files for the model: an `.rknn` and its `.json`. All steps are in the web console
@@ -37,7 +47,9 @@ of the camera.
    **Prepare model**. Wait until the model is listed.
 5. Close the window. Open **Configure > Runtime**, enter the same ID in **Uploaded model**, and save.
 6. If the app is not running, select **Start**, or **Retry** if it failed.
-7. Put a part with a known defect in the picture: coil 0 must read 1. Then a good part: coil 1 must read 1. A model that was
+7. Open **View results**. Below the picture, check the name of the model and the classes it can find. The app runs any model
+   in the right format, and cannot tell whether it fits your product.
+8. Put a part with a known defect in the picture: coil 0 must read 1. Then a good part: coil 1 must read 1. A model that was
    converted wrongly can find nothing at all and judge every part OK. The app cannot tell this from good parts.
 
 Changing, removing and recovering models works as in
@@ -61,7 +73,7 @@ The classes and the input size come from the model. Adjust **Frozen defect score
 
 ## Limits
 
-- **Turn off the time overlay and other text on the picture.** With text on it, a covered lens may still be judged OK.
+- **Turn off the time and other text on the picture** in **OSD Settings**. With text on it, a covered lens may still be judged OK.
 - **No part in the picture can be judged OK**, for example only the conveyor. The line has to make sure that a part is there.
 - A lens that is only partly covered, and blurred or badly aimed pictures, can be judged OK.
 - **A smooth, even surface can get no result**, and both coils are 0. The check for covered lenses needs some contrast in
@@ -98,6 +110,14 @@ The classes and the input size come from the model. Adjust **Frozen defect score
 
 完整寄存器表见 [contracts/MODBUS.md](../inspection-assembly/contracts/MODBUS.md)。
 
+### 同一时间只运行一个质检应用
+
+“装配检测”和“表面质检”都用 502 端口。固件允许两个同时运行，但 PLC 只能读到先启动的那个，而且从寄存器看不出是哪一个。
+
+- 启动其中一个之前，先停止另一个。
+- 没有拿到端口的应用会继续运行，卡片上显示红色提示。**查看结果**的画面上写着 `port 502 in use, not on the PLC`，下方写明怎么处理，这时不显示合格或不合格。MQTT 仍会发送它的结果。
+- 停止另一个应用后，这个应用几秒内会接管端口。第一个结果出来之前，两个线圈都为 0。
+
 ### 添加模型
 
 相机固件需为 V1.3.4 或更高版本。模型有两个文件：`.rknn` 和对应的 `.json`。下面的步骤都在相机的网页上完成。
@@ -108,7 +128,8 @@ The classes and the input size come from the model. Adjust **Frozen defect score
 4. **模型配置（model.json）**选 `.json`，**模型文件**选 `.rknn`，点**准备模型**，等模型出现在列表里。
 5. 关闭窗口。打开**配置 → 运行时**，在**已上传的模型**里填写同一个 ID 并保存。
 6. 应用没有运行时点**启动**，启动失败过则点**重试**。
-7. 把一件已知有缺陷的工件放进画面，线圈 0 应为 1；再换一件合格的，线圈 1 应为 1。转换出错的模型可能什么都检不出，把每件都判为合格，应用分不清这和真的没有缺陷。
+7. 打开**查看结果**，核对画面下方的模型名称和它能识别的类别。只要格式正确，应用就会运行，它分不清模型适不适合你的产品。
+8. 把一件已知有缺陷的工件放进画面，线圈 0 应为 1；再换一件合格的，线圈 1 应为 1。转换出错的模型可能什么都检不出，把每件都判为合格，应用分不清这和真的没有缺陷。
 
 更换、删除和恢复模型的方法与[装配检测](../inspection-assembly/README.md#使用自己的模型)相同，只有一点不同：**已上传的模型**为空时，本应用不给结果。卸载应用不会删除模型，请先删除模型再卸载。
 
@@ -124,7 +145,7 @@ The classes and the input size come from the model. Adjust **Frozen defect score
 
 ### 限制
 
-- **请关掉画面上的时间等文字叠加。**有文字时，盖住镜头也可能判为合格。
+- **请在 OSD设置里关掉画面上的时间等文字。**有文字时，盖住镜头也可能判为合格。
 - **画面里没有工件时，可能判为合格**，例如只有传送带。有没有工件，要由产线确认。
 - 镜头只遮住一部分，或画面模糊、没对准时，可能判为合格。
 - **光滑均匀的表面可能没有结果**，两个线圈都为 0。检查镜头是否被盖住时，要求画面有一定的明暗变化。实测 225 张光滑钢面的局部图里有 30 张没有结果，1799 张有缺陷的图都有结果。请先用自己的合格品试。从侧面打光可以增加明暗变化。

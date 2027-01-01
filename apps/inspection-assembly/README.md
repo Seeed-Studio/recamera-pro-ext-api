@@ -25,6 +25,16 @@ Detects six kinds of PCB defects on the camera and reports OK or NG over MQTT an
 
 The full register map is in [contracts/MODBUS.md](contracts/MODBUS.md) (Chinese).
 
+## Run one inspection app at a time
+
+Assembly Inspection and Surface Inspection both use port 502. The firmware lets them run at the same time, but the PLC then
+reads only the app that was started first. The registers do not show which app that is.
+
+- Before you start one of them, stop the other one.
+- The app that does not get the port keeps running. Its card shows a red message. **View results** says
+  `port 502 in use, not on the PLC` in the picture and, below it, what to do. It then shows neither OK nor NG. MQTT still sends its results.
+- After you stop the other app, this one takes over the port within a few seconds. Both coils are 0 until its first result.
+
 ## Using your own model
 
 The app runs its bundled model unless another one is selected. From 0.1.7 on, a model can be pushed from the SenseCraft
@@ -59,6 +69,9 @@ first button only reports an error.
 twice a second. After 5 seconds without a new verdict it shows "No new picture", the time of the last one and, if known, the
 reason.
 
+The name of the model in use and the classes it can find are always shown below the picture and on the app card. Check them
+after every change of the model: the app runs any model in the right format and cannot tell whether it fits your product.
+
 ### Waiting for a keyframe
 
 After every start and reconnect, judging begins with the first keyframe of the video. After a start
@@ -75,6 +88,7 @@ of the picture at one brightness. A board that is almost blank can also fall und
 
 These are not recognized and can still be judged OK:
 
+- **A covered lens, if the time or other text is on the picture.** Turn that off in **OSD Settings**.
 - **No board in the picture**, for example only the conveyor. The line has to make sure that a board is there.
 - A lens that is not completely covered: a hand in front of it, light at the edges, or a dark corner.
 - Blurred, badly aimed or partly garbled pictures.
@@ -106,7 +120,10 @@ By default **Frame source** is the camera's own stream, and no setting is needed
 
 ### 0.1.8
 
-- No change for users. The program is now shared with the app Surface Inspection.
+- If port 502 is already in use, the app keeps running, says so under **View results**, and takes over the port when it is
+  free. Before, it stopped.
+- **View results** always shows the name of the model and the classes it can find.
+- The program is now shared with the app Surface Inspection. Run only one of them at a time.
 
 ### 0.1.7
 
@@ -191,6 +208,14 @@ Until you upgrade:
 
 完整寄存器表见 [contracts/MODBUS.md](contracts/MODBUS.md)。
 
+### 同一时间只运行一个质检应用
+
+“装配检测”和“表面质检”都用 502 端口。固件允许两个同时运行，但 PLC 只能读到先启动的那个，而且从寄存器看不出是哪一个。
+
+- 启动其中一个之前，先停止另一个。
+- 没有拿到端口的应用会继续运行，卡片上显示红色提示。**查看结果**的画面上写着 `port 502 in use, not on the PLC`，下方写明怎么处理，这时不显示合格或不合格。MQTT 仍会发送它的结果。
+- 停止另一个应用后，这个应用几秒内会接管端口。第一个结果出来之前，两个线圈都为 0。
+
 ### 使用自己的模型
 
 没有选择其他模型时，应用使用随包模型。从 0.1.7 起，可以从 SenseCraft 桌面应用推送模型（设备管理 → 推送模型与配置）。相机固件需为 V1.3.4 或更高版本。
@@ -210,6 +235,8 @@ Until you upgrade:
 
 应用卡片上的**查看结果**显示最近一次判定的画面，带结论和拍摄时间，每秒最多更新 2 次。超过 5 秒没有新判定时，显示“没有新画面”、上一张画面的时间，以及已知的原因（英文）。
 
+画面下方和应用卡片上一直显示当前模型的名称和它能识别的类别。每次换模型后请核对：只要格式正确，应用就会运行，它分不清模型适不适合你的产品。
+
 ### 等待关键帧
 
 每次启动和重连后，都从视频的第一个关键帧开始判定。启动后在此之前两个线圈都为 0；重连后线圈最多保持上一次的结果 5 秒，然后为 0。相机自己的码流和外部摄像头都是这样。30 秒等不到关键帧时，**查看结果**和日志会写明，应用随后重新连接。从不发送关键帧的摄像头（只用逐行刷新）不能使用。相机自己的码流每 10 秒一个关键帧，所以第一个结果最慢约需 10 秒。如果连上时正好在一个关键帧中间，应用会重新连接，等下一个关键帧。
@@ -220,6 +247,7 @@ Until you upgrade:
 
 下面几种识别不了，仍可能判为合格：
 
+- **画面上有时间等文字时，盖住镜头。**请在 **OSD设置**里关掉。
 - **画面里没有板子**，例如只有传送带。有没有板子，要由产线确认。
 - 镜头没有完全遮住：手挡在前面、边缘漏光、四角偏暗。
 - 模糊、没对准或局部花屏的画面。
@@ -240,7 +268,9 @@ Until you upgrade:
 
 #### 0.1.8
 
-- 使用上没有变化。程序改为与“表面质检”应用共用。
+- 502 端口已被占用时，应用继续运行，在**查看结果**里写明，端口空出来后自动接管。以前会直接退出。
+- **查看结果**里一直显示模型的名称和它能识别的类别。
+- 程序改为与“表面质检”应用共用。两个应用同一时间只运行一个。
 
 #### 0.1.7
 

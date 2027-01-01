@@ -12,18 +12,75 @@
 from __future__ import annotations
 
 import os
+import re
 import textwrap
 import threading
 import time
 import uuid
 from urllib.parse import parse_qs
 
+import numpy as np
+
 from core_inspection.app import InspectionApp
 from core_inspection.overlay import draw, encode_jpeg
+from core_inspection.rules import Verdict
 
 PLACEHOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "no_new_picture.png")
 OUTPUT = "original"     # 控制台对这个名字不做额外处理
+FONT = "/oem/usr/share/SourceHanSansCN.ttf"     # 固件自带，OpenCV 画不了中文
+WARNINGS = (
+    "画面里必须有工件：没有工件也可能判为合格。请关掉画面上的时间和文字，否则盖住镜头也可能判为合格。",
+    "A part must be in the picture: without one, the result can still be OK. Turn off the time "
+    "and text on the picture, or a covered lens can be judged OK too.")
+NOT_ON_PLC = Verdict("PENDING", "", ())
+
+
+PORT_IN_USE = (
+    "{port} 端口正被另一个应用使用，PLC 读到的不是本应用的结果。请在应用中心停止另一个质检应用，"
+    "本应用几秒后自动恢复。",
+    "Port {port} is in use by another app. The PLC does not read the results of this app. Stop the "
+    "other inspection app in the App Center; this app then recovers within a few seconds.")
+GREY, YELLOW = (235, 235, 235), (255, 210, 60)      # RGB
+
+
+def footer(model: str, classes: tuple, port: int, width: int):
+    """画面下面的说明：端口冲突、当前模型、它能识别的类别、使用前提。返回 BGR 图。"""
+    names = ", ".join(classes)
+    lines = [(line.format(port=port), YELLOW) for line in PORT_IN_USE if port]
+    lines += [(f"模型 Model: {model}", GREY), (f"能识别 Finds: {names}", GREY)]
+    lines += [(line, GREY) for line in WARNINGS]
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+        font = ImageFont.truetype(FONT, 16)
+    except (ImportError, OSError):      # 没有字库时只写英文
+        import cv2
+
+        rows = [(row, color) for line, color in lines
+                for row in textwrap.wrap(re.sub(r"[\u2e80-\uffef]+ ?", "", line), 70)
+                if not re.search(r"[\u2e80-\uffef]{9}", line)]
+        image = np.full((len(rows) * 22 + 12, width, 3), 32, np.uint8)
+        for i, (row, color) in enumerate(rows):
+            cv2.putText(image, row, (8, 22 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                        color[::-1], 1, cv2.LINE_AA)
+        return image
+    rows = [(row, color) for line, color in lines for row in wrap(line, font, width - 16)]
+    image = Image.new("RGB", (width, len(rows) * 22 + 12), (32, 32, 32))
+    pen = ImageDraw.Draw(image)
+    for i, (row, color) in enumerate(rows):
+        pen.text((8, 4 + 22 * i), row, font=font, fill=color)
+    return np.asarray(image)[..., ::-1]
+
+
+def wrap(text: str, font, width: int) -> list[str]:
+    """按实际宽度换行。英文在空格处断开，中文在字间断开。"""
+    rows, row = [], ""
+    for piece in re.findall(r"[\u2e80-\uffef]|[^\s\u2e80-\uffef]+\s*|\s+", text):
+        if row and font.getlength(row + piece.rstrip()) > width:
+            rows.append(row.rstrip())
+            row = ""
+        row += piece
+    return [*rows, row.rstrip()]
 
 
 def clock(captured_mono: float) -> str:
@@ -34,14 +91,18 @@ def clock(captured_mono: float) -> str:
 class ResultPreview:
     fps = 2         # 每秒最多编码几次，也是告诉控制台的取图频率
 
-    def __init__(self, stale_s: float, note=lambda: "", problem=lambda: "") -> None:
+    def __init__(self, stale_s: float, note=lambda: "", problem=lambda: "",
+                 port_in_use=lambda: 0, model: str = "", classes: tuple = ()) -> None:
         self.pipeline_id = uuid.uuid4().hex     # 每次启动都变，旧的 ETag 随之失效
         self._stale_s = float(stale_s)
         self._note = note           # 画面上要一并说明的话
         self._problem = problem     # 没有新画面的原因
+        self._port_in_use = port_in_use     # 被别的应用占着的 Modbus 端口，没有则为 0
+        self._model = (model, classes)
+        self._footer = (None, None)     # ((端口, 宽度), 图)
         self._latest = None         # (拍摄时刻, 画面, 检测框, 判定)
         self._lock = threading.Lock()
-        self._shown = (None, None, None)    # 缓存里的图：(是否新画面, 拍摄时刻, 原因)
+        self._shown = (None, None, None, 0)     # 缓存里的图：(是否新画面, 拍摄时刻, 原因, 端口)
         self._jpeg = b""
         self._seq = 0
         self._encoded_at = 0.0
@@ -63,16 +124,19 @@ class ResultPreview:
         captured = latest[0] if latest else None
         fresh = captured is not None and self._fresh(captured)
         problem = "" if fresh else self._problem()
-        if self._shown == (fresh, captured, problem):
+        port = self._port_in_use()
+        if self._shown == (fresh, captured, problem, port):
             return
         if fresh:
-            shown_fresh, shown_captured, _ = self._shown
-            if (shown_fresh and self._fresh(shown_captured)
+            shown_fresh, shown_captured, _, shown_port = self._shown
+            if (shown_fresh and shown_port == port and self._fresh(shown_captured)
                     and time.monotonic() - self._encoded_at < 1.0 / self.fps):
                 return
             _, frame, detections, verdict = latest
-            image = draw(frame, detections, verdict,
-                         f"{clock(captured)}{self._note()} | {verdict.reason}")
+            header = f"{clock(captured)}{self._note()} | {verdict.reason}"
+            if port:        # 结论没有送到 PLC，不能显示成合格或不合格
+                verdict, header = NOT_ON_PLC, f"port {port} in use, not on the PLC"
+            image = draw(frame, detections, verdict, header)
         else:
             import cv2
 
@@ -84,8 +148,11 @@ class ResultPreview:
             for i, line in enumerate(textwrap.wrap(problem, 66)[:5]):
                 cv2.putText(image, line, (20, 370 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX,
                             0.5, (200, 200, 200), 1, cv2.LINE_AA)
-        self._jpeg = encode_jpeg(image)
-        self._shown = (fresh, captured, problem)
+        key = (port, image.shape[1])
+        if self._footer[0] != key:
+            self._footer = (key, footer(*self._model, *key))
+        self._jpeg = encode_jpeg(np.vstack((image, self._footer[1])))
+        self._shown = (fresh, captured, problem, port)
         self._seq += 1
         self._encoded_at = time.monotonic()
 
@@ -109,10 +176,12 @@ class ResultPreview:
 class PreviewingInspectionApp(InspectionApp):
     """core 的检测流程，只把固定频率的预览编码换成按需编码。"""
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *args, model_label: str = "", **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.result_preview = ResultPreview(self.modbus.stale_frame_s, self._delay_note,
-                                            self._source_problem)
+                                            self._source_problem,
+                                            lambda: self.modbus.port_in_use and self.modbus.port,
+                                            model_label, tuple(self.config["classes"]))
         self.web.raw_routes["/app-center/workflow-preview"] = self.result_preview.respond
 
     def _delay_note(self) -> str:

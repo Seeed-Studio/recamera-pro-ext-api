@@ -252,6 +252,22 @@ def test_messages_carry_the_type_of_the_app(app_module, camera, monkeypatch):
         "inspection-surface": "surface_inspection_result"}[app_module.APP_ID], "NG")]
 
 
+def test_runtime_says_when_the_plc_reads_another_app(app_module, camera, monkeypatch):
+    camera()
+    app = make_app(app_module, model_id="line/v2")
+    app.prepare_runtime()
+    deployment = app.app_center_runtime()["deployment"]
+    assert "error" not in deployment and deployment["workflow_id"] == "line/v2: scratch, dent"
+    modbus = app._service.modbus
+    monkeypatch.setattr(modbus, "port_in_use", True)
+    message = app.app_center_runtime()["deployment"]["error"]["message"]
+    assert f"{modbus.port} 端口正被另一个应用使用，PLC 读到的不是本应用的结果" in message
+    assert f"Port {modbus.port} is in use by another app" in message and "{" not in message
+    assert app._service.result_preview._port_in_use() == modbus.port
+    assert app._service.health()["status"] == "degraded"
+    assert app._service.result_preview._model == ("line/v2", ("scratch", "dent"))
+
+
 @pytest.fixture
 def without_model(app_module, monkeypatch):
     monkeypatch.setattr(app_module, "CLASSES", ())
@@ -284,6 +300,7 @@ def test_without_a_model_the_app_starts_but_never_judges(without_model, monkeypa
     assert told == "no model, see app card"     # longer text is cut off in the picture
     assert service.result_preview._latest[3].verdict == "PENDING"
     assert app.app_center_models() == {"validation": {}}
+    assert app.app_center_runtime()["deployment"]["workflow_id"] == "没有选择模型 no model"
 
 
 def test_the_placeholder_never_judges(app_module, camera):

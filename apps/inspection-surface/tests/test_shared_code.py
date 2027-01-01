@@ -61,6 +61,16 @@ def test_settings_differ_only_where_the_apps_do():
         assert MANIFEST[key] == base[key], key
 
 
+def test_status_ports_differ():
+    """The App Center reads each app through its own port, also while both run."""
+    def port(app):
+        manifest = json.loads((REPO_DIR / "apps" / app / "manifest.json").read_text())
+        return next(i["default"] for g in manifest["config_schema"]["groups"]
+                    for i in g["items"] if i["key"] == "port")
+
+    assert port(APP_DIR.name) != port(MANIFEST["x-shares-app"])
+
+
 def test_shared_tests_pass_for_this_app(package):
     repo = package.parents[1]
     env = {**os.environ, "PYTHONPATH": f"{repo}{os.pathsep}{repo / 'market'}",
