@@ -37,6 +37,12 @@ desktop app (Devices, Push Model & Config). It needs firmware V1.3.4 or later.
 - The camera keeps up to four pushed models, but at most three of them fp16: a fourth one does not fit in the memory set
   aside for the app and is refused. INT8 models need less. The setting **Uploaded model** holds the ID of the one in use. Enter an earlier
   ID to go back to it, or clear the field for the bundled model. The app restarts, and both coils are 0 until the first result.
+- To delete a pushed model, stop the app, select **Workflow models** on its card, open
+  **Model details** of the model, and select **Remove model**. If that
+  model is the one in use, first clear **Uploaded model** or enter another ID; otherwise the app does not start. The
+  desktop app can also remove all models that are not in use when it pushes a new one.
+- **Uninstalling the app does not delete pushed models**, and they still take up storage. Delete them before you uninstall:
+  the list is only on the card of the app. If it is already uninstalled, install 0.1.7 or later again to see them.
 - If the model cannot be loaded or has another output format, the app does not start. It does not fall back to the bundled
   model by itself. To recover, open **Configure > Runtime**, clear **Uploaded model**, save, and select **Retry** on the
   app card.
@@ -111,6 +117,10 @@ By default **Frame source** is the camera's own stream, and no setting is needed
 - The app no longer starts with a network address other than RTSP, such as `http://`, as the frame source. The log gives
   the reason.
 - To go back to 0.1.6, uninstall the app first. Settings are kept. Installing 0.1.6 directly over 0.1.7 is refused.
+  Pushed models stay on the camera; to delete them, do so before uninstalling.
+- If you save settings while 0.1.6 is installed, the settings that are new in 0.1.7 are lost. After the next upgrade the
+  app uses the bundled model again, and **Check for late pictures** is on. Enter the ID in **Uploaded model** again to go
+  back to your model.
 
 ### 0.1.6
 
@@ -175,6 +185,8 @@ Until you upgrade:
 - 用 edge-inspection-assembly 仓库的 `platforms/rknn/export_recamera_model.py` 转换模型。它生成 `.rknn` 和一份 `.json` 说明（类别、输入尺寸、哈希），推送时两个一起选。
 - 每次换模型后，先用一块已知有缺陷的板子试一次，线圈 0 应为 1。转换出错的模型可能什么都检不出，把每块板都判为合格，应用分不清这和真的没有缺陷。
 - 相机最多保留 4 个推送的模型，其中 fp16 最多 3 个：第 4 个超出给应用预留的内存，会被拒绝。INT8 占用较少。设置项**已上传的模型**保存正在使用的模型 ID。填回以前的 ID 就能换回去，清空则使用随包模型。应用会重启，第一个结果出来之前两个线圈都为 0。
+- 删除推送的模型：先停止应用，点应用卡片上的**工作流模型**，展开该模型的**模型详情**，再点**移除模型**。如果删的是正在使用的模型，要先清空**已上传的模型**或填另一个 ID，否则应用启动不了。桌面应用推送新模型时，也可以一并删除所有未使用的模型。
+- **卸载应用不会删除推送的模型**，它们仍占用存储空间。请在卸载前删除，因为模型列表只在应用卡片上。已经卸载的，要重新安装 0.1.7 或更高版本才能看到它们。
 - 模型加载失败或输出格式不符时，应用不会启动，也不会自动改用随包模型。恢复办法：打开**配置 → 运行时**，清空**已上传的模型**并保存，再点应用卡片上的**重试**。
 - 应用卡片的**详情**里有失败原因。相机自动重试 3 次后，卡片只显示 `restart budget exhausted`，点一次**重试**就能再看到原因。
 - 模型没有签名，只推送可信来源的模型。
@@ -226,7 +238,8 @@ Until you upgrade:
 - 外部摄像头的密码不再出现在应用日志里。以前写下的日志里仍然有。
 - 推送的模型不能用时，应用卡片的详情会写明原因和恢复办法。
 - 取帧地址填 `http://` 等非 RTSP 的网络地址时，应用不再启动，日志会写明原因。
-- 从 0.1.7 退回 0.1.6：需要先卸载，设置会保留；直接在 0.1.7 上安装 0.1.6 会被拒绝。
+- 从 0.1.7 退回 0.1.6：需要先卸载，设置会保留；直接在 0.1.7 上安装 0.1.6 会被拒绝。推送的模型会留在相机上，要删除请在卸载前删。
+- 在 0.1.6 上保存过设置的话，0.1.7 新增的设置会丢失。再升级后，应用改用随包模型，**检查画面延迟**为打开。要换回自己的模型，在**已上传的模型**里重新填写它的 ID。
 
 #### 0.1.6
 
