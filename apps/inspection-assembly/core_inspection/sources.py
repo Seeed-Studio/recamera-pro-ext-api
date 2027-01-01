@@ -97,6 +97,7 @@ class FrameSource:
         self._max_read_failures = max_read_failures
         self._reconnect_s = float(reconnect_s)
         self._stall_s = float(stall_s)
+        self._late_first_frame = False    # 上一次连接因第一帧迟到被丢弃
         self._queue: queue.Queue = queue.Queue(maxsize=1 if spec.is_live else 2)
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -149,7 +150,8 @@ class FrameSource:
         """从 capture 读帧，直到结束、断开或被停止。"""
         interval = 1.0 / float(self.spec.fps) if self.spec.fps else 0.0
         failures = 0
-        last_arrival: float | None = None
+        last_arrival = time.monotonic()    # 从连上算起，第一帧之前的停顿也要查
+        first = True
         next_deadline = time.monotonic()
         try:
             while not self._stop.is_set():
@@ -185,7 +187,15 @@ class FrameSource:
                     # 停顿之后，旧连接会先吐出缓冲里停顿之前的画面，拿去判定就成了
                     # 一条假的新结果。整条连接丢掉重开，缓冲随之作废。
                     now = captured_ns / 1e9
-                    if last_arrival is not None and now - last_arrival > self._stall_s:
+                    stalled = now - last_arrival > self._stall_s
+                    excused = False
+                    if first:
+                        # 摄像头可能每次都要很久才出第一帧。丢过一次之后放行一次，
+                        # 否则永远连不上。
+                        excused = self._late_first_frame
+                        self._late_first_frame = stalled and not excused
+                        first = False
+                    if stalled and not excused:
                         self.error = (f"{self.spec.stream_id}: no frame for "
                                       f"{now - last_arrival:.1f}s")
                         break
@@ -267,7 +277,6 @@ def build_sources(config: dict[str, Any], capture_factory=open_capture
                   ) -> list[FrameSource]:
     """按 config 的 `sources[]` 建全部源，不 start。"""
     stale_s = float(config.get("modbus", {}).get("stale_frame_s", 5.0))
-    # 低帧率源的正常帧间隔不能算停顿。
     return [FrameSource(SourceSpec.from_config(entry), capture_factory,
-                        stall_s=max(stale_s, 3.0 / float(entry.get("fps") or 30.0)))
+                        stall_s=stale_s)
             for entry in config["sources"]]

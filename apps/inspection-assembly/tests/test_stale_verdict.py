@@ -326,48 +326,70 @@ def test_silent_connection_ends_the_read_so_the_source_reconnects(monkeypatch):
     capture.release()
 
 
-def test_old_frames_after_a_stall_are_dropped_with_their_connection():
-    """The old connection still holds pictures from before the stall, at any speed."""
-    OLD, NEW = 2, 3
+def judged_frames(*connections, **options):
+    """Read each connection's [(delay, value), ...] and return the frames kept."""
+    connections = list(connections)
+    released = []
 
     class Capture:
         def __init__(self, steps):
             self.steps = iter(steps)
-            self.released = False
 
         def read(self):
             step = next(self.steps, None)
             if step is None:
-                source._stop.set()
+                if not connections:
+                    source._stop.set()
                 return False, None
             time.sleep(step[0])
             return True, np.full((4, 4, 3), step[1], np.uint8)
 
         def release(self):
-            self.released = True
+            released.append(self)
 
     def reopen(spec):
-        if not captures:
+        if not connections:
             source._stop.set()
-            raise sources.SourceError("no more captures")
-        return captures.pop(0)
+            raise sources.SourceError("no more connections")
+        return Capture(connections.pop(0))
 
-    first = Capture([(0, 1), (0.5, OLD)] + [(0.08, OLD)] * 50)
-    captures = [first, Capture([(0, NEW), (0, NEW)])]
     source = FrameSource(SourceSpec("cam", "rtsp://x/y", "rtsp", fps=10),
-                         capture_factory=reopen,
-                         reconnect_s=0.01, stall_s=0.3)
+                         capture_factory=reopen, max_read_failures=1,
+                         reconnect_s=0.01, **{"stall_s": 0.3, **options})
     kept = []
     source._offer = lambda frame, meta: kept.append(int(frame[0, 0, 0]))
     source._run()
-    assert kept == [1, NEW, NEW]
-    assert first.released and source.reconnects == 1
+    return kept, source, released
 
 
-def test_low_frame_rate_is_not_a_stall():
-    config = {"sources": [{"stream_id": "cam", "uri": "rtsp://x/y", "fps": 1}],
-              "modbus": {"stale_frame_s": 0.5}}
-    assert sources.build_sources(config)[0]._stall_s == 3.0
+OLD = 99
+
+
+def test_old_frames_after_a_stall_are_dropped_with_their_connection():
+    """The old connection still holds pictures from before the stall, at any speed."""
+    kept, source, released = judged_frames(
+        [(0, 1), (0.5, OLD)] + [(0.08, OLD)] * 50, [(0, 2), (0, 3)])
+    assert kept == [1, 2, 3]
+    assert len(released) == 2
+
+
+def test_stall_before_the_first_frame_also_drops_the_connection():
+    kept, _, _ = judged_frames([(0.5, OLD), (0, OLD)], [(0, 1), (0, 2)])
+    assert kept == [1, 2]
+
+
+def test_camera_with_a_slow_first_frame_still_connects():
+    """A late first frame is accepted only right after one that was dropped."""
+    kept, _, _ = judged_frames([(0.5, OLD)], [(0.5, 1), (0, 2), (0.5, OLD)],
+                               [(0.5, OLD)], [(0.5, 3), (0, 4)])
+    assert kept == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("fps", [0.2, 0.5, 10])
+def test_stall_limit_does_not_grow_with_a_low_frame_rate(fps):
+    config = {"sources": [{"stream_id": "cam", "uri": "rtsp://x/y", "fps": fps}],
+              "modbus": {"stale_frame_s": 5.0}}
+    assert sources.build_sources(config)[0]._stall_s == 5.0
 
 
 def test_occupied_port_stops_the_app_instead_of_reporting_ok():
