@@ -1,15 +1,15 @@
 {
   "id": "inspection-assembly",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "manifest_version": 2,
   "release": {
-    "sequence": 4,
+    "sequence": 5,
     "channel": "stable"
   },
   "name": "Assembly Inspection",
   "name_zh": "装配检测",
-  "description": "Industrial printed circuit board defect detection and OK/NG quality inspection application. Executes YOLOX-tiny (640x640) on the RV1126B NPU to detect six PCB defect classes: open circuit, short circuit, mousebite, spur, excessive copper, and pin-hole. Emits frame-level pass/fail verdicts and bounding boxes via three synchronized interfaces: MQTT result topics, a Modbus TCP register block for industrial PLCs, and a local HTTP monitoring service with health metrics.",
-  "description_zh": "工业印刷电路板（PCB）缺陷检测与 OK/NG 质量判定应用。在 RV1126B NPU 上运行 YOLOX-tiny 模型（640×640），检测开路、短路、缺口、毛刺、残铜及针孔等 6 类缺陷。判定引擎生成单帧综合裁决，并通过三种标准接口同步输出：MQTT 结果主题、面向工业 PLC 的 Modbus TCP 寄存器映射，以及提供健康指标的本地 HTTP 监控服务。",
+  "description": "Industrial printed circuit board defect detection and OK/NG quality inspection application. Executes YOLOX-tiny (640x640) on the RV1126B NPU to detect six PCB defect classes: open circuit, short circuit, mousebite, spur, excessive copper, and pin-hole. Emits frame-level pass/fail verdicts and bounding boxes via three synchronized interfaces: MQTT result topics, a Modbus TCP register block for industrial PLCs, and a local HTTP monitoring service with health metrics. Modbus coil 0 is NG and coil 1 is OK. The settings text in 0.1.5 and earlier had them swapped: if you wired a PLC from that text, check the wiring.",
+  "description_zh": "工业印刷电路板（PCB）缺陷检测与 OK/NG 质量判定应用。在 RV1126B NPU 上运行 YOLOX-tiny 模型（640×640），检测开路、短路、缺口、毛刺、残铜及针孔等 6 类缺陷。判定引擎生成单帧综合裁决，并通过三种标准接口同步输出：MQTT 结果主题、面向工业 PLC 的 Modbus TCP 寄存器映射，以及提供健康指标的本地 HTTP 监控服务。Modbus 线圈 0 是 NG、线圈 1 是 OK；0.1.5 及更早版本的设置说明把两者写反了，如果按旧说明接过 PLC，请检查接线。",
   "author": "Seeed edge-inspection-assembly",
   "image": "/appcenter/apps/inspection-assembly.png",
   "icon": {
@@ -377,8 +377,8 @@
             "title": "Serve Modbus TCP",
             "title_zh": "开启 Modbus TCP",
             "default": true,
-            "help": "Expose the verdict as Modbus TCP holding registers and coils so a PLC can read it without a broker. Register map is in the project's contracts/MODBUS.md: HR 0-11 carry the verdict, counts and heartbeat, coil 0 is OK and coil 1 is NG.",
-            "help_zh": "把判定以 Modbus TCP 的保持寄存器与线圈暴露出去，PLC 不需要 broker 也能读。寄存器表见项目的 contracts/MODBUS.md：HR 0-11 是判定、计数与心跳，线圈 0 是 OK、线圈 1 是 NG。"
+            "help": "Expose the verdict as Modbus TCP holding registers and coils so a PLC can read it without a broker. Coil 0 is NG and coil 1 is OK. When both are 0 there is no valid result, for example before the first frame: never treat that as a pass. If frames stop arriving, the coils keep the last verdict. HR 0-11 carry defect class, counts, position, heartbeat and size; the register map is in contracts/MODBUS.md. This text had the two coils swapped in 0.1.5 and earlier. The coils themselves have not changed. If you wired a PLC from the old text, check the wiring.",
+            "help_zh": "把判定以 Modbus TCP 的保持寄存器与线圈暴露出去，PLC 不需要 broker 也能读。线圈 0 是 NG、线圈 1 是 OK。两个都为 0 表示没有有效结果（例如第一帧还没处理完），不能当合格。画面中断时，线圈会停在最后一次判定。HR 0-11 是缺陷类别、计数、位置、心跳与尺寸，寄存器表见 contracts/MODBUS.md。0.1.5 及更早版本的这段说明把两个线圈写反了，线圈本身的输出没有变；如果按旧说明接过 PLC，请检查接线。"
           },
           {
             "key": "modbus_port",
