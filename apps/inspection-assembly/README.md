@@ -83,9 +83,10 @@ These are not recognized and can still be judged OK:
 
 By default **Frame source** is the camera's own stream, and no setting is needed. With an external RTSP camera:
 
-- **Do not use an external camera to release parts.** After the network stalls, pictures can be damaged for a short time, up
-  to the next keyframe, and the app does not notice. A damaged picture can be judged OK. The camera's own stream does not
-  cross the network and is not affected.
+- **Do not use an external camera to release parts.** If the network loses video data, the app reconnects, and there is
+  no result until the next keyframe. It cannot notice pictures that the camera itself leaves out before it sends them: the
+  pictures after that can be damaged up to the next keyframe and still be judged OK. The camera's own stream does not cross
+  the network and is not affected.
 - Pictures that arrive more than 2.5 seconds late are not judged, and both coils are 0. If that lasts for about 6 seconds,
   the app reconnects. On a network that is too slow there may be no verdict at all.
 - 5 seconds is not a hard limit for the age of a picture. With the default settings the worst case is about 7.5 seconds,
@@ -107,6 +108,7 @@ By default **Frame source** is the camera's own stream, and no setting is needed
   the network. A value saved before is not taken over; the default is 8129.
 - The app checks how late the pictures are; see **Using an external camera**. Before, on a slow or unstable network,
   pictures from more than ten seconds ago could be judged OK.
+- The app reconnects when the network loses data of an external camera. Before, damaged pictures could be judged OK.
 - Judging begins with the first keyframe, for the camera's own stream too. Before, with H.265, grey or garbled pictures
   right after connecting could be judged OK. The same could happen with H.264 cameras that split a picture into slices.
 - All black, white or grey pictures give no result. Before, they were judged OK. MQTT messages can now have the
@@ -218,7 +220,7 @@ Until you upgrade:
 
 **取帧地址**默认是相机自己的码流，不需要设置。改成外部 RTSP 摄像头时：
 
-- **不要用外部摄像头控制放行。**网络卡顿后，画面可能短时损坏，直到下一个关键帧，应用发现不了，损坏的画面可能被判为合格。相机自己的码流不经过网络，不受影响。
+- **不要用外部摄像头控制放行。**网络丢了视频数据时，应用会重新连接，到下一个关键帧之前没有结果。但如果是摄像头自己在发送前丢掉了画面，应用发现不了：之后的画面可能是坏的，直到下一个关键帧，仍可能判为合格。相机自己的码流不经过网络，不受影响。
 - 画面晚到超过 2.5 秒就不判定，两个线圈都为 0。持续约 6 秒降不下来会自动重连。网络太慢时，可能一直没有判定。
 - 5 秒不是画面年龄的绝对上限。默认设置下最坏约 7.5 秒，出现在断网恢复后带宽又刚好不够的时候。
 - 请把摄像头的关键帧间隔设为 1–2 秒。要等到关键帧才有第一个结果。
@@ -234,6 +236,7 @@ Until you upgrade:
 - 模型推理成功一次后才报告“就绪”。以前模型损坏时也会先报就绪。
 - 设置项**状态端口**不能再填 0，应用中心要通过它读取应用状态。该端口仍然不对网络开放。以前保存的值不会沿用，默认 8129。
 - 应用会检查画面晚到多少，见**使用外部摄像头**。以前网络变慢或反复断开时，十几秒前的画面也可能被判为合格。
+- 网络丢了外部摄像头的视频数据时，应用会重新连接。以前损坏的画面可能被判为合格。
 - 从第一个关键帧开始判定，相机自己的码流也一样。以前用 H.265 时，刚连上的灰屏或花屏画面可能被判为合格；一帧分多个切片的 H.264 摄像头也有这种情况。
 - 全黑、全白或全灰的画面不再判为合格，而是没有结果。MQTT 消息的结论可能是 `PENDING`（版本 2.1.0），请按没有检验处理。
 - 相机自己的码流不再为了凑够**推理限速**而重复画面。码流每秒 6 帧，就每秒判定 6 次，连续帧数也按真实画面计算。

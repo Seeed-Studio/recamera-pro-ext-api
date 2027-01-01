@@ -1,0 +1,144 @@
+"""Lost RTP packets of an external camera, with a real ffmpeg.
+
+ffmpeg says so only in its log. Its wording is not an interface, so these tests have to run
+with the ffmpeg of every firmware the app supports: put it first in PATH. They are skipped
+without ffmpeg.
+"""
+import base64
+import importlib.util
+import re
+import shutil
+import socket
+import struct
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+APP_DIR = Path(__file__).parents[1]
+sys.path.insert(0, str(APP_DIR))
+spec = importlib.util.spec_from_file_location("lost_data_rtsp_source", APP_DIR / "rtsp_source.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+sys.path.remove(str(APP_DIR))
+
+pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="no ffmpeg")
+CLIP = Path(__file__).parent / "data" / "plain-i-frames.h265"      # 80 pictures
+
+
+def rtp_packets(first_number):
+    """(number, packet) of the clip, in pieces of up to 1000 bytes."""
+    units = [u.rstrip(b"\0") for u in CLIP.read_bytes().split(b"\0\0\1")[1:]]
+    number, picture, packets = first_number, 0, []
+    for unit in units:
+        kind = unit[0] >> 1 & 63
+        pieces = [unit]
+        if len(unit) > 1000:
+            body = [unit[i:i + 1000] for i in range(2, len(unit), 1000)]
+            pieces = [bytes([unit[0] & 0x81 | 49 << 1, unit[1],
+                             (i == 0) << 7 | (i == len(body) - 1) << 6 | kind]) + part
+                      for i, part in enumerate(body)]
+        for i, piece in enumerate(pieces):
+            last = kind < 32 and i == len(pieces) - 1
+            packets.append((number & 0xFFFF, struct.pack(
+                ">BBHII", 0x80, last << 7 | 96, number & 0xFFFF, picture * 9000, 7) + piece))
+            number += 1
+        picture += kind < 32
+    return packets
+
+
+class Camera:
+    """An RTSP server for one client at a time. It sends what `change` makes of the packets."""
+
+    def __init__(self, change=lambda packets: packets, first_number=100):
+        self.packets = change(rtp_packets(first_number))
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.url = f"rtsp://admin:s3cret@127.0.0.1:{self.server.getsockname()[1]}/ch1"
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        sets = {u[0] >> 1 & 63: base64.b64encode(u.rstrip(b"\0")).decode()
+                for u in CLIP.read_bytes().split(b"\0\0\1")[1:5]}
+        sdp = ("v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=x\r\nt=0 0\r\nm=video 0 RTP/AVP 96\r\n"
+               "a=rtpmap:96 H265/90000\r\n"
+               f"a=fmtp:96 sprop-vps={sets[32]}; sprop-sps={sets[33]}; sprop-pps={sets[34]}\r\n")
+        try:
+            client, _ = self.server.accept()
+            with client:
+                while request := client.recv(4096).decode():
+                    number = re.search(r"CSeq: (\d+)", request)[1]
+                    head = f"RTSP/1.0 200 OK\r\nCSeq: {number}\r\nSession: 1\r\n"
+                    if request.startswith("DESCRIBE"):
+                        head += f"Content-Type: application/sdp\r\nContent-Length: {len(sdp)}\r\n"
+                    elif request.startswith("SETUP"):
+                        head += "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n"
+                    client.sendall((head + "\r\n"
+                                    + (sdp if request.startswith("DESCRIBE") else "")).encode())
+                    if request.startswith("PLAY"):
+                        for _, packet in self.packets:
+                            client.sendall(b"$\0" + struct.pack(">H", len(packet)) + packet)
+                            time.sleep(0.002)
+                        client.recv(4096)       # stays connected
+        except OSError:
+            pass                                # the client has left
+
+
+def watch(camera, monkeypatch):
+    """How many pictures came, and the error that ended the connection."""
+    monkeypatch.setattr(module, "is_local_stream", lambda url: False)
+    capture = module.FfmpegCapture(camera.url, width=64, height=48, read_timeout_s=4)
+    pictures = 0
+    try:
+        capture.wait_first_frame()
+        while True:
+            capture.read()
+            pictures += 1
+    except module.SourceError as exc:
+        return pictures, str(exc)
+    finally:
+        capture.close()
+
+
+LOST = "the network lost video data"
+SILENT = "no video data for 4 s"            # everything arrived, the camera sends no more
+
+
+def swap(packets, at, distance):
+    packets = packets.copy()
+    packets.insert(at + distance, packets.pop(at))
+    return packets
+
+
+def renumber(packets, at, number):
+    return packets[:at] + [(number + i & 0xFFFF,
+                            p[:2] + struct.pack(">H", number + i & 0xFFFF) + p[4:])
+                           for i, (_, p) in enumerate(packets[at:])]
+
+
+@pytest.mark.parametrize("change, first_number", [
+    (lambda p: p, 100),
+    (lambda p: p, 65510),                           # the numbers wrap around
+    (lambda p: swap(p, 60, 1), 100),                # out of order
+    (lambda p: swap(p, 60, 4), 65500),
+    (lambda p: p[:60] + p[57:58] + p[60:], 100),    # an old packet once more
+], ids=["plain", "wrap", "swapped", "late-at-wrap", "repeated"])
+def test_complete_video_is_not_reported_as_lost(monkeypatch, caplog, change, first_number):
+    pictures, error = watch(Camera(change, first_number), monkeypatch)
+    assert error == SILENT and pictures > 70            # the decoder keeps the last few
+    assert "s3cret" not in caplog.text
+
+
+@pytest.mark.parametrize("change", [
+    lambda p: p[:60] + p[61:],
+    lambda p: p[:60] + p[90:],
+    lambda p: renumber(p, 60, 30000),       # starts again without a new connection
+    lambda p: renumber(p, 60, 5),
+], ids=["one", "many", "restart-higher", "restart-lower"])
+def test_lost_data_ends_the_connection(monkeypatch, caplog, change):
+    started = time.monotonic()
+    pictures, error = watch(Camera(change, 1000), monkeypatch)
+    assert error == LOST and pictures < 60
+    assert time.monotonic() - started < 4       # does not wait for the read timeout
+    assert "s3cret" not in caplog.text + error and "127.0.0.1" not in error

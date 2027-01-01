@@ -24,6 +24,7 @@ import re
 import select
 import subprocess
 import threading
+import time
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -42,12 +43,16 @@ DEFAULT_HEIGHT = 480
 
 #: 外部摄像头探测 1 秒，不用默认的 5 秒：只影响首个画面的快慢。
 #: 相机自己的码流保持默认：它的关键帧间隔是 10 秒，探测太短可能等不到解码参数。
-EXTERNAL_INPUT = ["-analyzeduration", "1000000"]
+EXTERNAL_INPUT = ["-analyzeduration", "1000000",
+                  # 网络卡住时服务器会丢掉积压的数据，走 TCP 也一样。画面从此坏到下一个关键帧，
+                  # 解码器不报错。开了重排队列，ffmpeg 才会报告包序号有缺口，见 `log_errors`。
+                  "-reorder_queue_size", "8"]
 #: H.264 解码器在关键帧之前什么都不交出来，所以分不清是没有视频还是没有关键帧。
 NO_KEYFRAME = ("no keyframe in %g s, so there is no result. Set the keyframe interval of the "
                "camera to 1-2 s. A camera that never sends keyframes cannot be used. If its "
                "interval is short, no video arrives: check the network")
 
+LOST_DATA = "the network lost video data"
 
 def is_local_stream(url: str) -> bool:
     return urlsplit(url.strip()).hostname in ("127.0.0.1", "localhost", "::1")
@@ -73,11 +78,21 @@ def filters(fps: float, scale: str, writer: int) -> str:
     return ",".join(steps)
 
 
-def log_errors(stderr) -> None:
-    """把 ffmpeg 的报错写进应用日志。它会原样打出取帧地址，要先去掉密码。"""
+def log_errors(stderr, lost: threading.Event) -> None:
+    """把 ffmpeg 的报错写进应用日志，发现丢了数据时设置 `lost`。
+
+    ffmpeg 会原样打出取帧地址，要先去掉密码。丢数据只有警告，没有别的接口；文字变了由
+    `tests/test_lost_data.py` 发现，支持新固件时要用它的 ffmpeg 跑一遍。
+    """
+    old = 0
     with stderr:
         for line in stderr:
-            LOG.warning("ffmpeg: %s", redact_uri(line.decode("utf-8", "replace").rstrip()))
+            # 摄像头中途重新编号时，新的包全被当成迟到的旧包丢掉。偶尔一个是正常的。
+            old += b"received too late" in line
+            if b"RTP: missed" in line or old == 3:
+                lost.set()
+            if b"[warning]" not in line:
+                LOG.warning("ffmpeg: %s", redact_uri(line.decode("utf-8", "replace").rstrip()))
 
 
 class FfmpegCapture:
@@ -104,12 +119,13 @@ class FfmpegCapture:
         self._first: Picture | None = None      # 打开时已经读出的第一帧
         self._cut_keyframe = False          # 接入时正好在第一个关键帧的中间
         self._keyframe_seen = threading.Event()
+        self._lost = threading.Event()
         keyframe, keyframe_writer = os.pipe()
         self._times, writer = os.pipe()     # 每帧的时间
         self._unread = b""
         scale = "scale=%d:%d" % (self.width, self.height)
         cmd = [
-            "ffmpeg", "-loglevel", "error",
+            "ffmpeg", "-loglevel", "level+warning",
             "-rtsp_transport", transport,
             *([] if is_local_stream(url) else EXTERNAL_INPUT),
             # 不用按帧并行解码：它每多一个线程就压住一帧，4 帧/秒的摄像头会因此晚 1 秒
@@ -128,7 +144,7 @@ class FfmpegCapture:
             bufsize=0, pass_fds=(writer, keyframe_writer))
         os.close(keyframe_writer)
         # 一直读到 ffmpeg 退出：没人读的管道写满后会把它堵死。
-        threading.Thread(target=log_errors, args=(self._proc.stderr,),
+        threading.Thread(target=log_errors, args=(self._proc.stderr, self._lost),
                          name="ffmpeg-errors", daemon=True).start()
         threading.Thread(target=self._check_keyframe, args=(keyframe,),
                          name="ffmpeg-keyframe", daemon=True).start()
@@ -142,8 +158,12 @@ class FfmpegCapture:
         stdout = self._proc.stdout
         while len(buf) < self._frame_bytes:
             # 连接没断却一直不来数据时，ffmpeg 会永远等下去；报错让上层重连。
-            if not select.select([stdout], [], [], self._read_timeout_s)[0]:
-                raise SourceError(f"no video data for {self._read_timeout_s:g} s")
+            deadline = time.monotonic() + self._read_timeout_s
+            while not select.select([stdout], [], [], 0.2)[0]:
+                if self._lost.is_set():
+                    raise SourceError(LOST_DATA)
+                if time.monotonic() > deadline:
+                    raise SourceError(f"no video data for {self._read_timeout_s:g} s")
             chunk = stdout.read(self._frame_bytes - len(buf))
             if not chunk:
                 raise SourceError("the stream ended; the app log has the details")
@@ -187,6 +207,8 @@ class FfmpegCapture:
             return first
         raw = self._read_exact()
         time_s = self._read_time()
+        if self._lost.is_set():
+            raise SourceError(LOST_DATA)
         frame = np.frombuffer(raw, dtype=np.uint8)
         return Picture(frame.reshape(self.height, self.width, 3), time_s)
 

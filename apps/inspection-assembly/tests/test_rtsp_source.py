@@ -89,7 +89,7 @@ def test_read_collects_a_full_frame_and_close_ends_ffmpeg(monkeypatch):
 
 @pytest.mark.parametrize("url, options", [
     (module.DEFAULT_SUB_STREAM, []),
-    ("rtsp://cam/1", ["-analyzeduration", "1000000"]),
+    ("rtsp://cam/1", ["-analyzeduration", "1000000", "-reorder_queue_size", "8"]),
 ])
 def test_every_stream_starts_at_a_keyframe(monkeypatch, url, options):
     calls = []
@@ -99,7 +99,7 @@ def test_every_stream_starts_at_a_keyframe(monkeypatch, url, options):
     [(cmd, kwargs)] = calls
     before, after = cmd[:cmd.index("-i")], cmd[cmd.index("-i"):]
     # Input options only count before -i.
-    assert before == ["ffmpeg", "-loglevel", "error", "-rtsp_transport", "tcp", *options,
+    assert before == ["ffmpeg", "-loglevel", "level+warning", "-rtsp_transport", "tcp", *options,
                       "-thread_type", "slice"]     # no frames held back
     assert after[after.index("-vsync") + 1] == "passthrough"
     filters = after[after.index("-vf") + 1]

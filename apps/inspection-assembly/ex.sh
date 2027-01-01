@@ -1,0 +1,5 @@
+R=/tmp/accfix.OI8J/fw/rootfs.img
+get(){ # resolve symlinks inside the image
+ p=$1; for i in 1 2 3; do l=$(debugfs -R "stat $p" $R 2>/dev/null | sed -n 's/.*Fast link dest: "\(.*\)"/\1/p'); [ -z "$l" ] && break; case $l in /*) p=$l;; *) p=$(dirname $p)/$l;; esac; done; debugfs -R "dump $p lib/$(basename $1)" $R 2>/dev/null; }
+get /lib/ld-linux-aarch64.so.1; todo="ffmpeg"; done=" "
+while [ -n "$todo" ]; do next=""; for f in $todo; do t=$f; [ $f = ffmpeg ] || t=lib/$f; for n in $(readelf -d $t 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do case "$done" in *" $n "*) continue;; esac; done="$done$n "; for d in /usr/lib /lib /oem/usr/lib /usr/lib64 /lib64; do debugfs -R "stat $d/$n" $R 2>/dev/null | grep -q Inode && { get $d/$n; next="$next $n"; break; }; done; [ -s lib/$n ] || echo "missing $n"; done; done; todo=$next; done
