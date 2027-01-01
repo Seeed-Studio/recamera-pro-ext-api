@@ -12,11 +12,13 @@ core-py/core_inspection/checks.py:core_inspection/checks.py
 core-py/core_inspection/picture.py:core_inspection/picture.py
 core-py/core_inspection/sources.py:core_inspection/sources.py
 core-py/core_inspection/types.py:core_inspection/types.py
+tests/data/plain-i-frames.h265:tests/data/plain-i-frames.h265
 tests/test_sources.py:tests/test_sources.py
 "
 echo "# edge-inspection-assembly $commit" > SHARED.lock.tmp
 for pair in $files; do
     file=${pair#*:}
+    mkdir -p "$(dirname "$file")"
     git -C "$repo" show "$commit:${pair%%:*}" > "$file.tmp"
     mv "$file.tmp" "$file"
     sha256sum "$file" >> SHARED.lock.tmp

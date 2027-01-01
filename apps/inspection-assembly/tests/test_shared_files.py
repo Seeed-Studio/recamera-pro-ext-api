@@ -9,6 +9,7 @@ SHARED = {
     "core_inspection/picture.py",
     "core_inspection/sources.py",
     "core_inspection/types.py",
+    "tests/data/plain-i-frames.h265",
     "tests/test_sources.py",
 }
 

@@ -14,6 +14,7 @@ sys.path.insert(0, str(APP_DIR))
 spec = importlib.util.spec_from_file_location("inspection_rtsp_source", APP_DIR / "rtsp_source.py")
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+from core_inspection.picture import FFMPEG_FROM_KEYFRAME
 sys.path.remove(str(APP_DIR))
 
 
@@ -102,13 +103,12 @@ def test_every_stream_starts_at_a_keyframe(monkeypatch, url, options):
     assert before == ["ffmpeg", "-loglevel", "error", "-rtsp_transport", "tcp", *options,
                       "-thread_type", "slice"]     # no frames held back
     assert after[after.index("-vsync") + 1] == "passthrough"
-    first, *rest = after[after.index("-vf") + 1].split(",select=")
-    assert first == "settb=1/1000000" and len(rest) == 2
+    filters = after[after.index("-vf") + 1]
     # Nothing before the first keyframe, however long that takes.
-    assert rest[0] == r"'gt(selected_n\,0)+key'"
-    assert "fps=" not in cmd[cmd.index("-vf") + 1]   # it would repeat pictures
+    assert filters.startswith(FFMPEG_FROM_KEYFRAME + ",settb=1/1000000,select=")
+    assert "fps=" not in filters                    # it would repeat pictures
     [writer] = kwargs["pass_fds"]
-    assert rest[1].endswith(f"file=pipe\\\\:{writer}")
+    assert filters.endswith(f"file=pipe\\\\:{writer}")
 
 
 FAKE_FFMPEG = """#!{python}

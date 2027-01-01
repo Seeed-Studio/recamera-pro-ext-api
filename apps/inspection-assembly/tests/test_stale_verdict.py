@@ -133,7 +133,7 @@ class Camera:
         return True, self.picture
 
     def get(self, prop):
-        return float(ord("I")) if prop == sources.FRAME_TYPE else float("nan")
+        return 1.0 if prop == sources.PACKET_IS_KEY else float("nan")
 
     def release(self):
         pass

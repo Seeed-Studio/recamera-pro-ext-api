@@ -28,8 +28,8 @@ from urllib.parse import urlsplit
 
 import numpy as np
 
-from core_inspection.picture import KEYFRAME_WAIT_S
-from core_inspection.sources import FRAME_TYPE, POS_MSEC, SourceError, open_capture, redact_uri
+from core_inspection.picture import FFMPEG_FROM_KEYFRAME, KEYFRAME_WAIT_S
+from core_inspection.sources import PACKET_IS_KEY, POS_MSEC, SourceError, open_capture, redact_uri
 
 LOG = logging.getLogger("inspection-assembly.rtsp")
 
@@ -59,13 +59,10 @@ def filters(fps: float, scale: str, writer: int) -> str:
     模型在上面找不到缺陷，就会判成合格。所以第一个关键帧之前的画面一张都不放出去，等
     不到也不放。每次重连都是新的 ffmpeg，同样从头等起。
 
-    用 `key`，不用共用的 `FFMPEG_FROM_KEYFRAME`：那条看的是 I 帧。H.265 的 I 帧不一定是
-    关键帧，它之后的画面仍可能引用更早、没有收到的画面，还是花屏。
-
     限速用 `select` 只丢帧。`fps` 滤镜会给低帧率的码流补重复画面，还要等下一帧到了才
     放出这一帧。
     """
-    steps = ["settb=1/1000000", "select='gt(selected_n\\,0)+key'"]
+    steps = [FFMPEG_FROM_KEYFRAME, "settb=1/1000000"]
     if fps > 0:
         slot = f"floor({{}}*{fps:g}+0.001)"
         steps.append("select='isnan(prev_t)+gt(%s\\,%s)'"
@@ -188,10 +185,10 @@ class FfmpegCapture:
     def get(self, prop: int) -> float:
         """`FrameSource` 要用的两个属性。没有时间戳时，时间是 NaN。
 
-        第一个关键帧之前的画面 ffmpeg 都不放出来，所以帧类型总是报 I，
-        `KeyframeGate` 直接放行。
+        第一个关键帧之前的画面 ffmpeg 都不放出来，所以总是报「是关键帧」。
+        `KeyframeGate` 随后仍会丢掉每次连上后的头 4 帧。
         """
-        return {POS_MSEC: self._frame_ms, FRAME_TYPE: float(ord("I"))}.get(prop, 0.0)
+        return {POS_MSEC: self._frame_ms, PACKET_IS_KEY: 1.0}.get(prop, 0.0)
 
     def release(self) -> None:
         if self._times is not None:

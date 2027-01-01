@@ -6,17 +6,18 @@ from __future__ import annotations
 
 import os
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 from core_inspection import sources
-
+from core_inspection.picture import KeyframeGate
 from core_inspection.sources import (DelayMeter, FrameSource, SourceError,
                                      SourceSpec, build_sources)
 
 
-KEYFRAME = float(ord("I"))
+KEYFRAME = 1.0
 
 
 class FakeCapture:
@@ -38,7 +39,7 @@ class FakeCapture:
         return True, frame
 
     def get(self, prop):
-        return KEYFRAME if prop == sources.FRAME_TYPE else float("nan")
+        return KEYFRAME if prop == sources.PACKET_IS_KEY else float("nan")
 
     def release(self):
         self.released = True
@@ -320,7 +321,7 @@ def judged_frames(*connections, stall_s=0.2, open_s=()):
             return True, np.full((4, 4, 3), value, dtype=np.uint8)
 
         def get(self, prop):
-            if prop == sources.FRAME_TYPE:
+            if prop == sources.PACKET_IS_KEY:
                 return KEYFRAME
             return float("nan") if self.pts is None else self.pts * 1000.0
 
@@ -600,7 +601,7 @@ def test_capture_time_is_when_the_frame_was_taken():
             return True, np.zeros((4, 4, 3), np.uint8)
 
         def get(self, prop):
-            return KEYFRAME if prop == sources.FRAME_TYPE else 0.0
+            return KEYFRAME if prop == sources.PACKET_IS_KEY else 0.0
 
     now = time.monotonic()
     source._pump(Capture(), now - 1.0)
@@ -649,8 +650,9 @@ def test_rtsp_probe_is_short_unless_the_user_set_options(monkeypatch, preset):
     seen = []
 
     class Capture:
-        def __init__(self, _uri):
+        def __init__(self, _uri, _backend, params):
             seen.append(os.environ[name])
+            assert params == [cv2.CAP_PROP_N_THREADS, 1]     # KeyframeGate 依赖单线程解码
 
         def isOpened(self):
             return True
@@ -668,25 +670,24 @@ GREY, GOOD = 7, 8
 
 
 def typed_frames(kind, steps, uri="rtsp://x/y"):
-    """喂 (读一帧要多久, 画面, 帧类型)，返回交给下游的画面和 source。"""
+    """喂 (读一帧要多久, 画面, 刚读的数据包是不是关键帧)，返回交给下游的画面和 source。"""
     clock, pending = Clock(), [list(s) for s in steps]
 
     class Capture:
         def __init__(self, todo):
-            self.todo, self.type = iter(todo), 0.0
+            self.todo, self.key = iter(todo), 0.0
 
         def read(self):
-            delay, value, frame_type = next(self.todo, (0, None, 0))
+            delay, value, self.key = next(self.todo, (0, None, 0))
             clock.sleep(delay)
             if value is None:
                 if not pending:
                     source._stop.set()
                 return False, None
-            self.type = float(ord(frame_type)) if frame_type else 0.0
             return True, np.full((4, 4, 3), value, np.uint8)
 
         def get(self, prop):
-            return self.type if prop == sources.FRAME_TYPE else float("nan")
+            return self.key if prop == sources.PACKET_IS_KEY else float("nan")
 
         def release(self):
             pass
@@ -699,27 +700,62 @@ def typed_frames(kind, steps, uri="rtsp://x/y"):
     source._stop.wait = lambda s: source.errors.append(source.error) or wait(0)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(sources, "time", clock)
+        patch.setattr(KeyframeGate, "HOLD_FRAMES", 4)
         source._run()
     return kept, source
 
 
-@pytest.mark.parametrize("frame_type", ["P", "B", ""])
-def test_pictures_before_the_first_keyframe_are_not_judged(frame_type):
-    """第一次连上和重连后都一样；取不到帧类型也不能放行。"""
-    connection = [(0.1, GREY, frame_type)] * 30 + [(0.1, GOOD, "I")] + [(0.1, GOOD, "P")] * 5
+@pytest.mark.parametrize("no_flag", [0, float("nan"), -1])
+def test_pictures_before_the_first_keyframe_are_not_judged(no_flag):
+    """第一次连上和重连后都一样；取不到标志也不能放行。解码器压着的几帧也要丢。"""
+    connection = [(0.1, GREY, no_flag)] * 30 + [(0.1, GREY, 1)] + [(0.1, GREY, 0)] * 3 \
+        + [(0.1, GOOD, 0)] * 5
     kept, source = typed_frames("rtsp", [connection, connection])
-    assert kept == [GOOD] * 12
-    assert source.frames_dropped == 60
+    assert kept == [GOOD] * 10
+    assert source.frames_dropped == 68
 
 
-@pytest.mark.parametrize("frame_type, hint", [
-    ("P", "sent no keyframe within 30 s. Set its keyframe interval to 1-2 s"),
-    ("", "cannot tell keyframes apart"),
-])
-def test_waiting_for_a_keyframe_has_a_limit_and_says_why(frame_type, hint):
-    kept, source = typed_frames("rtsp", [[(0.1, GREY, frame_type)] * 320, [(0.1, GOOD, "I")]])
+def test_waiting_for_a_keyframe_has_a_limit_and_says_why():
+    kept, source = typed_frames("rtsp", [[(0.1, GREY, 0)] * 320,
+                                         [(0.1, GREY, 1)] + [(0.1, GOOD, 0)] * 4])
     assert kept == [GOOD]
-    assert source.reconnects == 1 and hint in source.errors[0]
+    assert source.reconnects == 1
+    assert "sent no keyframe within 30 s. Set its keyframe interval to 1-2 s" in source.errors[0]
+
+
+def test_ordinary_i_frames_do_not_open_the_gate(tmp_path):
+    """真实 H.265：第 15、35 帧是普通 I 帧，第 50 帧才是关键帧，从第 20 帧后接入。
+
+    普通 I 帧之后的画面仍引用没收到的画面，解出来是坏的，放行就会被判成合格。
+    """
+    cv2 = pytest.importorskip("cv2")
+    clip = Path(__file__).parent / "data" / "plain-i-frames.h265"
+
+    def read(path):
+        capture = sources.open_capture(SourceSpec("cam", str(path), "rtsp"))
+        while (picture := capture.read()[1]) is not None:
+            yield picture.tobytes(), chr(int(capture.get(cv2.CAP_PROP_FRAME_TYPE)))
+
+    data = clip.read_bytes()
+    units = [b"\0\0\1" + unit for unit in data.split(b"\0\0\1")[1:]]
+    pictures = [i for i, unit in enumerate(units) if (unit[3] >> 1) & 63 < 32]
+    headers = units[:pictures[0]]
+    joined = tmp_path / "joined.h265"
+    joined.write_bytes(b"".join(headers + units[pictures[20]:]))
+
+    intact = {picture for picture, _ in read(clip)}
+    after_i = list(read(joined))
+    first_i = [kind for _, kind in after_i].index("I")
+    assert any(picture not in intact for picture, _ in after_i[first_i:])    # 素材确实能复现
+
+    source = FrameSource(SourceSpec("cam", str(joined), "rtsp"), max_read_failures=2)
+    kept = []
+    source._offer = lambda frame, meta: kept.append(frame.tobytes())
+    source._stop.wait = lambda _s: source._stop.set() or True
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(KeyframeGate, "HOLD_FRAMES", 4)
+        source._run()
+    assert len(kept) > 20 and all(picture in intact for picture in kept)
 
 
 def test_usb_cameras_need_no_keyframe():

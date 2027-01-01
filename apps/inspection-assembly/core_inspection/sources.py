@@ -86,9 +86,12 @@ def open_capture(spec: SourceSpec):
             else int(spec.uri)
         capture = cv2.VideoCapture(index, cv2.CAP_V4L2)
     else:
+        backend = ()
         if spec.kind == "rtsp":
             os.environ.setdefault(*FFMPEG_OPTIONS)
-        capture = cv2.VideoCapture(spec.uri)
+            # 单线程解码：多线程会多压几帧才输出，KeyframeGate 就对不准是哪一帧。
+            backend = (cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
+        capture = cv2.VideoCapture(spec.uri, *backend)
     if not capture.isOpened():
         raise SourceError(f"cannot open source {spec.stream_id}: "
                           f"{redact_uri(spec.uri)}")
@@ -107,7 +110,7 @@ class SourceError(RuntimeError):
     """采集源打开失败或读取连续失败。"""
 
 
-POS_MSEC, FRAME_TYPE = 0, 69      # cv2.CAP_PROP_POS_MSEC / CAP_PROP_FRAME_TYPE
+POS_MSEC, PACKET_IS_KEY = 0, 67    # cv2.CAP_PROP_POS_MSEC / CAP_PROP_LRF_HAS_KEY_FRAME
 
 
 def frame_property(capture, number: int) -> float | None:
@@ -362,7 +365,7 @@ class FrameSource:
                     had_timestamps = bool(self._meter.usable)
                     delay = self._meter.update(now, frame_time_s(capture))
                 if gate is not None and not gate.admit(
-                        now, frame_property(capture, FRAME_TYPE)):
+                        now, frame_property(capture, PACKET_IS_KEY) == 1):
                     # 第一个关键帧之前的画面可能是灰屏，解码器不会报错。
                     self.frames_dropped += 1
                     self.error = f"{self.spec.stream_id}: {gate.message}"
