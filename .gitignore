@@ -22,6 +22,8 @@ apps/inference-rv1126b/engine-source.json
 apps/fall-detection/models/*
 !apps/fall-detection/models/temporal_yolo11s_pose_v1.json.gz
 !apps/fall-detection/models/temporal_recamera_pro_rknn_v1.json.gz
+# 表面质检的占位文件（28 KB，不是模型），见它的 manifest。
+!apps/inspection-surface/placeholder.rknn
 
 # 应用中心后端(market/)：追踪源码，忽略构建产物/大文件/临时
 # (dist/、models/、__pycache__/、*.pyc、_local_backups/、.DS_Store 由上方全局规则覆盖)
