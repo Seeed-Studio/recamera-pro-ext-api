@@ -160,7 +160,6 @@ class Detector:
 
 @pytest.fixture
 def running(monkeypatch):
-    monkeypatch.setattr(sources, "RESUME_S", 0.05, raising=False)
     config = {
         "sources": [{"stream_id": "cam", "uri": "rtsp://x/y", "kind": "rtsp"}],
         "model": {"path": "m.rknn", "accelerator": "rknn", "input_size": [32, 32]},
@@ -295,23 +294,6 @@ def test_result_that_expires_in_post_processing_is_dropped(running, monkeypatch)
     assert coils(client) == [0, 0]
 
 
-def test_backlog_is_dropped_until_frames_arrive_at_live_speed(monkeypatch):
-    """A slow device needs longer than one window to decode the old frames."""
-    clock = [100.0]
-    source = FrameSource(SourceSpec("cam", "rtsp://x/y", "rtsp", fps=10))
-
-    def arrive(after):
-        clock[0] += after
-        return not source._is_flushed_frame(clock[0])
-
-    assert all(arrive(0.1) for _ in range(5))
-    assert not arrive(8.0)
-    assert not any(arrive(0.02) for _ in range(150))      # 3 s of fast old frames
-    live = [arrive(0.1) for _ in range(20)]
-    assert not live[0] and live[-1] and live.index(True) <= 12
-    assert all(live[live.index(True):])
-
-
 def test_heartbeat_keeps_its_interval():
     service = ModbusService({"enabled": True, "bind": "127.0.0.1", "port": 0,
                              "heartbeat_interval_s": 0.3})
@@ -344,12 +326,14 @@ def test_silent_connection_ends_the_read_so_the_source_reconnects(monkeypatch):
     capture.release()
 
 
-def test_frames_flushed_after_a_stall_are_dropped(monkeypatch):
-    """On disconnect the decoder can emit frames from before the stall."""
-    monkeypatch.setattr(sources, "RESUME_S", 0.2, raising=False)
+def test_old_frames_after_a_stall_are_dropped_with_their_connection():
+    """The old connection still holds pictures from before the stall, at any speed."""
+    OLD, NEW = 2, 3
 
     class Capture:
-        steps = iter([(0, 1), (0.5, 2), (0, 2), (0.4, 2), (0.25, 3)])
+        def __init__(self, steps):
+            self.steps = iter(steps)
+            self.released = False
 
         def read(self):
             step = next(self.steps, None)
@@ -360,15 +344,24 @@ def test_frames_flushed_after_a_stall_are_dropped(monkeypatch):
             return True, np.full((4, 4, 3), step[1], np.uint8)
 
         def release(self):
-            pass
+            self.released = True
 
-    capture = Capture()
-    source = FrameSource(SourceSpec("cam", "rtsp://x/y", "rtsp"),
-                         capture_factory=lambda spec: capture, stall_s=0.3)
+    first = Capture([(0, 1), (0.5, OLD)] + [(0.08, OLD)] * 50)
+    captures = [first, Capture([(0, NEW), (0, NEW)])]
+    source = FrameSource(SourceSpec("cam", "rtsp://x/y", "rtsp", fps=10),
+                         capture_factory=lambda spec: captures.pop(0),
+                         reconnect_s=0.01, stall_s=0.3)
     kept = []
     source._offer = lambda frame, meta: kept.append(int(frame[0, 0, 0]))
     source._run()
-    assert kept == [1, 3]
+    assert kept == [1, NEW, NEW]
+    assert first.released and source.reconnects == 1
+
+
+def test_low_frame_rate_is_not_a_stall():
+    config = {"sources": [{"stream_id": "cam", "uri": "rtsp://x/y", "fps": 1}],
+              "modbus": {"stale_frame_s": 0.5}}
+    assert sources.build_sources(config)[0]._stall_s == 3.0
 
 
 def test_occupied_port_stops_the_app_instead_of_reporting_ok():

@@ -24,10 +24,6 @@ LOGGER = logging.getLogger(__name__)
 
 LIVE_KINDS = ("rtsp", "usb")
 
-# 实时源停顿之后，按 RESUME_S 一段一段地丢帧，直到出帧速度回到实时：连接断开或恢复时，
-# 解码器会快速吐出缓冲里停顿之前的旧画面，拿去判定就成了一条假的新结果。
-RESUME_S = 0.5
-
 
 @dataclass(frozen=True)
 class SourceSpec:
@@ -110,9 +106,6 @@ class FrameSource:
         self.loops = 0
         self.state = "idle"       # idle / ok / reconnecting / error
         self.reconnects = 0
-        self._last_arrival: float | None = None
-        self._flush_start: float | None = None
-        self._flushed = 0
         self.finished = False
         self.error: str | None = None
 
@@ -152,28 +145,11 @@ class FrameSource:
             self._stop.wait(self._reconnect_s)
         self.finished = True
 
-    def _is_flushed_frame(self, now: float) -> bool:
-        """停顿之后、出帧速度回到实时之前的画面都可能是旧的。"""
-        last, self._last_arrival = self._last_arrival, now
-        if last is not None and now - last > self._stall_s:
-            self._flush_start, self._flushed = now, 0
-        if self._flush_start is None:
-            return False
-        elapsed = now - self._flush_start
-        if elapsed >= RESUME_S:
-            # 出帧明显快于设定帧率，说明还在吐积压的画面，再看一段。
-            if self.spec.fps and self._flushed > 1.5 * self.spec.fps * elapsed + 1:
-                self._flush_start, self._flushed = now, 0
-            else:
-                self._flush_start = None
-                return False
-        self._flushed += 1
-        return True
-
     def _pump(self, capture) -> None:
         """从 capture 读帧，直到结束、断开或被停止。"""
         interval = 1.0 / float(self.spec.fps) if self.spec.fps else 0.0
         failures = 0
+        last_arrival: float | None = None
         next_deadline = time.monotonic()
         try:
             while not self._stop.is_set():
@@ -204,8 +180,15 @@ class FrameSource:
                         continue
                     break  # 文件读完
                 failures = 0
-                if self.spec.is_live and self._is_flushed_frame(time.monotonic()):
-                    continue
+                if self.spec.is_live:
+                    # 停顿之后，旧连接会先吐出缓冲里停顿之前的画面，拿去判定就成了
+                    # 一条假的新结果。整条连接丢掉重开，缓冲随之作废。
+                    now = time.monotonic()
+                    if last_arrival is not None and now - last_arrival > self._stall_s:
+                        self.error = (f"{self.spec.stream_id}: no frame for "
+                                      f"{now - last_arrival:.1f}s")
+                        break
+                    last_arrival = now
                 self.error = None
                 self.state = "ok"
                 meta = FrameMeta(
@@ -282,7 +265,8 @@ class FrameSource:
 def build_sources(config: dict[str, Any], capture_factory=open_capture
                   ) -> list[FrameSource]:
     """按 config 的 `sources[]` 建全部源，不 start。"""
-    stall_s = float(config.get("modbus", {}).get("stale_frame_s", 5.0))
+    stale_s = float(config.get("modbus", {}).get("stale_frame_s", 5.0))
+    # 低帧率源的正常帧间隔不能算停顿。
     return [FrameSource(SourceSpec.from_config(entry), capture_factory,
-                        stall_s=stall_s)
+                        stall_s=max(stale_s, 3.0 / float(entry.get("fps") or 30.0)))
             for entry in config["sources"]]
