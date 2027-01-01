@@ -50,7 +50,7 @@ from kit.app import App, run_app
 import rtsp_source
 from core_inspection.checks import reject_url_as_file
 from core_inspection.sources import redact_uri
-from device_model import NO_MODEL, DeviceModel, NoModel, registered_model
+from device_model import NO_MODEL, DeviceModel, ModelError, NoModel, registered_model
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 #: 几个质检应用共用这份代码（清单里的 `x-shares-app`），只有清单不同：名称、消息类型、
@@ -69,6 +69,8 @@ DEFAULT_MODEL_PATH = (os.path.join(APP_DIR, MANIFEST["artifacts"][0]["file"])
                       if CLASSES else "")
 LEGACY_MODEL_PATH = (f"/userdata/local/models/{APP_ID}/{os.path.basename(DEFAULT_MODEL_PATH)}"
                      if CLASSES else "")
+#: 占位文件只为让固件肯启动没有随包模型的应用，任何情况下都不能拿来判定。
+PLACEHOLDERS = {item["sha256"] for item in MANIFEST["artifacts"] if item["id"] == "placeholder"}
 
 DEFAULT_STREAM_URL = "rtsp://127.0.0.1:5554/live/1"
 
@@ -182,8 +184,12 @@ class QualityInspectionApp(App):
         """填了 model_id 用登记过的模型，否则用 model_path（默认随包，没有随包就先不判定）。"""
         model_id = str(self.model_id or "").strip()
         if model_id:
-            return registered_model(APP_ID, model_id)
-        if not resolve_model_path(str(self.model_path)):
+            model = registered_model(APP_ID, model_id)
+            if model.sha256 in PLACEHOLDERS:
+                raise ModelError("this file is the placeholder of the app, not a model. "
+                                 "这是应用的占位文件，不是模型。")
+            return model
+        if not CLASSES:             # 没有随包模型的应用不看 model_path
             return NO_MODEL
         return DeviceModel(path=resolve_model_path(str(self.model_path)), classes=CLASSES,
                            size=640, onnx_sha256=ONNX_SHA256)

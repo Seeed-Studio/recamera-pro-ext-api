@@ -286,6 +286,20 @@ def test_without_a_model_the_app_starts_but_never_judges(without_model, monkeypa
     assert app.app_center_models() == {"validation": {}}
 
 
+def test_the_placeholder_never_judges(app_module, camera):
+    if app_module.CLASSES:
+        pytest.skip("this app has a bundled model")
+    path = APP_DIR / app_module.MANIFEST["artifacts"][0]["file"]
+    app = make_app(app_module)
+    for value in (app.model_path, str(path), path.name):
+        app.model_path = value
+        assert app.select_model() is app_module.NO_MODEL
+    camera(data=path.read_bytes())          # a user uploads it as a model
+    with pytest.raises(SystemExit, match="placeholder of the app, not a model"):
+        make_app(app_module, model_id="line/v2").prepare_runtime()
+    assert FakeRknn.inputs == []
+
+
 def test_a_broken_model_leads_back_to_no_model(without_model, camera):
     camera(data=b"JUNK")
     with pytest.raises(SystemExit) as stop:
