@@ -159,6 +159,12 @@ def test_ready_only_after_an_inference_and_endpoints_name_the_model(app_module, 
         assert runtime["inspection"]["model_id"] == "line/v2"
         assert runtime["inspection"]["model_sha256"] == sha
         assert runtime["inspection"]["frames_processed"] == 0
+        preview = runtime["preview"]
+        url = (f"http://127.0.0.1:{port}/app-center/workflow-preview?pipeline_id="
+               f"{preview['pipeline_id']}&output={preview['outputs'][0]['id']}")
+        with urllib.request.urlopen(url, timeout=5) as response:
+            assert response.headers["Content-Type"] == "image/jpeg"
+            assert response.read().startswith(b"\xff\xd8\xff")
     finally:
         app._service.web.stop()
 
@@ -181,8 +187,32 @@ def test_a_broken_model_fails_before_ready(app_module, camera, break_it):
     camera(data=b"RKNN-model" if break_it == "output" else b"JUNK")
     if break_it == "output":
         FakeRknn.channels = 6
-    with pytest.raises(Exception):
+    with pytest.raises(SystemExit) as stop:
         make_app(app_module, model_id="line/v2").prepare_runtime()
+    assert_says_how_to_recover(str(stop.value), "line/v2")
+
+
+def assert_says_how_to_recover(message, model_id):
+    manifest = json.loads((APP_DIR / "manifest.json").read_text(encoding="utf-8"))
+    [(group, field)] = [(group, item) for group in manifest["config_schema"]["groups"]
+                        for item in group["items"] if item["key"] == "model_id"]
+    for text in (model_id, group["title"], group["title_zh"], field["title"], field["title_zh"]):
+        assert text in message
+    assert len(message.encode()) < 1500       # appmgr keeps only the end of the log
+
+
+def test_a_missing_model_also_says_how_to_recover(app_module, camera):
+    camera()
+    with pytest.raises(SystemExit) as stop:
+        make_app(app_module, model_id="line/v9").prepare_runtime()
+    assert_says_how_to_recover(str(stop.value), "line/v9")
+
+
+def test_other_faults_do_not_blame_the_selected_model(app_module, camera):
+    camera()
+    with pytest.raises(SystemExit) as stop:
+        make_app(app_module, model_id="line/v2", assembly_file="/nowhere.json").prepare_runtime()
+    assert "/nowhere.json" in str(stop.value) and "line/v2" not in str(stop.value)
 
 
 def test_manifest_lets_the_console_save_settings(app_module):

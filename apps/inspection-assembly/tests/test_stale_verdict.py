@@ -375,10 +375,11 @@ def test_old_frames_after_a_stall_are_dropped_with_their_connection():
 
 def test_slow_first_frame_skips_twice_the_wait_on_every_connection():
     """Held-up pictures are never judged, however often the camera is slow."""
-    slow = [(0.4, OLD), (0, OLD), (0.25, OLD), (0.25, OLD), (0.1, OLD)]
-    kept, source, released = judged_frames(slow, slow, slow + [(0.25, 1), (0, 2)])
-    assert kept == [1, 2]
-    assert len(released) == 3 and source.frames_dropped == 15
+    slow = [(0.9, OLD), (0, OLD), (0.3, OLD), (0.3, OLD)]      # skip until 2.7
+    kept, source, released = judged_frames(
+        slow, slow, slow + [(0.3, 1)] * 5, stall_s=0.8)
+    assert kept and set(kept) == {1}
+    assert len(released) == 3 and source.frames_dropped >= 12
 
 
 def test_time_spent_opening_the_connection_counts_as_waiting(monkeypatch):

@@ -42,6 +42,7 @@ import re
 import sys
 import threading
 import time
+from contextlib import contextmanager
 
 from kit.app import App, run_app
 
@@ -93,6 +94,26 @@ def reject_network_file(url: str) -> None:
         raise SystemExit(
             "Frame source: %s:// addresses are not supported. Use an rtsp:// address. "
             "取帧地址不支持 %s://，请填写 rtsp:// 地址。" % (scheme[1], scheme[1]))
+
+
+@contextmanager
+def recovery_hint(model_id: str):
+    """选用的模型出错时，说清原因和恢复办法。
+
+    启动失败时应用卡片显示的就是日志的最后几行，所以不留调用栈，只留这段话。
+    """
+    try:
+        yield
+    except Exception as exc:
+        if not model_id:
+            raise
+        raise SystemExit(
+            f"模型 {model_id} 不能使用：{exc}\n"
+            "恢复办法：打开「配置」→「运行时」，清空「已上传的模型」并保存，"
+            "再点应用卡片上的「重试」，就会使用随包模型。\n"
+            f"Model {model_id} cannot be used. To recover, open Configure > Runtime, "
+            "clear \"Uploaded model\", save, and select "
+            "Retry on the app card. It then uses the bundled model.") from None
 
 
 class InspectionAssemblyApp(App):
@@ -301,7 +322,8 @@ class InspectionAssemblyApp(App):
         health = service.health()
         return {
             "service_only": False,
-            "deployment": {"status": "running"},
+            "deployment": {"status": "running", "target_fps": service.result_preview.fps},
+            "preview": service.result_preview.describe(),
             "video": None,
             "latest": None,
             "inspection": {
@@ -323,6 +345,8 @@ class InspectionAssemblyApp(App):
         """
         from core_inspection.config import apply_defaults, validate
 
+        with recovery_hint(str(self.model_id or "").strip()):
+            self._model = self.select_model()
         raw = self.build_config()
         validate(raw)
         config = apply_defaults(raw)
@@ -335,20 +359,22 @@ class InspectionAssemblyApp(App):
                 % (self._model.path, DEFAULT_MODEL_PATH, DEFAULT_MODEL_PATH))
 
         from backends.rknn.detector import RknnDetector
-        from core_inspection.app import InspectionApp
+        from result_preview import PreviewingInspectionApp
 
         # 取帧口换成 ffmpeg 子进程：设备自带的 OpenCV 打不开 RTSP。采集线程、
         # 丢帧策略、失败重试仍然是 core 的（`rtsp_source.py`）。
         model = config["model"]
-        detector = RknnDetector(
-            model["path"], classes=tuple(config["classes"]),
-            input_size=tuple(model["input_size"]),
-            score_threshold=model["score_threshold"],
-            nms_threshold=model["nms_threshold"],
-            onnx_sha256=model["onnx_sha256"], decoded=self._model.decoded)
-        detector.warmup(1)
-        self._service = InspectionApp(config, device_name=APP_ID, detector=detector,
-                                      capture_factory=rtsp_source.capture_factory)
+        with recovery_hint(self._model.model_id):
+            detector = RknnDetector(
+                model["path"], classes=tuple(config["classes"]),
+                input_size=tuple(model["input_size"]),
+                score_threshold=model["score_threshold"],
+                nms_threshold=model["nms_threshold"],
+                onnx_sha256=model["onnx_sha256"], decoded=self._model.decoded)
+            detector.warmup(1)
+        self._service = PreviewingInspectionApp(
+            config, device_name=APP_ID, detector=detector,
+            capture_factory=rtsp_source.capture_factory)
         self._service.web.json_routes.update({
             "/app-center/models": self.app_center_models,
             "/app-center/workflow-runtime": self.app_center_runtime})
@@ -367,7 +393,10 @@ class InspectionAssemblyApp(App):
             summary = self._service.run()
         finally:
             self._service = None
-        LOG.info("inspection-assembly stopped: %s", summary)
+        # 下次启动失败时，应用卡片会显示日志末尾，所以这里只留一行短的。
+        LOG.info("inspection-assembly stopped: status=%(status)s "
+                 "frames=%(frames_processed)s ng=%(ng_frames)s uptime=%(uptime_s)ss",
+                 summary)
 
     def finish(self) -> None:
         service = self._service

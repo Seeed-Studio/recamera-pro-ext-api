@@ -8,8 +8,8 @@
   },
   "name": "Assembly Inspection",
   "name_zh": "装配检测",
-  "description": "Industrial printed circuit board defect detection and OK/NG quality inspection application. Executes YOLOX-tiny (640x640) on the RV1126B NPU to detect six PCB defect classes: open circuit, short circuit, mousebite, spur, excessive copper, and pin-hole. Emits frame-level pass/fail verdicts and bounding boxes via three synchronized interfaces: MQTT result topics, a Modbus TCP register block for industrial PLCs, and a local HTTP monitoring service with health metrics. Modbus coil 0 is NG and coil 1 is OK. The settings text in 0.1.4 and earlier had them swapped: if you wired a PLC from that text, check the wiring.",
-  "description_zh": "工业印刷电路板（PCB）缺陷检测与 OK/NG 质量判定应用。在 RV1126B NPU 上运行 YOLOX-tiny 模型（640×640），检测开路、短路、缺口、毛刺、残铜及针孔等 6 类缺陷。判定引擎生成单帧综合裁决，并通过三种标准接口同步输出：MQTT 结果主题、面向工业 PLC 的 Modbus TCP 寄存器映射，以及提供健康指标的本地 HTTP 监控服务。Modbus 线圈 0 是 NG、线圈 1 是 OK；0.1.4 及更早版本的设置说明把两者写反了，如果按旧说明接过 PLC，请检查接线。",
+  "description": "Industrial printed circuit board defect detection and OK/NG quality inspection application. Executes YOLOX-tiny (640x640) on the RV1126B NPU to detect six PCB defect classes: open circuit, short circuit, mousebite, spur, excessive copper, and pin-hole. Emits frame-level pass/fail verdicts and bounding boxes via three synchronized interfaces: MQTT result topics, a Modbus TCP register block for industrial PLCs, and a local HTTP monitoring service with health metrics. Modbus coil 0 is NG and coil 1 is OK. The settings text in 0.1.4 and earlier had them swapped: if you wired a PLC from that text, check the wiring. To change the model, use the SenseCraft desktop app. This app has no workflow, so \"Edit workflow\" on its card does not work.",
+  "description_zh": "工业印刷电路板（PCB）缺陷检测与 OK/NG 质量判定应用。在 RV1126B NPU 上运行 YOLOX-tiny 模型（640×640），检测开路、短路、缺口、毛刺、残铜及针孔等 6 类缺陷。判定引擎生成单帧综合裁决，并通过三种标准接口同步输出：MQTT 结果主题、面向工业 PLC 的 Modbus TCP 寄存器映射，以及提供健康指标的本地 HTTP 监控服务。Modbus 线圈 0 是 NG、线圈 1 是 OK；0.1.4 及更早版本的设置说明把两者写反了，如果按旧说明接过 PLC，请检查接线。更换模型请用 SenseCraft 桌面应用；本应用没有工作流，卡片上的「编辑工作流」不能用。",
   "author": "Seeed edge-inspection-assembly",
   "image": "/appcenter/apps/inspection-assembly.png",
   "icon": {
@@ -416,8 +416,8 @@
             "title": "Uploaded model",
             "title_zh": "已上传的模型",
             "default": "",
-            "help": "ID of a model registered for this app in the App Center. Empty uses the bundled model. Pushing a model from the SenseCraft desktop app fills this in. To go back to the previous model, enter its ID again or clear the field.",
-            "help_zh": "在应用中心为本应用登记的模型 ID。留空使用随包模型。从 SenseCraft 桌面应用推送模型时会自动填写。要换回之前的模型，填回它的 ID，或清空此项。"
+            "help": "ID of a model registered for this app in the App Center. Empty uses the bundled model. Pushing a model from the SenseCraft desktop app fills this in. To go back to the previous model, enter its ID again or clear the field. If the app fails to start with this model, clear the field, save, and select Retry on the app card.",
+            "help_zh": "在应用中心为本应用登记的模型 ID。留空使用随包模型。从 SenseCraft 桌面应用推送模型时会自动填写。要换回之前的模型，填回它的 ID，或清空此项。应用用这个模型启动失败时，清空此项并保存，再点应用卡片上的「重试」。"
           },
           {
             "key": "model_path",
