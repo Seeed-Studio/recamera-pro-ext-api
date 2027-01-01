@@ -45,8 +45,10 @@ What the PLC sees after the upgrade:
 
 Good to know:
 
-- To go back from 0.1.6 to an older version, uninstall the app and install the older version from the store. Settings are
-  kept. Installing an older version directly over 0.1.6 is refused.
+- To go back from 0.1.6 to 0.1.4, uninstall the app first. Settings are kept. Installing an older version directly over
+  0.1.6 is refused. The store lists only the newest version, so download the
+  [0.1.4 package](https://sensecraft-statics.seeed.cc/solution-app/recamera_pro/packages/inspection-assembly-0.1.4-arm64.tar.gz)
+  and upload it in the App Center. It may show a warning that the file is not signed. 0.1.4 still has both problems above.
 - If the Modbus port is already in use, the start action still reports success and the app fails shortly after. Check the
   app status after starting; the app log gives the reason.
 
@@ -95,7 +97,7 @@ Until you upgrade:
 
 其他说明：
 
-- 从 0.1.6 退回旧版：需要卸载后从商店重装，设置会保留。直接在 0.1.6 上安装旧版会被拒绝。
+- 从 0.1.6 退回 0.1.4：需要先卸载，设置会保留；直接在 0.1.6 上安装旧版会被拒绝。商店只提供最新版，请下载 [0.1.4 安装包](https://sensecraft-statics.seeed.cc/solution-app/recamera_pro/packages/inspection-assembly-0.1.4-arm64.tar.gz)，在应用中心上传安装，可能会提示安装包没有签名。0.1.4 仍有上面两个问题。
 - Modbus 端口被占用时，启动操作仍返回成功，应用随后才失败。启动后请查看应用状态，原因在应用日志里。
 
 升级之前的临时办法：
