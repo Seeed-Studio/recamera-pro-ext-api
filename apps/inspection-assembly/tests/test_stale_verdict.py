@@ -346,10 +346,16 @@ def test_old_frames_after_a_stall_are_dropped_with_their_connection():
         def release(self):
             self.released = True
 
+    def reopen(spec):
+        if not captures:
+            source._stop.set()
+            raise sources.SourceError("no more captures")
+        return captures.pop(0)
+
     first = Capture([(0, 1), (0.5, OLD)] + [(0.08, OLD)] * 50)
     captures = [first, Capture([(0, NEW), (0, NEW)])]
     source = FrameSource(SourceSpec("cam", "rtsp://x/y", "rtsp", fps=10),
-                         capture_factory=lambda spec: captures.pop(0),
+                         capture_factory=reopen,
                          reconnect_s=0.01, stall_s=0.3)
     kept = []
     source._offer = lambda frame, meta: kept.append(int(frame[0, 0, 0]))

@@ -180,10 +180,11 @@ class FrameSource:
                         continue
                     break  # 文件读完
                 failures = 0
+                captured_ns = time.monotonic_ns()
                 if self.spec.is_live:
                     # 停顿之后，旧连接会先吐出缓冲里停顿之前的画面，拿去判定就成了
                     # 一条假的新结果。整条连接丢掉重开，缓冲随之作废。
-                    now = time.monotonic()
+                    now = captured_ns / 1e9
                     if last_arrival is not None and now - last_arrival > self._stall_s:
                         self.error = (f"{self.spec.stream_id}: no frame for "
                                       f"{now - last_arrival:.1f}s")
@@ -196,7 +197,7 @@ class FrameSource:
                     frame_id=self._frame_id,
                     width=int(frame.shape[1]),
                     height=int(frame.shape[0]),
-                    capture_ns=time.monotonic_ns(),
+                    capture_ns=captured_ns,
                 )
                 self._frame_id += 1
                 self.frames_captured += 1
