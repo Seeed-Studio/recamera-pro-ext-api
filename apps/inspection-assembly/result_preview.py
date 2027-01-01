@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import textwrap
 import threading
 import time
 import uuid
@@ -34,13 +35,14 @@ def clock(captured_mono: float) -> str:
 class ResultPreview:
     fps = 2         # 每秒最多编码几次，也是告诉控制台的取图频率
 
-    def __init__(self, stale_s: float, note=lambda: "") -> None:
+    def __init__(self, stale_s: float, note=lambda: "", problem=lambda: "") -> None:
         self.pipeline_id = uuid.uuid4().hex     # 每次启动都变，旧的 ETag 随之失效
         self._stale_s = float(stale_s)
         self._note = note           # 画面上要一并说明的话
+        self._problem = problem     # 没有新画面的原因
         self._latest = None         # (拍摄时刻, 画面, 检测框, 判定)
         self._lock = threading.Lock()
-        self._shown = (None, None)  # 缓存里的图：(是否新画面, 拍摄时刻)
+        self._shown = (None, None, None)    # 缓存里的图：(是否新画面, 拍摄时刻, 原因)
         self._jpeg = b""
         self._seq = 0
         self._encoded_at = 0.0
@@ -61,10 +63,11 @@ class ResultPreview:
         latest = self._latest
         captured = latest[0] if latest else None
         fresh = captured is not None and self._fresh(captured)
-        if self._shown == (fresh, captured):
+        problem = "" if fresh else self._problem()
+        if self._shown == (fresh, captured, problem):
             return
         if fresh:
-            shown_fresh, shown_captured = self._shown
+            shown_fresh, shown_captured, _ = self._shown
             if (shown_fresh and self._fresh(shown_captured)
                     and time.monotonic() - self._encoded_at < 1.0 / self.fps):
                 return
@@ -79,8 +82,11 @@ class ResultPreview:
                 cv2.putText(image, f"Last picture: {clock(captured)}", (150, 330),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1,
                             cv2.LINE_AA)
+            for i, line in enumerate(textwrap.wrap(problem, 66)[:5]):
+                cv2.putText(image, line, (20, 370 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.5, (200, 200, 200), 1, cv2.LINE_AA)
         self._jpeg = encode_jpeg(image)
-        self._shown = (fresh, captured)
+        self._shown = (fresh, captured, problem)
         self._seq += 1
         self._encoded_at = time.monotonic()
 
@@ -106,7 +112,8 @@ class PreviewingInspectionApp(InspectionApp):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self.result_preview = ResultPreview(self.modbus.stale_frame_s, self._delay_note)
+        self.result_preview = ResultPreview(self.modbus.stale_frame_s, self._delay_note,
+                                            self._source_problem)
         self.web.raw_routes["/app-center/workflow-preview"] = self.result_preview.respond
 
     def _delay_note(self) -> str:
@@ -116,6 +123,9 @@ class PreviewingInspectionApp(InspectionApp):
                     and source.stats()["delay_check"] in ("off", "unavailable")):
                 return " | delay not checked"
         return ""
+
+    def _source_problem(self) -> str:
+        return next((source.error for source in self.sources if source.error), "")
 
     def _maybe_preview(self, frame, detections, verdict, inference_ms) -> None:
         self.result_preview.offer(frame, detections, verdict, self._last_verdict_mono)

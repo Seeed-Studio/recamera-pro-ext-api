@@ -38,13 +38,15 @@ DEFAULT_SUB_STREAM = "rtsp://127.0.0.1:5554/live/1"
 DEFAULT_WIDTH = 640
 DEFAULT_HEIGHT = 480
 
-
 #: 打开外部摄像头时的参数。探测 1 秒，不用默认的 5 秒，理由见
 #: `core_inspection.sources.FFMPEG_OPTIONS`。不用按帧并行解码：它每多一个线程就压住
 #: 一帧，4 帧/秒的摄像头会因此晚 1 秒以上，从时间戳上看不出来。
-TIMED_INPUT = ["-analyzeduration", "1000000", "-thread_type", "slice"]
-#: 比常见的最长关键帧间隔（20 秒左右）长，比读帧的超时（30 秒）短。
-NO_KEYFRAME_S = 25
+#: 相机自己的码流保持默认：它的关键帧间隔是 10 秒，探测太短可能等不到解码参数。
+EXTERNAL_INPUT = ["-analyzeduration", "1000000", "-thread_type", "slice"]
+#: H.264 解码器在关键帧之前什么都不交出来，所以分不清是没有视频还是没有关键帧。
+NO_KEYFRAME = ("no keyframe in %g s, so there is no result. Set the keyframe interval of the "
+               "camera to 1-2 s. A camera that never sends keyframes cannot be used. If its "
+               "interval is short, no video arrives: check the network")
 
 
 def is_local_stream(url: str) -> bool:
@@ -52,17 +54,17 @@ def is_local_stream(url: str) -> bool:
     return urlsplit(url.strip()).hostname in ("127.0.0.1", "localhost", "::1")
 
 
-def timed_filters(fps: float, scale: str, writer: int) -> str:
-    """把每帧时间（微秒）写进管道 `writer` 的滤镜。
+def filters(fps: float, scale: str, writer: int) -> str:
+    """从第一个关键帧开始、限速、并把每帧时间（微秒）写进管道 `writer` 的滤镜。
 
-    从第一个关键帧开始：连上时多半在两个关键帧之间，H.265 解码器会先吐出缺参考帧的
-    花屏画面。没有关键帧的码流（逐行刷新）等 `NO_KEYFRAME_S` 秒后照常放行。
+    连上时多半在两个关键帧之间。H.265 解码器这时缺参考帧，照样交出灰屏或花屏，不报错；
+    模型在上面找不到缺陷，就会判成合格。所以第一个关键帧之前的画面一张都不放出去，等
+    不到也不放。每次重连都是新的 ffmpeg，同样从头等起。
 
-    限速用 `select` 只丢帧。`fps` 滤镜会给低帧率的摄像头补重复画面，还要等下一帧到了
-    才放出这一帧。
+    限速用 `select` 只丢帧。`fps` 滤镜会给低帧率的码流补重复画面，还要等下一帧到了才
+    放出这一帧。
     """
-    steps = ["settb=1/1000000",
-             f"select='gt(selected_n\\,0)+key+gt(t\\,{NO_KEYFRAME_S})'"]
+    steps = ["settb=1/1000000", "select='gt(selected_n\\,0)+key'"]
     if fps > 0:
         slot = f"floor({{}}*{fps:g}+0.001)"
         steps.append("select='isnan(prev_t)+gt(%s\\,%s)'"
@@ -75,50 +77,45 @@ def timed_filters(fps: float, scale: str, writer: int) -> str:
 class FfmpegCapture:
     """`cv2.VideoCapture` 接口的一个子集，够 `core_inspection.sources.FrameSource` 用。
 
-    `timestamps=True` 时另开一条管道，每帧带出它在视频流里的时间，`get(0)` 返回它，
-    `DelayMeter` 据此发现画面晚到。时间从最早收到的数据算起，与 OpenCV 相同。
+    另有一条管道带出每帧在视频流里的时间，`get(0)` 返回它，`DelayMeter` 据此发现画面
+    晚到。时间从最早收到的数据算起，与 OpenCV 相同。
     """
 
     def __init__(self, url: str = DEFAULT_SUB_STREAM,
                  width: int = DEFAULT_WIDTH, height: int = DEFAULT_HEIGHT,
                  transport: str = "tcp", fps: float = 0.0,
-                 read_timeout_s: float = 30.0, timestamps: bool = False) -> None:
+                 read_timeout_s: float = 30.0) -> None:
         self.url = url
         self.width = int(width)
         self.height = int(height)
         self.fps = float(fps or 0.0)
-        self._read_timeout_s = float(read_timeout_s)
+        self.read_timeout_s = float(read_timeout_s)
         self._frame_bytes = self.width * self.height * 3
         # `core_inspection.sources` 的节拍限速对 live 源不生效（它只给文件源补
-        # sleep），所以 RTSP 这一路的限速必须在解码这一层做：ffmpeg 的 fps 滤镜
+        # sleep），所以 RTSP 这一路的限速必须在解码这一层做：ffmpeg 的滤镜
         # 直接少吐帧，进 NPU 的量与 CPU 上的拷贝量一起降下来。
-        scale = "scale=%d:%d" % (self.width, self.height)
-        timing, vf, sync, pipes = [], scale, [], {}
         self._frame_ms = math.nan
         self._frames = 0
-        self._times = None          # 时间管道的读端
+        self._first = None          # 打开时已经读出的第一帧
+        self.timed_out = False
+        self._times, writer = os.pipe()     # 每帧的时间
         self._unread = b""
-        if timestamps:
-            self._times, writer = os.pipe()
-            timing, sync, pipes = TIMED_INPUT, ["-vsync", "passthrough"], {"pass_fds": (writer,)}
-            vf = timed_filters(self.fps, scale, writer)
-        elif self.fps > 0:
-            vf = "fps=%g,%s" % (self.fps, scale)
+        scale = "scale=%d:%d" % (self.width, self.height)
         cmd = [
             "ffmpeg", "-loglevel", "error",
-            "-rtsp_transport", transport, *timing,
+            "-rtsp_transport", transport,
+            *([] if is_local_stream(url) else EXTERNAL_INPUT),
             "-i", url,
             "-an",
-            "-vf", vf, *sync,
+            "-vf", filters(self.fps, scale, writer), "-vsync", "passthrough",
             "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
         ]
         # 直接继承 supervisor 的 stderr，ffmpeg 的启动/解码错误才能进入 app.log；
         # 不使用 PIPE，避免无人 drain 时把子进程堵死。
         self._proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=None,
-            bufsize=0, **pipes)
-        if timestamps:
-            os.close(writer)      # 只留给 ffmpeg，它退出时这边才读得到结尾
+            bufsize=0, pass_fds=(writer,))
+        os.close(writer)            # 只留给 ffmpeg，它退出时这边才读得到结尾
         LOG.info("ffmpeg capture started: %s -> %dx%d bgr24",
                  redact_uri(url), self.width, self.height)
 
@@ -134,9 +131,10 @@ class FfmpegCapture:
         stdout = self._proc.stdout
         while len(buf) < self._frame_bytes:
             # 连接没断却一直不来数据时，ffmpeg 会永远等下去；结束它，让上层重连。
-            if not select.select([stdout], [], [], self._read_timeout_s)[0]:
+            if not select.select([stdout], [], [], self.read_timeout_s)[0]:
                 LOG.warning("no video data for %gs, restarting ffmpeg",
-                            self._read_timeout_s)
+                            self.read_timeout_s)
+                self.timed_out = True
                 self._proc.kill()
                 return None
             chunk = stdout.read(self._frame_bytes - len(buf))
@@ -145,7 +143,15 @@ class FfmpegCapture:
             buf += chunk
         return buf
 
+    def wait_first_frame(self) -> bool:
+        """等到第一帧（一定是关键帧）。它留给下一次 `read()`。"""
+        self._first = self.read()
+        return self._first[0]
+
     def read(self):
+        if self._first is not None:
+            first, self._first = self._first, None
+            return first
         if self._proc is None:
             return False, None
         try:
@@ -154,8 +160,7 @@ class FfmpegCapture:
             return False, None
         if raw is None:
             return False, None
-        if self._times is not None:
-            self._read_time()
+        self._read_time()
         frame = np.frombuffer(bytes(raw), dtype=np.uint8)
         return True, frame.reshape(self.height, self.width, 3)
 
@@ -213,10 +218,15 @@ def capture_factory(spec):
     capture = FfmpegCapture(spec.uri,
                             width=spec.width or DEFAULT_WIDTH,
                             height=spec.height or DEFAULT_HEIGHT,
-                            fps=float(getattr(spec, "fps", 0) or 0),
-                            timestamps=spec.delay_check)
-    if not capture.isOpened():
-        capture.release()
-        raise SourceError("cannot open source %s: %s (ffmpeg exited immediately)"
-                          % (spec.stream_id, redact_uri(spec.uri)))
-    return capture
+                            fps=float(getattr(spec, "fps", 0) or 0))
+    if capture.wait_first_frame():
+        return capture
+    capture.release()
+    if capture.timed_out:
+        reason = NO_KEYFRAME % capture.read_timeout_s
+    else:
+        reason = ("the stream could not be opened, or it ended before the first keyframe; "
+                  "the app log has the details. If this stays, check the address and the login")
+    message = "%s: %s (%s)" % (spec.stream_id, reason, redact_uri(spec.uri))
+    LOG.warning("%s", message)
+    raise SourceError(message)

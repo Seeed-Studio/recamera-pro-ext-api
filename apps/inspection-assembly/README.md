@@ -44,7 +44,15 @@ first button only reports an error.
 ### View results
 
 **View results** on the app card shows the picture of the latest verdict, with the result and the time it was taken, up to
-twice a second. After 5 seconds without a new verdict it shows "No new picture" and the time of the last one.
+twice a second. After 5 seconds without a new verdict it shows "No new picture", the time of the last one and, if known, the
+reason.
+
+### Waiting for a keyframe
+
+After every start and reconnect, judging begins with the first keyframe of the video. Until then there is no result and
+both coils are 0. This applies to the camera's own stream and to external cameras. If no keyframe arrives within 30
+seconds, **View results** and the log say so, and the app connects again. Cameras that never send keyframes (intra refresh
+only) cannot be used.
 
 ## Using an external camera
 
@@ -55,7 +63,7 @@ an external RTSP camera:
   the app reconnects. On a network that is too slow there may be no verdict at all.
 - 5 seconds is not a hard limit for the age of a picture. With the default settings the worst case is about 7.5 seconds,
   after an outage when the bandwidth is then just too low.
-- Set the keyframe interval of the camera to 1-2 seconds. After connecting, the first result has to wait for a keyframe.
+- Set the keyframe interval of the camera to 1-2 seconds. The first result has to wait for a keyframe.
 - If the camera sends no usable video time, the app cannot check for late pictures, and **View results** shows
   `delay not checked` in the picture. Outages are still noticed, a slow network is not.
 - If the app keeps reconnecting on a good network and a shorter keyframe interval does not help, turn off **Check for late
@@ -71,6 +79,10 @@ an external RTSP camera:
   the network. A value saved before is not taken over; the default is 8129.
 - With an external camera as the frame source, the app checks how late its pictures are; see **Using an external
   camera**. Before, on a slow or unstable network, pictures from more than ten seconds ago could be judged OK.
+- Judging begins with the first keyframe, for the camera's own stream too. Before, with H.265, grey or garbled pictures
+  right after connecting could be judged OK.
+- The camera's own stream no longer repeats pictures to reach **Inference rate limit (fps)**. If it sends 6 pictures per second,
+  there are 6 verdicts per second, and a number of consecutive frames counts real pictures.
 - **View results** shows the inspected picture with the result and the time.
 - If a pushed model cannot be used, the details on the app card give the reason and how to recover.
 - The app no longer starts with a network address other than RTSP, such as `http://`, as the frame source. The log gives
@@ -144,7 +156,11 @@ Until you upgrade:
 
 ### 查看结果
 
-应用卡片上的**查看结果**显示最近一次判定的画面，带结论和拍摄时间，每秒最多更新 2 次。超过 5 秒没有新判定时，显示“没有新画面”和上一张画面的时间。
+应用卡片上的**查看结果**显示最近一次判定的画面，带结论和拍摄时间，每秒最多更新 2 次。超过 5 秒没有新判定时，显示“没有新画面”、上一张画面的时间，以及已知的原因（英文）。
+
+### 等待关键帧
+
+每次启动和重连后，都从视频的第一个关键帧开始判定。在此之前没有结果，两个线圈都为 0。相机自己的码流和外部摄像头都是这样。30 秒等不到关键帧时，**查看结果**和日志会写明，应用随后重新连接。从不发送关键帧的摄像头（只用逐行刷新）不能使用。
 
 ### 使用外部摄像头
 
@@ -152,7 +168,7 @@ Until you upgrade:
 
 - 画面晚到超过 2.5 秒就不判定，两个线圈都为 0。持续约 6 秒降不下来会自动重连。网络太慢时，可能一直没有判定。
 - 5 秒不是画面年龄的绝对上限。默认设置下最坏约 7.5 秒，出现在断网恢复后带宽又刚好不够的时候。
-- 请把摄像头的关键帧间隔设为 1–2 秒。连上后要等到下一个关键帧才有第一个结果。
+- 请把摄像头的关键帧间隔设为 1–2 秒。要等到关键帧才有第一个结果。
 - 摄像头不提供可用的视频时间时，应用无法检查延迟，**查看结果**的画面上会写 `delay not checked`。断流仍能发现，网络变慢发现不了。
 - 网络正常却反复重连，而且缩短关键帧间隔也没有用时，可以在**配置 → 运行时**关闭**检查画面延迟**。
 
@@ -164,6 +180,8 @@ Until you upgrade:
 - 模型推理成功一次后才报告“就绪”。以前模型损坏时也会先报就绪。
 - 设置项**状态端口**不能再填 0，应用中心要通过它读取应用状态。该端口仍然不对网络开放。以前保存的值不会沿用，默认 8129。
 - 取帧地址是外部摄像头时，应用会检查画面晚到多少，见**使用外部摄像头**。以前网络变慢或反复断开时，十几秒前的画面也可能被判为合格。
+- 从第一个关键帧开始判定，相机自己的码流也一样。以前用 H.265 时，刚连上的灰屏或花屏画面可能被判为合格。
+- 相机自己的码流不再为了凑够**推理限速**而重复画面。码流每秒 6 帧，就每秒判定 6 次，连续帧数也按真实画面计算。
 - **查看结果**里可以看到检测画面、结论和拍摄时间。
 - 推送的模型不能用时，应用卡片的详情会写明原因和恢复办法。
 - 取帧地址填 `http://` 等非 RTSP 的网络地址时，应用不再启动，日志会写明原因。

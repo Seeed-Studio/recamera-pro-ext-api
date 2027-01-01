@@ -90,6 +90,16 @@ def test_before_the_first_picture(preview):
     assert status == 200 and is_placeholder(jpeg)
 
 
+def test_reason_for_no_picture_is_shown_as_soon_as_it_is_known():
+    reason = [""]
+    preview = result_preview.ResultPreview(STALE_S, problem=lambda: reason[0])
+    offer(preview, OK, age=STALE_S * 2)
+    _, headers, plain = get(preview)
+    reason[0] = "cam: no keyframe in 30 s, so there is no result."
+    status, _, jpeg = get(preview, headers["ETag"])
+    assert status == 200 and is_placeholder(jpeg) and jpeg != plain
+
+
 def test_a_picture_that_was_already_old_is_never_shown(preview):
     offer(preview, OK, age=STALE_S * 2)
     assert is_placeholder(get(preview)[2])
@@ -130,6 +140,8 @@ def test_runtime_hands_over_each_verdict_without_encoding():
                                          "height": 32, "capture_ns": taken})()))
     assert app.process_once(source)
     assert app.result_preview._latest[0] == taken / 1e9
+    source.error = "cam: no keyframe in 30 s"
+    assert app.result_preview._problem() == source.error
     assert app.result_preview._latest[3].verdict == "OK"
     assert app.preview._jpeg is None and app.result_preview._jpeg == b""
 

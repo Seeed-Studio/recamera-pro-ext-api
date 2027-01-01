@@ -87,33 +87,25 @@ def test_read_collects_a_full_frame_and_release_closes_pipe(monkeypatch):
     assert proc.stdout.closed
 
 
-def test_command_for_the_own_stream_is_what_it_always_was(monkeypatch):
+@pytest.mark.parametrize("url, options", [
+    (module.DEFAULT_SUB_STREAM, []),
+    # Short probing, and no frames held back.
+    ("rtsp://cam/1", ["-analyzeduration", "1000000", "-thread_type", "slice"]),
+])
+def test_every_stream_starts_at_a_keyframe(monkeypatch, url, options):
     calls = []
     monkeypatch.setattr(module.subprocess, "Popen",
                         lambda cmd, **kwargs: calls.append((cmd, kwargs)) or FakeProcess())
-    capture = module.FfmpegCapture(module.DEFAULT_SUB_STREAM, fps=10)
-    [(cmd, kwargs)] = calls
-    assert cmd == ["ffmpeg", "-loglevel", "error", "-rtsp_transport", "tcp",
-                   "-i", "rtsp://127.0.0.1:5554/live/1", "-an",
-                   "-vf", "fps=10,scale=640:480", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
-    assert "pass_fds" not in kwargs
-    assert math.isnan(capture.get(0))
-
-
-def test_command_for_an_external_camera(monkeypatch):
-    calls = []
-    monkeypatch.setattr(module.subprocess, "Popen",
-                        lambda cmd, **kwargs: calls.append((cmd, kwargs)) or FakeProcess())
-    module.FfmpegCapture("rtsp://cam/1", fps=10, timestamps=True).release()
+    module.FfmpegCapture(url, fps=10).release()
     [(cmd, kwargs)] = calls
     before, after = cmd[:cmd.index("-i")], cmd[cmd.index("-i"):]
-    # Input options only count before -i: short probing, and no frames held back.
-    assert before[before.index("-analyzeduration") + 1] == "1000000"
-    assert before[before.index("-thread_type") + 1] == "slice"
+    # Input options only count before -i.
+    assert before == ["ffmpeg", "-loglevel", "error", "-rtsp_transport", "tcp", *options]
     assert after[after.index("-vsync") + 1] == "passthrough"
     first, *rest = after[after.index("-vf") + 1].split(",select=")
     assert first == "settb=1/1000000" and len(rest) == 2
-    assert "+key+" in rest[0]                       # starts at a keyframe
+    # Nothing before the first keyframe, however long that takes.
+    assert rest[0] == r"'gt(selected_n\,0)+key'"
     assert "fps=" not in cmd[cmd.index("-vf") + 1]   # it would repeat pictures
     [writer] = kwargs["pass_fds"]
     assert rest[1].endswith(f"file=pipe\\\\:{writer}")
@@ -131,13 +123,18 @@ sys.stdin.read()
 """
 
 
-def timed_capture(tmp_path, monkeypatch, frames):
-    """A real child process that writes times and pictures like ffmpeg does."""
+def fake_ffmpeg(tmp_path, monkeypatch, script):
     fake = tmp_path / "ffmpeg"
-    fake.write_text(FAKE_FFMPEG.format(python=sys.executable, frames=frames))
+    fake.write_text(script)
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
-    return module.FfmpegCapture("rtsp://cam/1", width=2, height=1, fps=10, timestamps=True)
+
+
+def timed_capture(tmp_path, monkeypatch, frames):
+    """A real child process that writes times and pictures like ffmpeg does."""
+    fake_ffmpeg(tmp_path, monkeypatch,
+                FAKE_FFMPEG.format(python=sys.executable, frames=frames))
+    return module.FfmpegCapture("rtsp://cam/1", width=2, height=1, fps=10)
 
 
 def test_every_frame_comes_with_its_own_time(tmp_path, monkeypatch):
@@ -178,6 +175,43 @@ def test_a_time_that_is_missing_or_not_of_this_frame_is_no_time(tmp_path, monkey
     assert ok and frame[0, 0, 0] == 7
     assert math.isnan(capture.get(0))
     capture.release()
+
+
+def open_source(monkeypatch, url="rtsp://admin:s3cret@cam/1", read_timeout_s=30.0):
+    """`capture_factory` with pictures of 2x1 pixels."""
+    real = module.FfmpegCapture
+    monkeypatch.setattr(module, "FfmpegCapture",
+                        lambda *args, **kwargs: real(*args, **kwargs,
+                                                     read_timeout_s=read_timeout_s))
+    return module.capture_factory(SimpleNamespace(
+        stream_id="cam", uri=url, width=2, height=1, fps=10))
+
+
+def test_picture_that_was_waited_for_is_the_first_one_read(tmp_path, monkeypatch):
+    timed_capture(tmp_path, monkeypatch, [
+        ("frame:0    pts:100000 pts_time:0.1", 1),
+        ("frame:1    pts:200000 pts_time:0.2", 2)]).release()
+    capture = open_source(monkeypatch)
+    seen = []
+    for _ in range(2):
+        ok, frame = capture.read()
+        seen.append((ok, int(frame[0, 0, 0]), capture.get(0)))
+    capture.release()
+    assert seen == [(True, 1, 100.0), (True, 2, 200.0)]
+
+
+def test_no_keyframe_is_a_reason_not_a_picture(tmp_path, monkeypatch):
+    fake_ffmpeg(tmp_path, monkeypatch, "#!/bin/sh\nexec sleep 60\n")
+    with pytest.raises(module.SourceError) as error:
+        open_source(monkeypatch, read_timeout_s=0.2)
+    assert "cam: no keyframe in 0.2 s" in str(error.value)
+    assert "s3cret" not in str(error.value)
+
+
+def test_stream_that_cannot_be_opened_is_another_reason(tmp_path, monkeypatch):
+    fake_ffmpeg(tmp_path, monkeypatch, "#!/bin/sh\nexit 1\n")
+    with pytest.raises(module.SourceError, match="could not be opened"):
+        open_source(monkeypatch)
 
 
 def test_password_of_the_camera_is_not_logged(monkeypatch, caplog):
