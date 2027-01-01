@@ -61,8 +61,8 @@ reason.
 
 ### Waiting for a keyframe
 
-After every start and reconnect, judging begins with the first keyframe of the video. Until then there is no result and
-both coils are 0. This applies to the camera's own stream and to external cameras. If no keyframe arrives within 30
+After every start and reconnect, judging begins with the first keyframe of the video. After a start
+both coils are 0 until then. After a reconnect they keep the last result for up to 5 seconds, then they are 0. This applies to the camera's own stream and to external cameras. If no keyframe arrives within 30
 seconds, **View results** and the log say so, and the app connects again. Cameras that never send keyframes (intra refresh
 only) cannot be used. The camera's own stream has a keyframe every 10 seconds, so the first result takes up to about that
 long. If the connection begins in the middle of a keyframe, the app connects again and waits for the next one.
@@ -83,17 +83,20 @@ These are not recognized and can still be judged OK:
 
 By default **Frame source** is the camera's own stream, and no setting is needed. With an external RTSP camera:
 
-- **Do not use an external camera to release parts.** If the network loses video data, the app reconnects, and there is
-  no result until the next keyframe. Two cases are not noticed: the camera itself leaves out pictures before it sends them,
+- **Do not use an external camera to release parts.** If the network loses video data, the app reconnects. There is
+  no new result until the next keyframe, and the coils keep the last one for up to 5 seconds. Two cases are not noticed: the camera itself leaves out pictures before it sends them,
   and, on average once in 65,536 losses, data is lost right after packet number 0. The pictures after that can be damaged
-  up to the next keyframe and still be judged OK. The camera's own stream does not cross
-  the network and is not affected.
+  up to the next keyframe and still be judged OK. The camera's own stream is
+  checked in the same way. On a reCamera Pro it lost no data while the app read it normally or paused for up to 10
+  seconds, but it did when reading was held up for longer. This was measured with little movement in the picture, not with
+  much.
 - Pictures that arrive more than 2.5 seconds late are not judged, and both coils are 0. If that lasts for about 6 seconds,
   the app reconnects. On a network that is too slow there may be no verdict at all.
 - 5 seconds is not a hard limit for the age of a picture. With the default settings the worst case is about 7.5 seconds,
   after an outage when the bandwidth is then just too low.
 - Set the keyframe interval of the camera to 1-2 seconds. The first result has to wait for a keyframe.
-- If the picture size or format changes while the app runs, it reconnects, and there is no result until the next keyframe.
+- If the picture size or format changes while the app runs, it reconnects. There is no new result until the next keyframe,
+  and the coils keep the last one for up to 5 seconds.
 - If the camera sends no usable video time, the app cannot check for late pictures, and **View results** shows
   `delay not checked` in the picture. Outages are still noticed, a slow network is not.
 - If the app keeps reconnecting on a good network and a shorter keyframe interval does not help, turn off **Check for late
@@ -205,7 +208,7 @@ Until you upgrade:
 
 ### 等待关键帧
 
-每次启动和重连后，都从视频的第一个关键帧开始判定。在此之前没有结果，两个线圈都为 0。相机自己的码流和外部摄像头都是这样。30 秒等不到关键帧时，**查看结果**和日志会写明，应用随后重新连接。从不发送关键帧的摄像头（只用逐行刷新）不能使用。相机自己的码流每 10 秒一个关键帧，所以第一个结果最慢约需 10 秒。如果连上时正好在一个关键帧中间，应用会重新连接，等下一个关键帧。
+每次启动和重连后，都从视频的第一个关键帧开始判定。启动后在此之前两个线圈都为 0；重连后线圈最多保持上一次的结果 5 秒，然后为 0。相机自己的码流和外部摄像头都是这样。30 秒等不到关键帧时，**查看结果**和日志会写明，应用随后重新连接。从不发送关键帧的摄像头（只用逐行刷新）不能使用。相机自己的码流每 10 秒一个关键帧，所以第一个结果最慢约需 10 秒。如果连上时正好在一个关键帧中间，应用会重新连接，等下一个关键帧。
 
 ### 无效画面
 
@@ -221,11 +224,11 @@ Until you upgrade:
 
 **取帧地址**默认是相机自己的码流，不需要设置。改成外部 RTSP 摄像头时：
 
-- **不要用外部摄像头控制放行。**网络丢了视频数据时，应用会重新连接，到下一个关键帧之前没有结果。有两种情况发现不了：摄像头自己在发送前丢掉了画面；正好在 0 号数据包之后丢了数据，平均每 65536 次丢包有一次。之后的画面可能是坏的，直到下一个关键帧，仍可能判为合格。相机自己的码流不经过网络，不受影响。
+- **不要用外部摄像头控制放行。**网络丢了视频数据时，应用会重新连接。到下一个关键帧之前没有新结果，线圈最多保持上一次的结果 5 秒。有两种情况发现不了：摄像头自己在发送前丢掉了画面；正好在 0 号数据包之后丢了数据，平均每 65536 次丢包有一次。之后的画面可能是坏的，直到下一个关键帧，仍可能判为合格。相机自己的码流也这样检查。在 reCamera Pro 上实测，正常读取或停读 10 秒以内没有丢数据，停得更久时会丢。测的时候画面变化很小，变化大的情况没有测。
 - 画面晚到超过 2.5 秒就不判定，两个线圈都为 0。持续约 6 秒降不下来会自动重连。网络太慢时，可能一直没有判定。
 - 5 秒不是画面年龄的绝对上限。默认设置下最坏约 7.5 秒，出现在断网恢复后带宽又刚好不够的时候。
 - 请把摄像头的关键帧间隔设为 1–2 秒。要等到关键帧才有第一个结果。
-- 运行中画面的分辨率或格式变了，应用会重连，到下一个关键帧之前没有结果。
+- 运行中画面的分辨率或格式变了，应用会重连。到下一个关键帧之前没有新结果，线圈最多保持上一次的结果 5 秒。
 - 摄像头不提供可用的视频时间时，应用无法检查延迟，**查看结果**的画面上会写 `delay not checked`。断流仍能发现，网络变慢发现不了。
 - 网络正常却反复重连，而且缩短关键帧间隔也没有用时，可以在**配置 → 运行时**关闭**检查画面延迟**。
 

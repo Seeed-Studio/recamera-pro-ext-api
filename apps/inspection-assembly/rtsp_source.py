@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import re
 import select
 import subprocess
@@ -43,10 +44,11 @@ DEFAULT_HEIGHT = 480
 
 #: 外部摄像头探测 1 秒，不用默认的 5 秒：只影响首个画面的快慢。
 #: 相机自己的码流保持默认：它的关键帧间隔是 10 秒，探测太短可能等不到解码参数。
-EXTERNAL_INPUT = ["-analyzeduration", "1000000",
-                  # 网络卡住时服务器会丢掉积压的数据，走 TCP 也一样。画面从此坏到下一个关键帧，
-                  # 解码器不报错。开了重排队列，ffmpeg 才会报告包序号有缺口，见 `log_errors`。
-                  "-reorder_queue_size", "8"]
+EXTERNAL_INPUT = ["-analyzeduration", "1000000"]
+#: 服务器发不出去时会丢掉积压的数据，走 TCP 也一样；相机自己的码流在应用读得太慢时也会丢。
+#: 画面从此坏到下一个关键帧，解码器不报错。开了重排队列，ffmpeg 才会报告包序号有缺口，见
+#: `log_errors`。不收声音：ffmpeg 报丢包时不分音频和视频，只丢了声音也会反复重连。
+CHECK_PACKETS = ["-reorder_queue_size", "8", "-allowed_media_types", "video"]
 #: H.264 解码器在关键帧之前什么都不交出来，所以分不清是没有视频还是没有关键帧。
 NO_KEYFRAME = ("no keyframe in %g s, so there is no result. Set the keyframe interval of the "
                "camera to 1-2 s. A camera that never sends keyframes cannot be used. If its "
@@ -78,8 +80,22 @@ def filters(fps: float, scale: str, writer: int) -> str:
     return ",".join(steps)
 
 
+#: 等着写进日志的 ffmpeg 报错。应用中心不读日志时写日志会卡住，不能因此挡住丢包检查，
+#: 所以由另一个线程写；满了就丢掉。
+LOG_LINES: queue.Queue[str] = queue.Queue(maxsize=200)
+
+
+def write_log() -> None:
+    while True:
+        LOG.warning("ffmpeg: %s", LOG_LINES.get())
+        LOG_LINES.task_done()
+
+
+threading.Thread(target=write_log, name="ffmpeg-log", daemon=True).start()
+
+
 def log_errors(stderr, lost: threading.Event) -> None:
-    """把 ffmpeg 的报错写进应用日志，发现丢了数据时设置 `lost`。
+    """把 ffmpeg 的报错交给 `write_log`，发现丢了数据时设置 `lost`。
 
     ffmpeg 会原样打出取帧地址，要先去掉密码。丢数据只有警告，没有别的接口；文字变了由
     `tests/test_lost_data.py` 发现，支持新固件时要用它的 ffmpeg 跑一遍。
@@ -92,8 +108,8 @@ def log_errors(stderr, lost: threading.Event) -> None:
             old += b"received too late" in line
             if b"RTP: missed" in line or old == 3:
                 lost.set()
-            if b"[warning]" not in line and line != previous:
-                LOG.warning("ffmpeg: %s", redact_uri(line.decode("utf-8", "replace").rstrip()))
+            if b"[warning]" not in line and line != previous and not LOG_LINES.full():
+                LOG_LINES.put(redact_uri(line.decode("utf-8", "replace").rstrip()))
             previous = line
 
 
@@ -130,7 +146,7 @@ class FfmpegCapture:
             # repeat：相同的行不合并成「Last message repeated」，不然会漏掉丢包的警告。
             "ffmpeg", "-loglevel", "repeat+level+warning",
             "-rtsp_transport", transport,
-            *([] if is_local_stream(url) else EXTERNAL_INPUT),
+            *([] if is_local_stream(url) else EXTERNAL_INPUT), *CHECK_PACKETS,
             # 不用按帧并行解码：它每多一个线程就压住一帧，4 帧/秒的摄像头会因此晚 1 秒
             # 以上，从时间戳上看不出来。
             "-thread_type", "slice",

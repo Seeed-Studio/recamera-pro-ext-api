@@ -6,6 +6,7 @@ without ffmpeg.
 """
 import base64
 import importlib.util
+import logging
 import re
 import shutil
 import socket
@@ -52,7 +53,8 @@ def rtp_packets(first_number):
 class Camera:
     """An RTSP server for one client at a time. It sends what `change` makes of the packets."""
 
-    def __init__(self, change=lambda packets: packets, first_number=100):
+    def __init__(self, change=lambda packets: packets, first_number=100, audio_gap=0):
+        self.audio_gap = audio_gap          # leaves out every n-th audio packet
         self.packets = change(rtp_packets(first_number))
         self.server = socket.create_server(("127.0.0.1", 0))
         self.url = f"rtsp://admin:s3cret@127.0.0.1:{self.server.getsockname()[1]}/ch1"
@@ -63,7 +65,9 @@ class Camera:
                 for u in CLIP.read_bytes().split(b"\0\0\1")[1:5]}
         sdp = ("v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=x\r\nt=0 0\r\nm=video 0 RTP/AVP 96\r\n"
                "a=rtpmap:96 H265/90000\r\n"
-               f"a=fmtp:96 sprop-vps={sets[32]}; sprop-sps={sets[33]}; sprop-pps={sets[34]}\r\n")
+               f"a=fmtp:96 sprop-vps={sets[32]}; sprop-sps={sets[33]}; sprop-pps={sets[34]}\r\n"
+               "a=control:video\r\nm=audio 0 RTP/AVP 8\r\na=control:audio\r\n")
+        audio = 0
         try:
             client, _ = self.server.accept()
             with client:
@@ -73,11 +77,16 @@ class Camera:
                     if request.startswith("DESCRIBE"):
                         head += f"Content-Type: application/sdp\r\nContent-Length: {len(sdp)}\r\n"
                     elif request.startswith("SETUP"):
-                        head += "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n"
+                        audio |= "/audio" in request
+                        channels = "2-3" if "/audio" in request else "0-1"
+                        head += f"Transport: RTP/AVP/TCP;unicast;interleaved={channels}\r\n"
                     client.sendall((head + "\r\n"
                                     + (sdp if request.startswith("DESCRIBE") else "")).encode())
                     if request.startswith("PLAY"):
-                        for _, packet in self.packets:
+                        for i, (_, packet) in enumerate(self.packets):
+                            if audio and (not self.audio_gap or i % self.audio_gap):
+                                sound = struct.pack(">BBHII", 0x80, 8, i, i * 160, 9) + bytes(160)
+                                client.sendall(b"$\2" + struct.pack(">H", len(sound)) + sound)
                             client.sendall(b"$\0" + struct.pack(">H", len(packet)) + packet)
                             time.sleep(0.002)
                         client.recv(4096)       # stays connected
@@ -85,9 +94,10 @@ class Camera:
             pass                                # the client has left
 
 
-def watch(camera, monkeypatch):
+def watch(camera, monkeypatch, external=True):
     """How many pictures came, and the error that ended the connection."""
-    monkeypatch.setattr(module, "is_local_stream", lambda url: False)
+    if external:
+        monkeypatch.setattr(module, "is_local_stream", lambda url: False)
     capture = module.FfmpegCapture(camera.url, width=64, height=48, read_timeout_s=4)
     pictures = 0
     try:
@@ -145,6 +155,46 @@ def test_lost_data_ends_the_connection(monkeypatch, caplog, change):
     assert "s3cret" not in caplog.text + error and "127.0.0.1" not in error
 
 
+def test_loss_of_the_own_stream_is_noticed(monkeypatch):
+    """The camera drops data too when the app reads too slowly."""
+    camera = Camera(lambda p: p[:60] + p[61:])
+    assert watch(camera, monkeypatch, external=False)[1] == LOST
+
+
+def test_lost_sound_does_not_end_the_connection(monkeypatch):
+    pictures, error = watch(Camera(audio_gap=10), monkeypatch)
+    assert error == SILENT and pictures > 65
+
+
+def test_lost_picture_data_next_to_sound_is_noticed(monkeypatch):
+    assert watch(Camera(lambda p: p[:60] + p[61:], audio_gap=10), monkeypatch)[1] == LOST
+
+
+def test_loss_is_noticed_while_the_log_cannot_be_written():
+    """The App Center may stop reading the log of the app."""
+    import io
+    stuck = threading.Event()
+
+    class Stuck(logging.Handler):
+        def emit(self, record):
+            stuck.wait(20)
+
+    handler = Stuck()
+    module.LOG.addHandler(handler)
+    try:
+        lost = threading.Event()
+        lines = b"".join(b"[h264 @ 0x1] [error] bad %d\n" % i for i in range(500))
+        reader = threading.Thread(target=module.log_errors, args=(
+            io.BytesIO(lines + b"[rtsp @ 0x1] [warning] RTP: missed 1 packets\n"), lost))
+        reader.start()
+        reader.join(5)
+        assert not reader.is_alive() and lost.is_set()
+    finally:
+        stuck.set()
+        module.LOG.removeHandler(handler)
+        module.LOG_LINES.join()
+
+
 def test_repeated_lines_count_and_are_logged_once(caplog):
     """ffmpeg would merge them into "Last message repeated"; the command turns that off."""
     import io
@@ -153,6 +203,7 @@ def test_repeated_lines_count_and_are_logged_once(caplog):
         lost = threading.Event()
         module.log_errors(io.BytesIO(late * lines + b"[h264 @ 0x1] [error] bad\n" * 9), lost)
         assert lost.is_set() is expected
+    module.LOG_LINES.join()
     assert caplog.text.count("bad") == 2
 
 
