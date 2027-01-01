@@ -40,7 +40,7 @@ from core_inspection.assembly import (AssemblyConfig, AssemblyResult,  # noqa: E
 from core_inspection.config import load_config, section_for  # noqa: E402
 from core_inspection.dimension import (DimensionConfig, DimensionResult,  # noqa: E402
                                        inspect)
-from core_inspection.event import build_event  # noqa: E402
+from core_inspection.event import EVENT_TYPE, build_event  # noqa: E402
 from core_inspection.modbus_server import ModbusService  # noqa: E402
 from core_inspection.overlay import draw, encode_jpeg  # noqa: E402
 from core_inspection.picture import unusable  # noqa: E402
@@ -89,8 +89,10 @@ class InspectionApp:
     """一个配置 = 一个进程。多路源共享一份 Modbus 寄存器，最后一次判定生效。"""
 
     def __init__(self, config: dict[str, Any], device_name: str = "",
-                 detector=None, capture_factory=None, vlm=None) -> None:
+                 detector=None, capture_factory=None, vlm=None,
+                 event_type: str = EVENT_TYPE) -> None:
         self.config = config
+        self.event_type = event_type
         self.device_name = device_name
         self.detector = detector if detector is not None else build_detector(config)
         self.rules = Rules.from_config(config["rules"])
@@ -227,7 +229,8 @@ class InspectionApp:
             return False
         frame, meta = item
         # 无效画面上找不到缺陷不等于合格：不推理，直接给「没有结果」。
-        bad = unusable(frame)
+        no_model = getattr(self.detector, "no_result", "")
+        bad = no_model or unusable(frame)
         if bad:
             detections, inference_ms = [], 0.0
             assembly, dimension = AssemblyResult(), DimensionResult()
@@ -246,7 +249,8 @@ class InspectionApp:
                            meta.stream_id, meta.frame_id, age_s)
             return True
         if bad:
-            verdict = Verdict("PENDING", bad, (), pending_reason="picture_unusable")
+            verdict = Verdict("PENDING", bad, (), pending_reason=(
+                "no_model" if no_model else "picture_unusable"))
             self.unusable_frames += 1
             if not self.picture_problem:
                 LOGGER.warning("%s: %s; no result is given", meta.stream_id, bad)
@@ -269,9 +273,11 @@ class InspectionApp:
                                  inference_time_ms=inference_ms)
         event = build_event(result, verdict, self.model_info,
                             device=self.device_name, pipeline_ms=pipeline_ms,
-                            assembly=assembly, dimension=dimension)
+                            assembly=assembly, dimension=dimension,
+                            event_type=self.event_type)
         try:
-            self.publisher.publish(event)
+            if not no_model:            # 消息必须写明模型，没有模型就不发
+                self.publisher.publish(event)
         except PayloadRejected as exc:
             self.publish_failures += 1
             LOGGER.error("payload rejected by contract: %s", exc)

@@ -1,6 +1,7 @@
 """登记过的模型：说明、切换、两个端点与「先推理再就绪」。"""
 import json
 import sys
+import time
 import types
 import urllib.request
 from pathlib import Path
@@ -97,13 +98,15 @@ def camera(app_module, tmp_path, monkeypatch):
 
 
 def make_app(app_module, **config):
-    app = app_module.InspectionAssemblyApp()
+    app = app_module.QualityInspectionApp()
     app._manifest = json.loads((APP_DIR / "manifest.json").read_text(encoding="utf-8"))
     app._bind_params({"modbus_enabled": False, "stream_url": "rtsp://127.0.0.1:1/x", **config})
     return app
 
 
 def test_bundled_model_is_used_without_an_id(app_module, tmp_path):
+    if not app_module.CLASSES:
+        pytest.skip("this app has no bundled model")
     path = tmp_path / "own.rknn"
     path.write_bytes(b"RKNN")
     config = make_app(app_module, model_path=str(path)).build_config()
@@ -225,9 +228,70 @@ def test_a_missing_model_also_says_how_to_recover(app_module, camera):
 
 def test_other_faults_do_not_blame_the_selected_model(app_module, camera):
     camera()
+    app = make_app(app_module, model_id="line/v2")
+    app.assembly_file = "/nowhere.json"
     with pytest.raises(SystemExit) as stop:
-        make_app(app_module, model_id="line/v2", assembly_file="/nowhere.json").prepare_runtime()
+        app.prepare_runtime()
     assert "/nowhere.json" in str(stop.value) and "line/v2" not in str(stop.value)
+
+
+def test_messages_carry_the_type_of_the_app(app_module, camera, monkeypatch):
+    camera()
+    app = make_app(app_module, model_id="line/v2", min_score=0.5)
+    app.prepare_runtime()
+    sent = []
+    monkeypatch.setattr(app._service.publisher, "publish", sent.append)
+    source = app._service.sources[0]
+    picture = np.tri(64, dtype=np.uint8)[..., None].repeat(3, 2) * 255
+    source._queue.put((picture, types.SimpleNamespace(
+        stream_id=source.spec.stream_id, frame_id=1, width=64, height=64,
+        capture_ns=time.monotonic_ns())))
+    assert app._service.process_once(source)
+    assert [(e["type"], e["verdict"]) for e in sent] == [({
+        "inspection-assembly": "assembly_inspection_result",
+        "inspection-surface": "surface_inspection_result"}[app_module.APP_ID], "NG")]
+
+
+@pytest.fixture
+def without_model(app_module, monkeypatch):
+    monkeypatch.setattr(app_module, "CLASSES", ())
+    monkeypatch.setattr(app_module, "DEFAULT_MODEL_PATH", "")
+    monkeypatch.setattr(app_module.resolve_model_path, "__kwdefaults__",
+                        {"bundled_path": "", "legacy_path": ""})
+    return app_module
+
+
+def test_without_a_model_the_app_starts_but_never_judges(without_model, monkeypatch):
+    app = make_app(without_model, modbus_enabled=True, modbus_port=0)
+    app.prepare_runtime()
+    service = app._service
+    sent = []
+    monkeypatch.setattr(service.publisher, "publish", sent.append)
+    service.modbus.start()
+    try:
+        source = service.sources[0]
+        picture = np.tri(64, dtype=np.uint8)[..., None].repeat(3, 2) * 255      # usable
+        source._queue.put((picture, types.SimpleNamespace(
+            stream_id=source.spec.stream_id, frame_id=1, width=64, height=64,
+            capture_ns=time.monotonic_ns())))
+        assert service.process_once(source)
+        assert service.modbus.store.read_coils() == [0, 0]
+    finally:
+        service.modbus.stop()
+    health = service.health()
+    assert health["inferences"] == 0 and health["status"] == "degraded" and sent == []
+    told = app.app_center_runtime()["inspection"]["sources"][0]["error"]
+    assert told == "no model, see app card"     # longer text is cut off in the picture
+    assert service.result_preview._latest[3].verdict == "PENDING"
+    assert app.app_center_models() == {"validation": {}}
+
+
+def test_a_broken_model_leads_back_to_no_model(without_model, camera):
+    camera(data=b"JUNK")
+    with pytest.raises(SystemExit) as stop:
+        make_app(without_model, model_id="line/v2").prepare_runtime()
+    assert_says_how_to_recover(str(stop.value), "line/v2")
+    assert "bundled" not in str(stop.value) and "随包" not in str(stop.value)
 
 
 def test_manifest_lets_the_console_save_settings(app_module):

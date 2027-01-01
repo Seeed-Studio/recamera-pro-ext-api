@@ -104,6 +104,10 @@ By default **Frame source** is the camera's own stream, and no setting is needed
 
 ## Release notes
 
+### 0.1.8
+
+- No change for users. The program is now shared with the app Surface Inspection.
+
 ### 0.1.7
 
 - The app can run models pushed from the SenseCraft desktop app. Classes and input size come from the model.
@@ -233,6 +237,10 @@ Until you upgrade:
 - 网络正常却反复重连，而且缩短关键帧间隔也没有用时，可以在**配置 → 运行时**关闭**检查画面延迟**。
 
 ### 更新说明
+
+#### 0.1.8
+
+- 使用上没有变化。程序改为与“表面质检”应用共用。
 
 #### 0.1.7
 

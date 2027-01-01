@@ -33,7 +33,7 @@ from core_inspection.picture import FFMPEG_FROM_KEYFRAME, KEYFRAME_WAIT_S
 from core_inspection.sources import redact_uri
 from core_inspection.video import Picture, SourceError, starts_a_picture
 
-LOG = logging.getLogger("inspection-assembly.rtsp")
+LOG = logging.getLogger("inspection.rtsp")
 
 #: rkipc 的子码流。`live/0` 是 4K 主码流；检测输入是 640x640，拉主码流纯属浪费
 #: 解码时间。

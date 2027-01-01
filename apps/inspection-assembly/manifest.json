@@ -1,9 +1,9 @@
 {
   "id": "inspection-assembly",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "manifest_version": 2,
   "release": {
-    "sequence": 6,
+    "sequence": 7,
     "channel": "stable"
   },
   "name": "Assembly Inspection",
@@ -243,6 +243,11 @@
       "share_scope": "content"
     }
   ],
+  "x-event-type": "assembly_inspection_result",
+  "x-bundled-model": {
+    "classes": ["open", "short", "mousebite", "spur", "copper", "pin-hole"],
+    "onnx_sha256": "1149b92e6d627f9ed6e50357c84f150c00d3e567263de32f81b135896a739e5e"
+  },
   "config_schema": {
     "groups": [
       {

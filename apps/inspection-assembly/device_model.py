@@ -26,6 +26,23 @@ class DeviceModel:
     decoded: bool = False   # True：输入 RGB，输出已经是像素坐标
 
 
+#: 没有随包模型，用户也还没有选。应用照常启动，方便对准镜头，但不判定。
+NO_MODEL = DeviceModel(path="", classes=("none",), size=640, onnx_sha256="")
+
+
+class NoModel:
+    """`NO_MODEL` 的检测器。`no_result` 让 core 直接给「没有结果」，不会调用 `detect()`。"""
+
+    accelerator = "rknn"
+    no_result = "no model, see app card"     # 要能在画面顶上写完整；步骤写在应用说明和日志里
+
+    def warmup(self, iterations: int = 1) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
 def registered_model(app_id: str, model_id: str) -> DeviceModel:
     """按 ID 取一个登记过的模型。文件会重新算一次哈希。"""
     from appmgr.workflow_model_contract import bindings

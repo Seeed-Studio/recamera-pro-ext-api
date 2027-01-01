@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""inspection-assembly —— reCamera Pro 官方应用包的入口 App。
+"""reCamera Pro 质检应用的入口 App。装配检测和表面质检共用这一份。
 
 **走官方那一套，不自建守护进程。** Pro 上一个应用就是 `market/appmgr` 装的一个
 tar.gz：`installer.py` 收包验签、`supervisor.py` 托管进程、`activate` 单活切换、
@@ -17,7 +17,7 @@ Orin(TensorRT) 与 Pi(Hailo) 两个运行镜像的同一个入口类：同一个
     3. 把 SIGHUP 热更（`apply:"live"` 的判定阈值）转给正在跑的规则引擎。
 
     ┌────────────────────────────────────────────────────────────────────┐
-    │ kit.run → InspectionAssemblyApp.run() → core_inspection.app        │
+    │ kit.run → QualityInspectionApp.run() → core_inspection.app         │
     │   sources[kind=rtsp]      ffmpeg 解 rkipc H.265 子码流              │
     │   backends.rknn           YOLOX-tiny INT8 @ RV1126B NPU            │
     │   core_inspection.rules   缺陷计数 → OK/NG 判定                     │
@@ -29,8 +29,8 @@ Orin(TensorRT) 与 Pi(Hailo) 两个运行镜像的同一个入口类：同一个
 `needs_frames = False`：帧不由 kit 的相机通道来，而是 core 自己的采集线程经
 ffmpeg 拉 RTSP 子码流（`rtsp_source.py`）。
 
-**模型已内嵌（bundled）。** `.rknn` 随应用安装在本应用目录的 `models/` 下，manifest
-的 `artifacts[]` 声明安装文件。配置里的 `model_path` 只有在用户明确填写时才覆盖
+**随包模型**（装配检测有，表面质检没有）：`.rknn` 安装在本应用目录的 `models/` 下，
+manifest 的 `artifacts[]` 声明安装文件。配置里的 `model_path` 只有在用户明确填写时才覆盖
 这个随包路径；`model_id` 选用应用中心登记过的模型（`device_model.py`）。
 """
 from __future__ import annotations
@@ -50,27 +50,27 @@ from kit.app import App, run_app
 import rtsp_source
 from core_inspection.checks import reject_url_as_file
 from core_inspection.sources import redact_uri
-from device_model import DeviceModel, registered_model
+from device_model import NO_MODEL, DeviceModel, NoModel, registered_model
 
-APP_ID = "inspection-assembly"
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+#: 几个质检应用共用这份代码（清单里的 `x-shares-app`），只有清单不同：名称、消息类型、
+#: 默认阈值、有没有随包模型。
+with open(os.path.join(APP_DIR, "manifest.json"), encoding="utf-8") as _file:
+    MANIFEST = json.load(_file)
+APP_ID = MANIFEST["id"]
 
-#: 应用包内随包模型目录。打包器把 manifest `artifacts[].file` 安装到这里。
-DEFAULT_MODEL_DIR = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "models")  # bundled, self-contained
-DEFAULT_MODEL_PATH = os.path.join(
-    DEFAULT_MODEL_DIR, "yolox_tiny_deeppcb6.rv1126b.int8.calib64.normal.rknn")
-LEGACY_MODEL_PATH = ("/userdata/local/models/inspection-assembly/"
-                     "yolox_tiny_deeppcb6.rv1126b.int8.calib64.normal.rknn")
-
-#: 产出该 rknn 的 ONNX 的 sha256（`models/SHA256SUMS`）。事件里的
-#: `model.onnx_sha256` 报的是它——四个平台报同一个值，才能判断两块板跑的是不是
-#: 同一个训练产物。rknn 自己的哈希由后端算出来进 `model.artifact_sha256`。
-ONNX_SHA256 = "1149b92e6d627f9ed6e50357c84f150c00d3e567263de32f81b135896a739e5e"
+#: 随包模型。类别的顺序即模型的类别下标顺序。`onnx_sha256` 是产出该 rknn 的 ONNX 的哈希，
+#: 事件里的 `model.onnx_sha256` 报的是它：四个平台报同一个值，才能判断两块板跑的是不是同一个
+#: 训练产物。没有随包模型的应用在用户选好模型之前只报「没有结果」。
+BUNDLED = MANIFEST.get("x-bundled-model", {})
+CLASSES = tuple(BUNDLED.get("classes", ()))
+ONNX_SHA256 = BUNDLED.get("onnx_sha256", "")
+DEFAULT_MODEL_PATH = (os.path.join(APP_DIR, MANIFEST["artifacts"][0]["file"])
+                      if CLASSES else "")
+LEGACY_MODEL_PATH = (f"/userdata/local/models/{APP_ID}/{os.path.basename(DEFAULT_MODEL_PATH)}"
+                     if CLASSES else "")
 
 DEFAULT_STREAM_URL = "rtsp://127.0.0.1:5554/live/1"
-
-#: DeepPCB6 的六个缺陷类，顺序即模型的类别下标顺序，不能改。
-CLASSES = ("open", "short", "mousebite", "spur", "copper", "pin-hole")
 
 LOG = logging.getLogger(APP_ID)
 
@@ -101,20 +101,23 @@ def recovery_hint(model_id: str):
     except Exception as exc:
         if not model_id:
             raise
+        after = (("就会使用随包模型", "uses the bundled model") if CLASSES else
+                 ("应用会启动，但没有选好模型之前没有结果",
+                  "starts, but gives no result until a model is selected"))
         raise SystemExit(
             f"模型 {model_id} 不能使用：{exc}\n"
             "恢复办法：打开「配置」→「运行时」，清空「已上传的模型」并保存，"
-            "再点应用卡片上的「重试」，就会使用随包模型。\n"
+            f"再点应用卡片上的「重试」，{after[0]}。\n"
             f"Model {model_id} cannot be used. To recover, open Configure > Runtime, "
             "clear \"Uploaded model\", save, and select "
-            "Retry on the app card. It then uses the bundled model.") from None
+            f"Retry on the app card. It then {after[1]}.") from None
 
 
-class InspectionAssemblyApp(App):
+class QualityInspectionApp(App):
     """appmgr / supervisor 侧的外壳。业务全在 `core_inspection.app.InspectionApp`。"""
 
     id = APP_ID
-    name = "Assembly Inspection"
+    name = MANIFEST["name"]
     owns_loop = True
     needs_model = False        # 模型不由 kit 加载，见模块 docstring
     needs_frames = False       # 帧由 core 的采集线程经 ffmpeg 拉 RTSP
@@ -176,10 +179,12 @@ class InspectionAssemblyApp(App):
         return {k: data[k] for k in ("assembly", "dimension") if k in data}
 
     def select_model(self) -> DeviceModel:
-        """填了 model_id 用登记过的模型，否则用 model_path（默认随包）。"""
+        """填了 model_id 用登记过的模型，否则用 model_path（默认随包，没有随包就先不判定）。"""
         model_id = str(self.model_id or "").strip()
         if model_id:
             return registered_model(APP_ID, model_id)
+        if not resolve_model_path(str(self.model_path)):
+            return NO_MODEL
         return DeviceModel(path=resolve_model_path(str(self.model_path)), classes=CLASSES,
                            size=640, onnx_sha256=ONNX_SHA256)
 
@@ -363,7 +368,7 @@ class InspectionAssemblyApp(App):
         validate(raw)
         config = apply_defaults(raw)
 
-        if not os.path.isfile(self._model.path):
+        if self._model is not NO_MODEL and not os.path.isfile(self._model.path):
             raise SystemExit(
                 "no model at %s. The configured .rknn path does not exist; "
                 "the bundled model is at %s. "
@@ -377,7 +382,7 @@ class InspectionAssemblyApp(App):
         # 丢帧策略、失败重试仍然是 core 的（`rtsp_source.py`）。
         model = config["model"]
         with recovery_hint(self._model.model_id):
-            detector = RknnDetector(
+            detector = NoModel() if self._model is NO_MODEL else RknnDetector(
                 model["path"], classes=tuple(config["classes"]),
                 input_size=tuple(model["input_size"]),
                 score_threshold=model["score_threshold"],
@@ -386,7 +391,8 @@ class InspectionAssemblyApp(App):
             detector.warmup(1)
         self._service = PreviewingInspectionApp(
             config, device_name=APP_ID, detector=detector,
-            capture_factory=rtsp_source.capture_factory)
+            capture_factory=rtsp_source.capture_factory,
+            event_type=MANIFEST["x-event-type"])
         self._service.web.json_routes.update({
             "/app-center/models": self.app_center_models,
             "/app-center/workflow-runtime": self.app_center_runtime})
@@ -396,19 +402,22 @@ class InspectionAssemblyApp(App):
         # 直接终止进程，NPU 句柄、Modbus 监听与采集线程都不走释放路径。接上它，
         # `stop` 就走正常收尾。
         self._install_stop_handlers()
-        LOG.info("inspection-assembly starting: model=%s source=%s modbus=%s",
-                 self._model.model_id or os.path.basename(self._model.path),
+        LOG.info("%s starting: model=%s source=%s modbus=%s", APP_ID,
+                 self._model.model_id or os.path.basename(self._model.path) or "none",
                  redact_uri(self.source_url()),
                  "%s:%s" % (self.modbus_port, self.modbus_unit_id)
                  if self.modbus_enabled else "off")
+        if self._model is NO_MODEL:
+            LOG.warning("no model selected: add one under Workflow models on the app card, then "
+                        "enter its ID under Configure > Runtime > Uploaded model")
         try:
             summary = self._service.run()
         finally:
             self._service = None
         # 下次启动失败时，应用卡片会显示日志末尾，所以这里只留一行短的。
-        LOG.info("inspection-assembly stopped: status=%(status)s "
+        LOG.info("%(app)s stopped: status=%(status)s "
                  "frames=%(frames_processed)s ng=%(ng_frames)s uptime=%(uptime_s)ss",
-                 summary)
+                 {**summary, "app": APP_ID})
 
     def finish(self) -> None:
         service = self._service
@@ -418,4 +427,4 @@ class InspectionAssemblyApp(App):
 
 
 if __name__ == "__main__":
-    run_app(InspectionAssemblyApp())
+    run_app(QualityInspectionApp())

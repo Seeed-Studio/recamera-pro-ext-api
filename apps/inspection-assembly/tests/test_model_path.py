@@ -23,15 +23,16 @@ finally:
 
 
 def test_default_is_bundled_path_and_manifest_has_no_legacy_default():
-    app = module.InspectionAssemblyApp()
+    app = module.QualityInspectionApp()
     app._manifest = json.loads((APP_DIR / "manifest.json").read_text(encoding="utf-8"))
     app._bind_params({})
     assert app.model_path == module.DEFAULT_MODEL_PATH
     assert "/userdata/local/models/inspection-assembly/" not in json.dumps(app._manifest)
 
 
+@pytest.mark.skipif(not module.CLASSES, reason="this app has no bundled model")
 def test_explicit_config_path_overrides_bundled_default(tmp_path):
-    app = module.InspectionAssemblyApp()
+    app = module.QualityInspectionApp()
     app._manifest = json.loads((APP_DIR / "manifest.json").read_text(encoding="utf-8"))
     custom = str(tmp_path / "custom.rknn")
     app._bind_params({"model_path": custom})
@@ -78,7 +79,7 @@ def test_missing_bundled_model_does_not_fallback(tmp_path):
 
 @pytest.mark.parametrize("url", ["http://cam/live.flv", "RTMP://cam/live", " udp://0.0.0.0:5000"])
 def test_network_address_other_than_rtsp_stops_the_start(url):
-    app = module.InspectionAssemblyApp()
+    app = module.QualityInspectionApp()
     app.stream_url = url
     with pytest.raises(SystemExit, match="取帧地址只支持 rtsp://"):
         app.build_config()
@@ -87,14 +88,14 @@ def test_network_address_other_than_rtsp_stops_the_start(url):
 @pytest.mark.parametrize("url", [module.DEFAULT_STREAM_URL, "RTSP://user:pw@cam/1",
                                  "/userdata/clip.mp4", "file:///userdata/clip.mp4"])
 def test_rtsp_and_local_files_are_accepted(url):
-    app = module.InspectionAssemblyApp()
+    app = module.QualityInspectionApp()
     app.stream_url = url
     assert app.build_config()["sources"][0]["uri"] == url
 
 
 @pytest.mark.parametrize("url", [module.DEFAULT_STREAM_URL, "rtsp://user:pw@192.168.1.9/live"])
 def test_delay_is_checked_unless_turned_off(url):
-    app = module.InspectionAssemblyApp()
+    app = module.QualityInspectionApp()
     app.stream_url = url
     assert app.build_config()["sources"][0]["delay_check"] is True
     app.delay_check = False
@@ -103,7 +104,7 @@ def test_delay_is_checked_unless_turned_off(url):
 
 @pytest.mark.parametrize("url", ["rtsp://admin:s3cret@cam/1", "rtsp://admin:my s3cret@cam/1"])
 def test_start_log_has_no_password(monkeypatch, caplog, url):
-    app = module.InspectionAssemblyApp()
+    app = module.QualityInspectionApp()
     app.stream_url = url
     app._model = module.DeviceModel(path="/m.rknn", classes=("spur",), size=640, onnx_sha256="")
     app._service = type("Service", (), {"run": lambda self: {
@@ -117,7 +118,7 @@ def test_start_log_has_no_password(monkeypatch, caplog, url):
 
 def test_space_in_the_password_is_encoded():
     """ffmpeg decodes it again. With a plain space the log would show the password."""
-    app = module.InspectionAssemblyApp()
+    app = module.QualityInspectionApp()
     app.stream_url = " rtsp://admin:my s3cret@cam/1 "
     [source] = app.build_config()["sources"]
     assert source["uri"] == "rtsp://admin:my%20s3cret@cam/1"
