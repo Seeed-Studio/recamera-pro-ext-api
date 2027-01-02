@@ -126,35 +126,6 @@ def _members(app_dir: str, exclude=()):
             yield ap, rel
 
 
-def shared_app(manifest: dict) -> str | None:
-    """Folder name of the sibling app whose files this package takes over, if any.
-
-    `"x-shares-app": "inspection-assembly"` lets two apps run the same code from one
-    copy. The app's own files win, and `package.exclude` applies to both folders. The
-    device never sees the difference: the package holds every file.
-    """
-    name = manifest.get("x-shares-app")
-    if name is None:
-        return None
-    if not isinstance(name, str) or not _is_valid_id(name) or name == manifest.get("id"):
-        raise ValueError("x-shares-app must be the folder name of another app")
-    return name
-
-
-def package_members(app_dir: str, manifest: dict) -> dict:
-    """{path in the package: file} of an app, with the files of `x-shares-app`."""
-    exclude = (manifest.get("package") or {}).get("exclude") or ()
-    members = {}
-    base = shared_app(manifest)
-    if base is not None:
-        base_dir = os.path.join(os.path.dirname(os.path.abspath(app_dir)), base)
-        if not os.path.isfile(os.path.join(base_dir, "manifest.json")):
-            raise ValueError(f"x-shares-app: there is no app in {base_dir}")
-        members.update((arc, ap) for ap, arc in _members(base_dir, exclude))
-    members.update((arc, ap) for ap, arc in _members(app_dir, exclude))
-    return members
-
-
 def _file_record(path: str) -> dict:
     h = hashlib.sha256()
     size = 0
@@ -215,10 +186,8 @@ def build(app_dir: str, out_dir: str, *, payload_roots=()) -> str:
     exclude = (manifest.get("package") or {}).get("exclude") or ()
     if not isinstance(exclude, (list, tuple)):
         sys.exit("error: manifest package.exclude must be a list of globs")
-    try:
-        physical = package_members(app_dir, manifest)
-    except ValueError as e:
-        sys.exit(f"error: {e}")
+    members = sorted(_members(app_dir, exclude), key=lambda m: m[1])
+    physical = {arc: ap for ap, arc in members}
     roots = _validated_payload_roots(payload_roots)
     if schema_version == manifest_contract.MANIFEST_VERSION:
         for arc in manifest_contract.bundled_payload_paths(manifest):

@@ -21,12 +21,11 @@ def build_event(result: InferenceResult, verdict: Verdict, model: dict,
                 device: str = "", pipeline_ms: float | None = None,
                 timestamp_ms: int | None = None,
                 assembly: AssemblyResult | None = None,
-                dimension: DimensionResult | None = None,
-                event_type: str = EVENT_TYPE) -> dict:
+                dimension: DimensionResult | None = None) -> dict:
     """一帧一条消息，帧内框批量放进 detections[]，slot 是帧内有界下标。"""
     detections = list(result.detections)
     payload = {
-        "type": event_type,
+        "type": EVENT_TYPE,
         "version": EVENT_VERSION,
         "stream_id": result.meta.stream_id,
         "frame_id": result.meta.frame_id,

@@ -8,12 +8,9 @@ PLC 侧只要看到线圈翻转，寄存器里就已经是同一次判定的数�
 from __future__ import annotations
 
 import asyncio
-import errno
 import logging
-import random
 import threading
 import time
-from concurrent.futures import CancelledError
 from typing import Any
 
 from .modbus_map import (HR_COUNT, HR_HEARTBEAT_HI, HR_VERDICT_VALID, ModbusFrame,
@@ -28,18 +25,6 @@ FX_HOLDING = 3
 
 # 检查判定是否过期的最长间隔；清零最多比 stale_frame_s 晚这么久。
 STALE_CHECK_S = 0.25
-# 端口绑不上或服务中断时，大约隔多久再试一次。
-PORT_RETRY_S = 2.0
-# `ModbusService.problem`：PLC 为什么读不到本应用。界面上原样显示。
-IN_USE, NOT_AVAILABLE = "in use", "not available"
-
-
-class PortError(Exception):
-    """端口绑不上。pymodbus 只记日志、不说原因，所以在它绑定的地方直接取。"""
-
-    def __init__(self, cause: OSError) -> None:
-        super().__init__(str(cause))
-        self.errno = cause.errno
 
 
 def build_context(unit_id: int = 1, action=None):
@@ -185,8 +170,6 @@ class ModbusService:
         self._accepting = False
         self._verdict_mono: float | None = None  # 线圈上那次判定的画面时刻；清零后 None
         self.error: str | None = None
-        # 非空时 PLC 读不到本应用，`IN_USE` 时读到的是别的程序。应用照常运行，能绑上就接上。
-        self.problem = ""
 
     def start(self) -> None:
         if not self.enabled:
@@ -196,9 +179,10 @@ class ModbusService:
         self._stop.clear()
         self._ready.clear()
         self.error = None
-        self.store = None
         self._accepting = True
-        self._start_server()
+        self._server_thread = threading.Thread(target=self._serve, daemon=True,
+                                               name="modbus-server")
+        self._server_thread.start()
         if not self._ready.wait(timeout=5.0):
             self.stop()
             raise RuntimeError("Modbus server startup timed out")
@@ -209,44 +193,14 @@ class ModbusService:
                                              name="modbus-heartbeat")
         self._beat_thread.start()
 
-    def _start_server(self) -> None:
-        self._server_thread = threading.Thread(target=self._serve, daemon=True,
-                                               name="modbus-server")
-        self._server_thread.start()
-
     def _serve(self) -> None:
-        """一直提供服务，直到 `stop()`。端口绑不上或服务中断，都隔一会儿再来。"""
-        while not self._stop.is_set():
-            problem, reason = NOT_AVAILABLE, "the server closed"
-            try:
-                asyncio.run(self._serve_async())
-            except PortError as exc:
-                reason = str(exc)
-                if exc.errno == errno.EADDRINUSE:
-                    problem = IN_USE
-            except Exception as exc:  # noqa: BLE001
-                if not self._ready.is_set():    # 与端口无关的启动错误，重试没有用
-                    self.error = str(exc)
-                    LOGGER.error("Modbus server stopped: %s", exc)
-                    self._ready.set()
-                    return
-                reason = str(exc)
-            if self._stop.is_set():
-                return
-            self._down(problem, reason)
+        try:
+            asyncio.run(self._serve_async())
+        except Exception as exc:  # noqa: BLE001 - 端口占用/权限不足要报出来
+            self.error = str(exc)
+            LOGGER.error("Modbus server stopped: %s", exc)
+        finally:
             self._ready.set()
-            # 间隔不固定：两个应用同时试而都没成功时，下次就错开了。
-            self._stop.wait(PORT_RETRY_S * random.uniform(0.75, 1.25))
-
-    def _down(self, problem: str, reason: str) -> None:
-        changed = problem != self.problem
-        with self._verdict_lock:
-            self.problem = problem
-            self.store = None
-            self._verdict_mono = None
-        if changed:
-            LOGGER.error("port %s %s: the PLC does not read the results of this app. Trying "
-                         "again about every %g s. %s", self.port, problem, PORT_RETRY_S, reason)
 
     async def _serve_async(self) -> None:
         from pymodbus.server import ModbusTcpServer
@@ -254,20 +208,10 @@ class ModbusService:
         self._loop = asyncio.get_running_loop()
         self._server = ModbusTcpServer(
             context=self.context, address=(self.bind, self.port))
-        create = self._server.call_create
-
-        async def bind():
-            try:
-                return await create()
-            except OSError as exc:
-                raise PortError(exc) from exc
-
-        self._server.call_create = bind
         try:
             await self._server.serve_forever(background=True)
             self.store = ModbusStore(self._server, self._loop, self._guard,
                                      self.unit_id)
-            self.problem = ""
             LOGGER.info("Modbus TCP server on %s:%s unit=%s",
                         self.bind, self.port, self.unit_id)
             self._ready.set()
@@ -282,12 +226,6 @@ class ModbusService:
         while not self._stop.wait(
                 min(max(next_beat - time.monotonic(), 0.0), STALE_CHECK_S)):
             try:
-                if not self._server_thread.is_alive():      # 没有它就不会再重试
-                    self._down(NOT_AVAILABLE, "the server thread ended")
-                    self._start_server()
-                if self.store is None:          # 还在等端口
-                    next_beat = time.monotonic() + self.heartbeat_interval_s
-                    continue
                 self.clear_if_stale()
                 now = time.monotonic()
                 if now >= next_beat:
@@ -303,31 +241,19 @@ class ModbusService:
         """有效期从画面采集时刻 `captured_mono`（单调钟）算起，不给时按现在算。"""
         if not self.enabled:
             return None
-        if self._server_thread is None:
+        if self.store is None:
             raise RuntimeError("Modbus server has not started")
         with self._verdict_lock:
-            store = self.store
-            if store is None or not self._accepting:
+            if not self._accepting:
                 return None
-            try:
-                return self._write(store, verdict, dimension, captured_mono)
-            except Exception as exc:  # noqa: BLE001
-                # 服务刚好中断时不算错误，`_serve` 会重新开始。
-                if isinstance(exc, CancelledError) or not store.loop.is_running():
-                    return None
-                raise
-
-    def _write(self, store: ModbusStore, verdict: Verdict, dimension, captured_mono
-               ) -> ModbusFrame | None:
-        """调用方持有 `_verdict_lock`。"""
-        if verdict.verdict == "PENDING":       # 没有结果：立即清零，不等过期
-            self._verdict_mono = None
-            store.clear_verdict()
-            return None
-        # 先记时刻再写：写到一半失败时，过期检查仍会清零。
-        self._verdict_mono = (time.monotonic() if captured_mono is None
-                              else captured_mono)
-        return store.apply_verdict(verdict, dimension=dimension)
+            if verdict.verdict == "PENDING":       # 没有结果：立即清零，不等过期
+                self._verdict_mono = None
+                self.store.clear_verdict()
+                return None
+            # 先记时刻再写：写到一半失败时，过期检查仍会清零。
+            self._verdict_mono = (time.monotonic() if captured_mono is None
+                                  else captured_mono)
+            return self.store.apply_verdict(verdict, dimension=dimension)
 
     def clear_if_stale(self) -> None:
         """判定所用的画面超过 stale_frame_s 就清零，见 contracts/MODBUS.md。"""
@@ -373,21 +299,20 @@ class ModbusService:
     def status(self) -> dict[str, Any]:
         if not self.enabled:
             return {"enabled": False}
-        store = self.store
-        running = store is not None and store.loop.is_running()
+        running = (self.store is not None and self._loop is not None
+                   and self._loop.is_running())
         return {
             "enabled": True,
             "bind": self.bind,
             "port": self.port,
             "unit_id": self.unit_id,
             "running": running,
-            "problem": self.problem,
-            "writes": store.writes if store is not None else 0,
+            "writes": self.store.writes if self.store is not None else 0,
             "verdict_valid": self._verdict_mono is not None,
-            "verdict_cleared": (store.verdict_cleared
-                                if store is not None else 0),
+            "verdict_cleared": (self.store.verdict_cleared
+                                if self.store is not None else 0),
             "stale_frame_s": self.stale_frame_s,
-            "holding_registers": store.read_holding() if running else [],
-            "coils": store.read_coils() if running else [],
+            "holding_registers": self.store.read_holding() if running else [],
+            "coils": self.store.read_coils() if running else [],
             "error": self.error,
         }

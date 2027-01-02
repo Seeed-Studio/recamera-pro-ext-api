@@ -1,5 +1,6 @@
 """登记过的模型：说明、切换、两个端点与「先推理再就绪」。"""
 import json
+import os
 import sys
 import time
 import types
@@ -57,8 +58,10 @@ class FakeRknn:
 
     def inference(self, inputs, data_format):
         FakeRknn.inputs.append(inputs[0])
-        out = np.zeros((1, 2100, self.channels), np.float32)
-        out[0, 0] = [80, 40, 32, 16, 0.9, 0.1, 1.0][:self.channels]
+        rows = 21 * inputs[0].shape[1] ** 2 // 1024
+        out = np.zeros((1, rows, self.channels), np.float32)
+        box = [80, 40, 32, 16, 0.9, 0.1, 1.0][:self.channels]
+        out[0, 0, :len(box)] = box
         if self.bad_value is not None:
             out[0, 700, 2] = self.bad_value
         return [out]
@@ -98,21 +101,116 @@ def camera(app_module, tmp_path, monkeypatch):
 
 
 def make_app(app_module, **config):
-    app = app_module.QualityInspectionApp()
+    app = app_module.InspectionAssemblyApp()
     app._manifest = json.loads((APP_DIR / "manifest.json").read_text(encoding="utf-8"))
     app._bind_params({"modbus_enabled": False, "stream_url": "rtsp://127.0.0.1:1/x", **config})
     return app
 
 
-def test_bundled_model_is_used_without_an_id(app_module, tmp_path):
-    if not app_module.CLASSES:
-        pytest.skip("this app has no bundled model")
+def test_model_file_of_an_old_version_is_still_used(app_module, tmp_path):
     path = tmp_path / "own.rknn"
     path.write_bytes(b"RKNN")
     config = make_app(app_module, model_path=str(path)).build_config()
     assert config["model"]["path"] == str(path)
     assert config["classes"] == list(app_module.CLASSES)
     assert config["model"]["input_size"] == [640, 640]
+
+
+def test_demo_model_is_used_only_when_it_is_chosen(app_module):
+    app = make_app(app_module, model_id=app_module.DEMO_ID)
+    model = app.select_model()
+    assert (model.path, model.classes) == (app_module.DEFAULT_MODEL_PATH, app_module.CLASSES)
+    assert model.model_id == app_module.DEMO_ID and not model.decoded
+    for empty in ({}, {"model_id": ""}, {"model_id": "  "}, {"model_path": " "}):
+        assert make_app(app_module, **empty).select_model() is app_module.NO_MODEL
+    default = json.loads((APP_DIR / "manifest.json").read_text())["config_schema"]["groups"]
+    assert [i["default"] for g in default for i in g["items"] if i["key"] == "model_id"] == [""]
+
+
+@pytest.fixture
+def upgraded(app_module, tmp_path, monkeypatch):
+    """A camera on which the App Center has just installed this version over `previous`."""
+    from appmgr import config, paths
+    monkeypatch.setattr(paths, "venv_dir", lambda app: str(tmp_path / "venvs" / app))
+    monkeypatch.setattr(paths, "appdata_dir", lambda app: str(tmp_path / "appdata" / app))
+    monkeypatch.setattr(paths, "app_dir", lambda app: str(tmp_path / "apps" / app))
+    monkeypatch.setattr(paths, "APPMGR_DIR", str(tmp_path / "appmgr"))
+    api = types.ModuleType("rknnlite.api")
+    api.RKNNLite = FakeRknn
+    FakeRknn.channels, FakeRknn.bad_value, FakeRknn.inputs = 11, None, []
+    monkeypatch.setitem(sys.modules, "rknnlite", types.ModuleType("rknnlite"))
+    monkeypatch.setitem(sys.modules, "rknnlite.api", api)
+    bundled = tmp_path / "bundled.rknn"
+    bundled.write_bytes(b"RKNN")
+    monkeypatch.setattr(app_module, "DEFAULT_MODEL_PATH", str(bundled))
+    record = tmp_path / "venvs" / app_module.APP_ID / "rollback.json"
+    installs = iter(range(1, 99))
+
+    class Camera:
+        def install(self, previous):
+            record.parent.mkdir(parents=True, exist_ok=True)
+            record.write_text(json.dumps({"previous_release_id": previous}))
+            os.utime(record, ns=(0, next(installs)))
+
+        def save(self, **values):
+            config.write_user_config(app_module.APP_ID, values)
+
+        def saved(self):
+            return config.load_user_config(app_module.APP_ID)
+
+        def start(self):
+            """What the App Center does: defaults, then the saved settings."""
+            app = make_app(app_module, **self.saved())
+            app.prepare_runtime()
+            return app._model.model_id or app._model.path
+
+    return Camera()
+
+
+@pytest.mark.parametrize("previous", ["0.1.1-a1", "0.1.4-0123456789abcdef", "0.1.6-x", "0.1.7-y"])
+@pytest.mark.parametrize("saved", [{}, {"min_score": 0.5, "stream_id": "line1"}, {"model_path": ""}])
+def test_upgrade_goes_on_with_the_model_used_before(upgraded, app_module, previous, saved):
+    upgraded.save(**saved)
+    upgraded.install(previous)
+    assert upgraded.start() == app_module.DEMO_ID
+    assert upgraded.saved() == {**saved, "model_id": app_module.DEMO_ID}     # shown in the settings
+    assert upgraded.start() == app_module.DEMO_ID
+
+
+def test_upgrade_keeps_what_was_chosen(upgraded, app_module, tmp_path):
+    own = tmp_path / "own.rknn"
+    own.write_bytes(b"RKNN")
+    upgraded.save(model_path=str(own))
+    upgraded.install("0.1.4-a")
+    assert upgraded.start() == str(own) and "model_id" not in upgraded.saved()
+
+
+@pytest.mark.parametrize("cleared", ["", None])
+def test_clearing_the_model_after_an_upgrade_is_final(upgraded, app_module, cleared):
+    upgraded.install("0.1.4-a")
+    assert upgraded.start() == app_module.DEMO_ID
+    upgraded.save(model_id=cleared)
+    assert upgraded.start() == "" == upgraded.start()
+    upgraded.install("0.1.8-b")                     # the next update does not bring it back
+    assert upgraded.start() == ""
+
+
+@pytest.mark.parametrize("previous", [None, "0.1.8-a", "0.1.10-a", "0.2.0-a", "garbage"])
+def test_new_installation_has_no_model_even_with_saved_settings(upgraded, previous):
+    upgraded.save(stream_id="line1", mqtt_host="10.0.0.2")      # the desktop app saves these first
+    upgraded.install(previous)
+    assert upgraded.start() == "" and "model_id" not in upgraded.saved()
+    assert FakeRknn.inputs == []
+
+
+def test_an_unreadable_record_means_no_model(upgraded, app_module, tmp_path):
+    upgraded.install("0.1.4-a")
+    (tmp_path / "venvs" / app_module.APP_ID / "rollback.json").write_text("{")
+    assert upgraded.start() == ""
+
+
+def test_without_a_record_there_is_no_model(upgraded):
+    assert upgraded.start() == ""
 
 
 def test_registered_model_brings_its_classes_and_size(app_module, camera):
@@ -228,62 +326,15 @@ def test_a_missing_model_also_says_how_to_recover(app_module, camera):
 
 def test_other_faults_do_not_blame_the_selected_model(app_module, camera):
     camera()
-    app = make_app(app_module, model_id="line/v2")
-    app.assembly_file = "/nowhere.json"
     with pytest.raises(SystemExit) as stop:
-        app.prepare_runtime()
+        make_app(app_module, model_id="line/v2", assembly_file="/nowhere.json").prepare_runtime()
     assert "/nowhere.json" in str(stop.value) and "line/v2" not in str(stop.value)
 
 
-def test_messages_carry_the_type_of_the_app(app_module, camera, monkeypatch):
-    camera()
-    app = make_app(app_module, model_id="line/v2", min_score=0.5)
-    app.prepare_runtime()
-    sent = []
-    monkeypatch.setattr(app._service.publisher, "publish", sent.append)
-    source = app._service.sources[0]
-    picture = np.tri(64, dtype=np.uint8)[..., None].repeat(3, 2) * 255
-    source._queue.put((picture, types.SimpleNamespace(
-        stream_id=source.spec.stream_id, frame_id=1, width=64, height=64,
-        capture_ns=time.monotonic_ns())))
-    assert app._service.process_once(source)
-    assert [(e["type"], e["verdict"]) for e in sent] == [({
-        "inspection-assembly": "assembly_inspection_result",
-        "inspection-surface": "surface_inspection_result"}[app_module.APP_ID], "NG")]
-
-
-@pytest.mark.parametrize("problem, text", [
-    ("in use", ("端口正被另一个应用使用，PLC 读到的不是本应用的结果", "is in use by another app")),
-    ("not available", ("端口暂时打不开，PLC 读不到本应用的结果", "cannot be opened"))])
-def test_runtime_says_when_the_plc_does_not_read_this_app(app_module, camera, monkeypatch,
-                                                          problem, text):
-    camera()
-    app = make_app(app_module, model_id="line/v2")
-    app.prepare_runtime()
-    deployment = app.app_center_runtime()["deployment"]
-    assert "error" not in deployment and deployment["workflow_id"] == "line/v2: scratch, dent"
-    modbus = app._service.modbus
-    monkeypatch.setattr(modbus, "problem", problem)
-    message = app.app_center_runtime()["deployment"]["error"]["message"]
-    assert f"{modbus.port} {text[0]}" in message and f"Port {modbus.port} {text[1]}" in message
-    assert message.startswith(f"Port {modbus.port} {problem}, not on the PLC.")
-    assert "{" not in message
-    assert app._service.result_preview._port() == (modbus.port, problem)
-    assert app._service.health()["status"] == "degraded"
-    assert app._service.result_preview._model == ("line/v2", ("scratch", "dent"))
-
-
-@pytest.fixture
-def without_model(app_module, monkeypatch):
-    monkeypatch.setattr(app_module, "CLASSES", ())
-    monkeypatch.setattr(app_module, "DEFAULT_MODEL_PATH", "")
-    monkeypatch.setattr(app_module.resolve_model_path, "__kwdefaults__",
-                        {"bundled_path": "", "legacy_path": ""})
-    return app_module
-
-
-def test_without_a_model_the_app_starts_but_never_judges(without_model, monkeypatch):
-    app = make_app(without_model, modbus_enabled=True, modbus_port=0)
+def test_without_a_model_the_app_starts_but_never_judges(upgraded, app_module, monkeypatch):
+    upgraded.start()
+    app = make_app(app_module, modbus_enabled=True)
+    monkeypatch.setattr(app, "modbus_port", 0)
     app.prepare_runtime()
     service = app._service
     sent = []
@@ -301,33 +352,20 @@ def test_without_a_model_the_app_starts_but_never_judges(without_model, monkeypa
         service.modbus.stop()
     health = service.health()
     assert health["inferences"] == 0 and health["status"] == "degraded" and sent == []
-    told = app.app_center_runtime()["inspection"]["sources"][0]["error"]
-    assert told == "no model, see app card"     # longer text is cut off in the picture
+    runtime = app.app_center_runtime()
+    # Longer text is cut off in the picture.
+    assert runtime["inspection"]["sources"][0]["error"] == "no model, see app card"
+    assert runtime["deployment"]["workflow_id"] == "没有选择模型 no model"
     assert service.result_preview._latest[3].verdict == "PENDING"
     assert app.app_center_models() == {"validation": {}}
-    assert app.app_center_runtime()["deployment"]["workflow_id"] == "没有选择模型 no model"
 
 
-def test_the_placeholder_never_judges(app_module, camera):
-    if app_module.CLASSES:
-        pytest.skip("this app has a bundled model")
-    path = APP_DIR / app_module.MANIFEST["artifacts"][0]["file"]
-    app = make_app(app_module)
-    for value in (app.model_path, str(path), path.name):
-        app.model_path = value
-        assert app.select_model() is app_module.NO_MODEL
-    camera(data=path.read_bytes())          # a user uploads it as a model
-    with pytest.raises(SystemExit, match="placeholder of the app, not a model"):
-        make_app(app_module, model_id="line/v2").prepare_runtime()
-    assert FakeRknn.inputs == []
-
-
-def test_a_broken_model_leads_back_to_no_model(without_model, camera):
-    camera(data=b"JUNK")
-    with pytest.raises(SystemExit) as stop:
-        make_app(without_model, model_id="line/v2").prepare_runtime()
-    assert_says_how_to_recover(str(stop.value), "line/v2")
-    assert "bundled" not in str(stop.value) and "随包" not in str(stop.value)
+def test_card_and_results_name_the_model_and_its_classes(app_module, camera):
+    camera()
+    app = make_app(app_module, model_id="line/v2")
+    app.prepare_runtime()
+    assert app.app_center_runtime()["deployment"]["workflow_id"] == "line/v2: scratch, dent"
+    assert app._service.result_preview._model == ("line/v2", ("scratch", "dent"))
 
 
 def test_manifest_lets_the_console_save_settings(app_module):

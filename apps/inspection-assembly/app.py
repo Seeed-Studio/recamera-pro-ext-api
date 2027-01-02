@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""reCamera Pro 质检应用的入口 App。装配检测和表面质检共用这一份。
+"""inspection-assembly —— reCamera Pro 官方应用包的入口 App。
 
 **走官方那一套，不自建守护进程。** Pro 上一个应用就是 `market/appmgr` 装的一个
 tar.gz：`installer.py` 收包验签、`supervisor.py` 托管进程、`activate` 单活切换、
@@ -17,7 +17,7 @@ Orin(TensorRT) 与 Pi(Hailo) 两个运行镜像的同一个入口类：同一个
     3. 把 SIGHUP 热更（`apply:"live"` 的判定阈值）转给正在跑的规则引擎。
 
     ┌────────────────────────────────────────────────────────────────────┐
-    │ kit.run → QualityInspectionApp.run() → core_inspection.app         │
+    │ kit.run → InspectionAssemblyApp.run() → core_inspection.app        │
     │   sources[kind=rtsp]      ffmpeg 解 rkipc H.265 子码流              │
     │   backends.rknn           YOLOX-tiny INT8 @ RV1126B NPU            │
     │   core_inspection.rules   缺陷计数 → OK/NG 判定                     │
@@ -29,9 +29,9 @@ Orin(TensorRT) 与 Pi(Hailo) 两个运行镜像的同一个入口类：同一个
 `needs_frames = False`：帧不由 kit 的相机通道来，而是 core 自己的采集线程经
 ffmpeg 拉 RTSP 子码流（`rtsp_source.py`）。
 
-**随包模型**（装配检测有，表面质检没有）：`.rknn` 安装在本应用目录的 `models/` 下，
-manifest 的 `artifacts[]` 声明安装文件。配置里的 `model_path` 只有在用户明确填写时才覆盖
-这个随包路径；`model_id` 选用应用中心登记过的模型（`device_model.py`）。
+**用哪个模型只由用户决定。** 设置项 `model_id` 为空时应用照常启动，但不判定；`pcb-demo` 是随包的
+电路板演示模型；其他值是应用中心登记过的模型（`device_model.py`）。从 0.1.7 及更早版本升级的，
+继续用原来的随包模型，见 `keep_model_of_old_version`。
 """
 from __future__ import annotations
 
@@ -48,33 +48,35 @@ from urllib.parse import quote
 
 from kit.app import App, run_app
 
-import result_preview
 import rtsp_source
 from core_inspection.checks import reject_url_as_file
 from core_inspection.sources import redact_uri
-from device_model import NO_MODEL, DeviceModel, ModelError, NoModel, registered_model
+from device_model import NO_MODEL, DeviceModel, NoModel, registered_model
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-#: 几个质检应用共用这份代码（清单里的 `x-shares-app`），只有清单不同：名称、消息类型、
-#: 默认阈值、有没有随包模型。
-with open(os.path.join(APP_DIR, "manifest.json"), encoding="utf-8") as _file:
-    MANIFEST = json.load(_file)
-APP_ID = MANIFEST["id"]
+APP_ID = "inspection-assembly"
 
-#: 随包模型。类别的顺序即模型的类别下标顺序。`onnx_sha256` 是产出该 rknn 的 ONNX 的哈希，
-#: 事件里的 `model.onnx_sha256` 报的是它：四个平台报同一个值，才能判断两块板跑的是不是同一个
-#: 训练产物。没有随包模型的应用在用户选好模型之前只报「没有结果」。
-BUNDLED = MANIFEST.get("x-bundled-model", {})
-CLASSES = tuple(BUNDLED.get("classes", ()))
-ONNX_SHA256 = BUNDLED.get("onnx_sha256", "")
-DEFAULT_MODEL_PATH = (os.path.join(APP_DIR, MANIFEST["artifacts"][0]["file"])
-                      if CLASSES else "")
-LEGACY_MODEL_PATH = (f"/userdata/local/models/{APP_ID}/{os.path.basename(DEFAULT_MODEL_PATH)}"
-                     if CLASSES else "")
-#: 占位文件只为让固件肯启动没有随包模型的应用，任何情况下都不能拿来判定。
-PLACEHOLDERS = {item["sha256"] for item in MANIFEST["artifacts"] if item["id"] == "placeholder"}
+#: 「已上传的模型」里填它，就使用随包的电路板演示模型。
+DEMO_ID = "pcb-demo"
+#: 从这个版本起，不选模型就不判定。更早的版本不选时用随包模型。
+CHOICE_REQUIRED_SINCE = (0, 1, 8)
+
+#: 应用包内随包模型目录。打包器把 manifest `artifacts[].file` 安装到这里。
+DEFAULT_MODEL_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "models")  # bundled, self-contained
+DEFAULT_MODEL_PATH = os.path.join(
+    DEFAULT_MODEL_DIR, "yolox_tiny_deeppcb6.rv1126b.int8.calib64.normal.rknn")
+LEGACY_MODEL_PATH = ("/userdata/local/models/inspection-assembly/"
+                     "yolox_tiny_deeppcb6.rv1126b.int8.calib64.normal.rknn")
+
+#: 产出该 rknn 的 ONNX 的 sha256（`models/SHA256SUMS`）。事件里的
+#: `model.onnx_sha256` 报的是它——四个平台报同一个值，才能判断两块板跑的是不是
+#: 同一个训练产物。rknn 自己的哈希由后端算出来进 `model.artifact_sha256`。
+ONNX_SHA256 = "1149b92e6d627f9ed6e50357c84f150c00d3e567263de32f81b135896a739e5e"
 
 DEFAULT_STREAM_URL = "rtsp://127.0.0.1:5554/live/1"
+
+#: DeepPCB6 的六个缺陷类，顺序即模型的类别下标顺序，不能改。
+CLASSES = ("open", "short", "mousebite", "spur", "copper", "pin-hole")
 
 LOG = logging.getLogger(APP_ID)
 
@@ -105,23 +107,63 @@ def recovery_hint(model_id: str):
     except Exception as exc:
         if not model_id:
             raise
-        after = (("就会使用随包模型", "uses the bundled model") if CLASSES else
-                 ("应用会启动，但没有选好模型之前没有结果",
-                  "starts, but gives no result until a model is selected"))
         raise SystemExit(
             f"模型 {model_id} 不能使用：{exc}\n"
             "恢复办法：打开「配置」→「运行时」，清空「已上传的模型」并保存，"
-            f"再点应用卡片上的「重试」，{after[0]}。\n"
+            "再点应用卡片上的「重试」。应用会启动，但选定模型之前没有结果。\n"
             f"Model {model_id} cannot be used. To recover, open Configure > Runtime, "
             "clear \"Uploaded model\", save, and select "
-            f"Retry on the app card. It then {after[1]}.") from None
+            "Retry on the app card. The app then starts, but gives no result until a model is "
+            "selected.") from None
 
 
-class QualityInspectionApp(App):
+def replaced_version() -> tuple[str, str]:
+    """(安装时被替换的版本, 这次安装的标识)。全新安装时版本为空。应用中心每次安装写一份记录。"""
+    from appmgr import paths, pythonenv
+
+    record = os.path.join(paths.venv_dir(APP_ID), pythonenv.ROLLBACK_RECORD)
+    try:
+        with open(record, encoding="utf-8") as fh:
+            release = json.load(fh).get("previous_release_id") or ""
+            return release.split("-")[0], str(os.fstat(fh.fileno()).st_mtime_ns)
+    except FileNotFoundError:
+        return "", ""
+
+
+def keep_model_of_old_version() -> bool:
+    """老版本没有选模型时用的是随包模型。升级后第一次启动时，把这个选择写进设置。
+
+    每次安装只做一次：用户之后清空设置，就是不要模型。不能只看有没有保存过设置：桌面应用部署时，
+    全新安装的应用也会先写设置、再启动。
+    """
+    from appmgr import config, paths
+
+    version, installed = replaced_version()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version) or (
+            tuple(map(int, version.split("."))) >= CHOICE_REQUIRED_SINCE):
+        return False
+    marker = os.path.join(paths.appdata_dir(APP_ID), "model-kept")
+    if os.path.isfile(marker):
+        with open(marker, encoding="utf-8") as fh:
+            if fh.read() == installed:
+                return False
+    saved = config.load_user_config(APP_ID)
+    keep = not str(saved.get("model_id") or "").strip() and not str(
+        saved.get("model_path") or "").strip()
+    if keep:
+        config.write_user_config(APP_ID, {"model_id": DEMO_ID})
+        LOG.info("upgraded from %s: still using the circuit board demo model", version)
+    os.makedirs(os.path.dirname(marker), exist_ok=True)
+    with open(marker, "w", encoding="utf-8") as fh:
+        fh.write(installed)
+    return keep
+
+
+class InspectionAssemblyApp(App):
     """appmgr / supervisor 侧的外壳。业务全在 `core_inspection.app.InspectionApp`。"""
 
     id = APP_ID
-    name = MANIFEST["name"]
+    name = "Industrial Inspection"
     owns_loop = True
     needs_model = False        # 模型不由 kit 加载，见模块 docstring
     needs_frames = False       # 帧由 core 的采集线程经 ffmpeg 拉 RTSP
@@ -132,7 +174,7 @@ class QualityInspectionApp(App):
         # config_schema 的默认值。`_bind_params` 在 start() 里按 config.json 覆盖，
         # apply:"live" 的项在 SIGHUP 时重新绑定到同名属性上。
         self.model_id = ""
-        self.model_path = DEFAULT_MODEL_PATH
+        self.model_path = ""
         self.stream_url = DEFAULT_STREAM_URL
         self.stream_id = "recamera-pro"
         self.delay_check = True
@@ -183,15 +225,14 @@ class QualityInspectionApp(App):
         return {k: data[k] for k in ("assembly", "dimension") if k in data}
 
     def select_model(self) -> DeviceModel:
-        """填了 model_id 用登记过的模型，否则用 model_path（默认随包，没有随包就先不判定）。"""
+        """没有选就不判定，见模块说明。`model_path` 是老版本的设置，填过的继续有效。"""
         model_id = str(self.model_id or "").strip()
+        if model_id == DEMO_ID:
+            return DeviceModel(path=DEFAULT_MODEL_PATH, classes=CLASSES, size=640,
+                               onnx_sha256=ONNX_SHA256, model_id=DEMO_ID)
         if model_id:
-            model = registered_model(APP_ID, model_id)
-            if model.sha256 in PLACEHOLDERS:
-                raise ModelError("this file is the placeholder of the app, not a model. "
-                                 "这是应用的占位文件，不是模型。")
-            return model
-        if not CLASSES:             # 没有随包模型的应用不看 model_path
+            return registered_model(APP_ID, model_id)
+        if not str(self.model_path or "").strip():
             return NO_MODEL
         return DeviceModel(path=resolve_model_path(str(self.model_path)), classes=CLASSES,
                            size=640, onnx_sha256=ONNX_SHA256)
@@ -311,11 +352,12 @@ class QualityInspectionApp(App):
                  self.min_score, self.min_defects, self.consecutive_frames)
 
     def model_label(self) -> str:
-        """「查看结果」里显示的模型名称。"""
+        """卡片和「查看结果」里显示的模型名称。"""
         if self._model is NO_MODEL:
             return "没有选择模型 no model"
-        return self._model.model_id or (
-            f"应用自带 bundled ({os.path.basename(self._model.path).split('.')[0]})")
+        if self._model.model_id == DEMO_ID:
+            return f"{DEMO_ID} 电路板演示 circuit board demo"
+        return self._model.model_id or os.path.basename(self._model.path)
 
     def _install_stop_handlers(self) -> None:
         import signal
@@ -336,7 +378,7 @@ class QualityInspectionApp(App):
     def app_center_models(self) -> dict:
         """GET /app-center/models。能答上来，说明当前模型已经推理过一次。"""
         model = self._model
-        if model is None or not model.model_id:
+        if model is None or model.model_id in ("", DEMO_ID):
             return {"validation": {}}
         return {"validation": {model.model_id: {
             "status": "ready", "sha256": model.sha256, "error": None}}}
@@ -348,22 +390,14 @@ class QualityInspectionApp(App):
             return {"service_only": False, "deployment": {"status": "starting"},
                     "video": None, "latest": None}
         health = service.health()
-        # 控制台把 workflow_id 和 error 显示在应用卡片上。
         shown = self.model_label()
         if model is not NO_MODEL:
             shown = textwrap.shorten(f"{shown}: {', '.join(model.classes)}", 160, placeholder=" …")
-        deployment = {"status": "running", "target_fps": service.result_preview.fps,
-                      "workflow_id": shown}
-        problem = service.modbus.problem
-        if problem:
-            # 卡片只显示前两行，所以先各写一句短的，全文在「详情」里。
-            deployment["error"] = {"message": " ".join(
-                line.format(port=service.modbus.port)
-                for line in (f"Port {{port}} {problem}, not on the PLC.",
-                             *result_preview.NOT_READ[problem]))}
         return {
             "service_only": False,
-            "deployment": deployment,
+            # 控制台把 workflow_id 显示在应用卡片上。
+            "deployment": {"status": "running", "target_fps": service.result_preview.fps,
+                           "workflow_id": shown},
             "preview": service.result_preview.describe(),
             "video": None,
             "latest": None,
@@ -390,6 +424,11 @@ class QualityInspectionApp(App):
         """
         from core_inspection.config import apply_defaults, validate
 
+        try:
+            if keep_model_of_old_version():
+                self.model_id = DEMO_ID
+        except Exception:  # noqa: BLE001 - 查不到就不判定，不能挡住启动
+            LOG.exception("could not check which version was replaced")
         with recovery_hint(str(self.model_id or "").strip()):
             self._model = self.select_model()
         raw = self.build_config()
@@ -404,6 +443,7 @@ class QualityInspectionApp(App):
                 % (self._model.path, DEFAULT_MODEL_PATH, DEFAULT_MODEL_PATH))
 
         from backends.rknn.detector import RknnDetector
+        from result_preview import PreviewingInspectionApp
 
         # 取帧口换成 ffmpeg 子进程：设备自带的 OpenCV 打不开 RTSP。采集线程、
         # 丢帧策略、失败重试仍然是 core 的（`rtsp_source.py`）。
@@ -416,10 +456,9 @@ class QualityInspectionApp(App):
                 nms_threshold=model["nms_threshold"],
                 onnx_sha256=model["onnx_sha256"], decoded=self._model.decoded)
             detector.warmup(1)
-        self._service = result_preview.PreviewingInspectionApp(
+        self._service = PreviewingInspectionApp(
             config, device_name=APP_ID, detector=detector,
-            capture_factory=rtsp_source.capture_factory,
-            event_type=MANIFEST["x-event-type"], model_label=self.model_label())
+            capture_factory=rtsp_source.capture_factory, model_label=self.model_label())
         self._service.web.json_routes.update({
             "/app-center/models": self.app_center_models,
             "/app-center/workflow-runtime": self.app_center_runtime})
@@ -429,22 +468,19 @@ class QualityInspectionApp(App):
         # 直接终止进程，NPU 句柄、Modbus 监听与采集线程都不走释放路径。接上它，
         # `stop` 就走正常收尾。
         self._install_stop_handlers()
-        LOG.info("%s starting: model=%s source=%s modbus=%s", APP_ID,
+        LOG.info("inspection-assembly starting: model=%s source=%s modbus=%s",
                  self._model.model_id or os.path.basename(self._model.path) or "none",
                  redact_uri(self.source_url()),
                  "%s:%s" % (self.modbus_port, self.modbus_unit_id)
                  if self.modbus_enabled else "off")
-        if self._model is NO_MODEL:
-            LOG.warning("no model selected: add one under Workflow models on the app card, then "
-                        "enter its ID under Configure > Runtime > Uploaded model")
         try:
             summary = self._service.run()
         finally:
             self._service = None
         # 下次启动失败时，应用卡片会显示日志末尾，所以这里只留一行短的。
-        LOG.info("%(app)s stopped: status=%(status)s "
+        LOG.info("inspection-assembly stopped: status=%(status)s "
                  "frames=%(frames_processed)s ng=%(ng_frames)s uptime=%(uptime_s)ss",
-                 {**summary, "app": APP_ID})
+                 summary)
 
     def finish(self) -> None:
         service = self._service
@@ -454,4 +490,4 @@ class QualityInspectionApp(App):
 
 
 if __name__ == "__main__":
-    run_app(QualityInspectionApp())
+    run_app(InspectionAssemblyApp())

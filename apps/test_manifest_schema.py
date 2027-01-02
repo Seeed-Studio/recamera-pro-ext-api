@@ -147,7 +147,6 @@ _DELIBERATE_NUMBER_KEYS = {
                       "recording_cooldown_sec"},
     "inference-rv1126b": {"workflow_fps", "max_fps"},
     "inspection-assembly": {"max_fps"},
-    "inspection-surface": {"max_fps"},
     "waste-sorting": {"max_fps"},
 }
 

@@ -1,12 +1,9 @@
 """Exercise the shipped PyModbus API over TCP, including address zero."""
-import asyncio
-import errno
 import importlib.util
 import json
 from pathlib import Path
 import socket
 import sys
-import threading
 import time
 
 import numpy as np
@@ -19,13 +16,9 @@ APP_DIR = Path(__file__).parents[1]
 sys.path.insert(0, str(APP_DIR))
 try:
     from core_inspection.modbus_map import HR_COUNT, ModbusFrame
-    from core_inspection import modbus_server
-    from core_inspection.modbus_server import IN_USE, NOT_AVAILABLE, ModbusService
-    from core_inspection.rules import Verdict
+    from core_inspection.modbus_server import ModbusService
 finally:
     sys.path.remove(str(APP_DIR))
-
-OK, NG = Verdict("OK", "", ()), Verdict("NG", "", ())
 
 
 @pytest.fixture
@@ -132,165 +125,20 @@ def test_stopping_another_service_does_not_stop_this_server(service):
         assert not client.read_holding_registers(0, count=HR_COUNT, device_id=7).isError()
 
 
-def test_waits_for_a_port_that_another_app_uses(monkeypatch):
-    """The PLC reads the other app until that one stops. Then this app takes over by itself."""
-    monkeypatch.setattr(modbus_server, "PORT_RETRY_S", 0.05)
-    other = ModbusService({"enabled": True, "bind": "127.0.0.1", "port": 0, "unit_id": 7})
-    other.start()
-    port = other._server.transport.sockets[0].getsockname()[1]
-    service = ModbusService({"enabled": True, "bind": "127.0.0.1", "port": port, "unit_id": 7})
-    try:
-        other.apply_verdict(OK)
-        service.start()                         # does not fail
-        assert service.apply_verdict(NG) is None
-        status = service.status()
-        assert status["problem"] == IN_USE and not status["running"] and status["error"] is None
-        with ModbusTcpClient("127.0.0.1", port=port) as client:
-            assert client.read_coils(0, count=2, device_id=7).bits[:2] == [False, True]
-        other.stop()
-        deadline = time.monotonic() + 5
-        while service.status()["problem"]:
-            assert time.monotonic() < deadline
-            time.sleep(0.02)
-        with ModbusTcpClient("127.0.0.1", port=port) as client:
-            # Nothing of the other app is left, and nothing old of this one.
-            assert client.read_coils(0, count=2, device_id=7).bits[:2] == [False, False]
-            service.apply_verdict(NG)
-            assert client.read_coils(0, count=2, device_id=7).bits[:2] == [True, False]
-    finally:
-        other.stop()
-        service.stop()
-    assert not service._server_thread.is_alive() and not service._beat_thread.is_alive()
-
-
-def test_two_apps_that_start_together_never_share_the_port(monkeypatch):
-    monkeypatch.setattr(modbus_server, "PORT_RETRY_S", 0.05)
-    for _ in range(10):
-        with socket.socket() as free:
-            free.bind(("127.0.0.1", 0))
-            port = free.getsockname()[1]
-        both = [ModbusService({"enabled": True, "bind": "127.0.0.1", "port": port})
-                for _ in range(2)]
-        starts = [threading.Thread(target=one.start) for one in both]
-        for start in starts:
-            start.start()
-        for start in starts:
-            start.join()
-        try:
-            assert sorted(one.status()["problem"] for one in both) == ["", IN_USE]
-        finally:
-            for one in both:
-                one.stop()
-
-
-def test_stopping_while_the_port_is_in_use_leaves_no_threads():
+def test_port_conflict_is_reported_and_does_not_leave_threads():
     with socket.socket() as occupied:
         occupied.bind(("127.0.0.1", 0))
         occupied.listen()
         service = ModbusService({"enabled": True, "bind": "127.0.0.1",
                                  "port": occupied.getsockname()[1]})
-        service.start()
-        assert service.status()["problem"] == IN_USE
-        service.stop()
-    assert not service._server_thread.is_alive() and not service._beat_thread.is_alive()
-
-
-def until(condition):
-    deadline = time.monotonic() + 5
-    while not condition():
-        assert time.monotonic() < deadline
-        time.sleep(0.01)
-
-
-def served(service):
-    """Port 0 gets another number at every start, so ask for the current one."""
-    return service.status()["running"] and service.status()["problem"] == ""
-
-
-@pytest.fixture
-def binds(monkeypatch):
-    """Errors for the next attempts to bind, as if another app had the port at that very moment."""
-    monkeypatch.setattr(modbus_server, "PORT_RETRY_S", 0.03)
-    errors = []
-    real = asyncio.base_events.BaseEventLoop.create_server
-
-    async def create_server(loop, *args, **kwargs):
-        if errors:
-            raise errors.pop(0)
-        return await real(loop, *args, **kwargs)
-
-    monkeypatch.setattr(asyncio.base_events.BaseEventLoop, "create_server", create_server)
-    return errors
-
-
-@pytest.mark.parametrize("code, problem", [
-    (errno.EADDRINUSE, IN_USE), (errno.EACCES, NOT_AVAILABLE), (errno.EADDRNOTAVAIL, NOT_AVAILABLE)])
-def test_every_bind_error_is_tried_again(binds, code, problem):
-    """The port is free again when the app looks: that is no reason to give up, neither at the
-    start nor while it waits."""
-    binds += [OSError(code, "controlled")] * 4
-    service = ModbusService({"enabled": True, "bind": "127.0.0.1", "port": 0})
-    service.start()
-    try:
-        assert service.status()["problem"] == problem and service.status()["error"] is None
-        until(lambda: served(service))
-        assert binds == []
-        service.apply_verdict(NG)
-        assert service.status()["coils"] == [1, 0]
-    finally:
-        service.stop()
-
-
-@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
-@pytest.mark.parametrize("waiting", [True, False])
-def test_server_thread_that_ends_is_started_again(binds, monkeypatch, waiting):
-    service = ModbusService({"enabled": True, "bind": "127.0.0.1", "port": 0})
-    if waiting:
-        binds += [OSError(errno.EADDRINUSE, "controlled")] * 1000
-    service.start()
-    try:
-        first = service._server_thread
-        if waiting:
-            monkeypatch.setattr(modbus_server.random, "uniform", lambda *_: sys.exit())
-            first.join(5)
-            monkeypatch.undo()
-            binds.clear()
-        else:
-            service.apply_verdict(OK)
-            service._loop.call_soon_threadsafe(sys.exit)
-            first.join(5)
-        assert not first.is_alive()
-        until(lambda: service._server_thread is not first and served(service))
-        assert service.status()["coils"] == [0, 0]      # the old verdict is gone
-        service.apply_verdict(NG)
-        assert service.status()["coils"] == [1, 0]
-    finally:
-        service.stop()
-
-
-def test_server_that_closes_is_opened_again_and_verdicts_never_fail(binds):
-    service = ModbusService({"enabled": True, "bind": "127.0.0.1", "port": 0})
-    service.start()
-    try:
-        for _ in range(5):
-            until(lambda: served(service))
-            server = service._server
-            asyncio.run_coroutine_threadsafe(server.shutdown(), service._loop)
-            while service._server is server:
-                service.apply_verdict(OK)
-    finally:
-        service.stop()
-
-
-def test_other_start_problems_are_still_reported(monkeypatch):
-    def broken(*_args, **_kwargs):
-        raise ValueError("controlled")
-
-    monkeypatch.setattr("pymodbus.server.ModbusTcpServer", broken)
-    service = ModbusService({"enabled": True, "bind": "127.0.0.1", "port": 0})
-    with pytest.raises(RuntimeError, match="Modbus server failed to start: controlled"):
-        service.start()
-    assert not service._server_thread.is_alive() and service._beat_thread is None
+        try:
+            with pytest.raises(RuntimeError, match="Modbus server failed to start"):
+                service.start()
+            assert service.error
+            assert service._beat_thread is None
+            assert not service._server_thread.is_alive()
+        finally:
+            service.stop()
 
 
 @pytest.mark.parametrize("fail_start", [False, True])
@@ -333,7 +181,7 @@ def test_inspection_app_starts_with_modbus_enabled(monkeypatch, fail_start):
         def close(self):
             self.closed = True
 
-    shell = entry.QualityInspectionApp()
+    shell = entry.InspectionAssemblyApp()
     raw = shell.build_config()
     raw["sources"][0].update(kind="file", uri="controlled-frame", fps=0, loop=False)
     raw["web"]["enabled"] = False

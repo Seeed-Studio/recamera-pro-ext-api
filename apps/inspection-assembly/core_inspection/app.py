@@ -40,7 +40,7 @@ from core_inspection.assembly import (AssemblyConfig, AssemblyResult,  # noqa: E
 from core_inspection.config import load_config, section_for  # noqa: E402
 from core_inspection.dimension import (DimensionConfig, DimensionResult,  # noqa: E402
                                        inspect)
-from core_inspection.event import EVENT_TYPE, build_event  # noqa: E402
+from core_inspection.event import build_event  # noqa: E402
 from core_inspection.modbus_server import ModbusService  # noqa: E402
 from core_inspection.overlay import draw, encode_jpeg  # noqa: E402
 from core_inspection.picture import unusable  # noqa: E402
@@ -89,10 +89,8 @@ class InspectionApp:
     """一个配置 = 一个进程。多路源共享一份 Modbus 寄存器，最后一次判定生效。"""
 
     def __init__(self, config: dict[str, Any], device_name: str = "",
-                 detector=None, capture_factory=None, vlm=None,
-                 event_type: str = EVENT_TYPE) -> None:
+                 detector=None, capture_factory=None, vlm=None) -> None:
         self.config = config
-        self.event_type = event_type
         self.device_name = device_name
         self.detector = detector if detector is not None else build_detector(config)
         self.rules = Rules.from_config(config["rules"])
@@ -159,7 +157,7 @@ class InspectionApp:
                  and time.monotonic() - self._last_verdict_mono
                  > self.modbus.stale_frame_s)
         health = {
-            "status": ("degraded" if stale or self.picture_problem or self.modbus.problem
+            "status": ("degraded" if stale or self.picture_problem
                        else "ok" if self.frames_processed else "starting"),
             "device": self.device_name,
             "uptime_s": round(uptime, 2),
@@ -273,8 +271,7 @@ class InspectionApp:
                                  inference_time_ms=inference_ms)
         event = build_event(result, verdict, self.model_info,
                             device=self.device_name, pipeline_ms=pipeline_ms,
-                            assembly=assembly, dimension=dimension,
-                            event_type=self.event_type)
+                            assembly=assembly, dimension=dimension)
         try:
             if not no_model:            # 消息必须写明模型，没有模型就不发
                 self.publisher.publish(event)
