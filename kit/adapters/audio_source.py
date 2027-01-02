@@ -70,16 +70,31 @@ the raw-`hw` variant and is unit-testable off-device.
 """
 from __future__ import annotations
 
+import array
+import math
+import os
+import select
 import shutil
 import signal
 import subprocess
+import sys
+import threading
 import time
 import wave
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from kit.errors import ResourceBusyError
+from kit.diagnostics import get_logger
+from kit.errors import (
+    CapabilityError,
+    ConfigurationError,
+    ResourceBusyError,
+    TransportError,
+)
+
+
+log = get_logger("adapters.audio")
 
 
 # --- Contract (canonical; re-exported by official.py) ------------------------ #
@@ -178,6 +193,62 @@ def _normalize_filter(audio_filter: Optional[str]) -> Optional[str]:
 # --- Errors ------------------------------------------------------------------ #
 class AudioDeviceBusy(ResourceBusyError):
     """Raised when the ALSA capture device is held exclusively (rkipc)."""
+
+
+class AudioDeviceNotFound(CapabilityError):
+    """Raised when a requested ALSA PCM (e.g. v1.3.x `ai_asr_vqe`) is absent."""
+
+    default_code = "audio_device_not_found"
+
+
+# Known v1.3.x firmware VQE/AEC shared ALSA capture PCMs and their native
+# channel counts (all 16 kHz / S16_LE). `ai_asr_vqe` is the recommended default
+# on v1.3.x firmware for AEC + denoise + AGC voice capture.
+VQE_PCM_CHANNELS: dict[str, int] = {
+    "ai_asr_vqe": 2,   # mono-duplicated stereo (ch0 == ch1)
+    "ai_kws_vqe": 1,   # mono
+    "ai_main_vqe": 2,  # stereo / duplicated mono
+}
+RAW_PCM_DEVICES: frozenset[str] = frozenset({"ai_asr", "ai_kws", "ai_main", "ai_debug"})
+DEFAULT_VQE_DEVICE = "ai_asr_vqe"
+_MAX_CAPTURE_STDERR_BYTES = 4096
+
+
+def _extract_s16le_channel(raw: bytes, channels: int, channel_index: int) -> bytes:
+    """Extract one channel from interleaved S16_LE PCM without numpy/ffmpeg."""
+    if channels <= 1:
+        return raw
+    frame_bytes = 2 * channels
+    if len(raw) % frame_bytes != 0:
+        raise ValueError(
+            f"PCM buffer length {len(raw)} is not aligned to {channels}-channel S16_LE"
+        )
+    samples = array.array("h")
+    samples.frombytes(raw)
+    if sys.byteorder == "big":
+        samples.byteswap()
+    mono = samples[channel_index::channels]
+    if sys.byteorder == "big":
+        mono.byteswap()
+    return mono.tobytes()
+
+
+def _validate_alsa_device_name(device: str, *, operation: str = "audio.open") -> str:
+    if not isinstance(device, str):
+        raise ConfigurationError(
+            "ALSA device name must be a string",
+            operation=operation,
+            details={"device": repr(device)},
+        )
+    clean = device.strip()
+    if (not clean or clean.startswith("-")
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean)):
+        raise ConfigurationError(
+            f"invalid ALSA device name: {device!r}",
+            operation=operation,
+            details={"device": repr(device)},
+        )
+    return clean
 
 
 # --- pure-numpy DSP helpers (raw-hw path; unit-testable off device) ---------- #
@@ -630,6 +701,15 @@ class AiAsrAudioSource(AudioSource):
             int(self.target_rate * self.chunk_ms / 1000) * 2 * self.target_ch,
         )
 
+    @classmethod
+    def from_vqe(
+        cls,
+        device: str = DEFAULT_VQE_DEVICE,
+        **kwargs,
+    ) -> "AiVqeAudioSource":
+        """Create a v1.3.x VQE/AEC shared-capture source (recommended: `ai_asr_vqe`)."""
+        return AiVqeAudioSource(device=device, **kwargs)
+
     # -- command assembly ---------------------------------------------------- #
     def _needs_ffmpeg(self) -> bool:
         """ffmpeg is needed to pick a single hw channel (pan) or to apply gain.
@@ -739,7 +819,12 @@ class AiAsrAudioSource(AudioSource):
             return None
         buf = bytearray()
         while len(buf) < n:
-            chunk = proc.stdout.read(n - len(buf))
+            try:
+                chunk = proc.stdout.read(n - len(buf))
+            except (ValueError, OSError):
+                if self._proc is not proc:
+                    return None
+                raise
             if not chunk:
                 return None
             buf.extend(chunk)
@@ -756,20 +841,460 @@ class AiAsrAudioSource(AudioSource):
                         pts=time.monotonic())
 
     def close(self) -> None:
+        # Clear _proc FIRST so a concurrent reader in _read_exact treats any
+        # closed-stream error as a clean owner-initiated EOF.
+        self._proc = None
+        self._pending = None
         # Terminate ffmpeg first (downstream), then arecord (upstream source).
         for attr in ("_ffmpeg", "_arecord"):
             proc = getattr(self, attr, None)
             setattr(self, attr, None)
-            if proc and proc.poll() is None:
+            if proc is None:
+                continue
+            if proc.poll() is None:
                 try:
                     proc.send_signal(signal.SIGTERM)
                     proc.wait(timeout=3)
                 except Exception:
                     try:
                         proc.kill()
+                        proc.wait(timeout=1)
                     except Exception:
                         pass
-        self._proc = None
+            for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None),
+                           getattr(proc, "stderr", None)):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+
+# --- Official v1.3.x path: ALSA VQE/AEC shared-capture PCM ------------------- #
+class AiVqeAudioSource(AiAsrAudioSource):
+    """Capture clean 16 kHz / S16_LE / mono PCM from firmware v1.3.x VQE/AEC PCMs.
+
+    Recommended on v1.3.x+ firmware: use ``device="ai_asr_vqe"`` (default),
+    which delivers hardware/firmware VQE + AEC audio shared via ALSA without
+    disturbing ``rkipc``.  Also supports ``"ai_kws_vqe"`` (1ch mono) and
+    ``"ai_main_vqe"`` (2ch).
+
+    Channel & gain handling:
+      * ``ai_asr_vqe`` / ``ai_main_vqe`` produce 2ch mono-duplicated stereo
+        (16 kHz / S16_LE); ``ai_kws_vqe`` produces 1ch mono (16 kHz / S16_LE).
+      * ``audio_filter`` defaults to ``None`` (disabled) so ``loudnorm`` or
+        extra filters do not distort AEC convergence or speech dynamics.
+        Callers may still pass an explicit ``audio_filter`` string if desired.
+      * When ``audio_filter`` is ``None`` and sample rate/channel target is
+        16 kHz mono, channel extraction runs directly in stdlib Python with no
+        ``ffmpeg`` subprocess overhead.
+
+    Fallback safety (fail-closed by default):
+      * On older firmware that does not define ``ai_asr_vqe`` (``Unknown PCM``),
+        ``open()`` raises :class:`AudioDeviceNotFound` rather than silently
+        passing un-cancelled raw audio as VQE/AEC.
+      * Only when ``fallback_raw=True`` is explicitly passed does ``open()``
+        fall back to raw ``ai_asr`` (logging a clear ``WARNING`` and setting
+        ``using_vqe = False``).  Permission errors on ``/dev/snd`` never fall
+        back silently.
+    """
+
+    @staticmethod
+    def _validate_vqe_args(
+        device: str,
+        raw_fallback_device: str,
+        fallback_raw: bool,
+        capture_ch: Optional[int],
+        mic_channel: int,
+        target_rate: int,
+        target_ch: int,
+        capture_rate: int,
+        chunk_ms: int,
+        raw_fallback_ch: int,
+        raw_fallback_mic_channel: int,
+    ) -> tuple[str, str, int]:
+        clean_device = _validate_alsa_device_name(device, operation="audio.vqe.init")
+        clean_raw = _validate_alsa_device_name(raw_fallback_device, operation="audio.vqe.init")
+        if clean_device in RAW_PCM_DEVICES:
+            raise ConfigurationError(
+                f"{clean_device!r} is a raw non-VQE ALSA PCM and cannot be configured "
+                f"as a primary VQE/AEC device; use AiAsrAudioSource({clean_device!r}) "
+                f"or pass a VQE PCM ({sorted(VQE_PCM_CHANNELS)})",
+                operation="audio.vqe.init",
+                details={"device": clean_device, "raw_devices": sorted(RAW_PCM_DEVICES)},
+            )
+        if not isinstance(fallback_raw, bool):
+            raise ConfigurationError("fallback_raw must be a bool", operation="audio.vqe.init")
+        if capture_ch is None:
+            resolved_ch = VQE_PCM_CHANNELS.get(clean_device)
+            if resolved_ch is None:
+                raise ConfigurationError(
+                    f"unknown VQE ALSA PCM {clean_device!r}; pass one of "
+                    f"{sorted(VQE_PCM_CHANNELS)} or specify capture_ch explicitly",
+                    operation="audio.vqe.init",
+                    details={"device": clean_device, "known_vqe_devices": sorted(VQE_PCM_CHANNELS)},
+                )
+        else:
+            if isinstance(capture_ch, bool) or not isinstance(capture_ch, int) or capture_ch < 1:
+                raise ConfigurationError("capture_ch must be a positive integer", operation="audio.vqe.init")
+            resolved_ch = capture_ch
+        for name, val in (("target_rate", target_rate), ("target_ch", target_ch),
+                          ("capture_rate", capture_rate), ("chunk_ms", chunk_ms),
+                          ("raw_fallback_ch", raw_fallback_ch)):
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                raise ConfigurationError(f"{name} must be a positive integer", operation="audio.vqe.init")
+        if isinstance(mic_channel, bool) or not isinstance(mic_channel, int) or not 0 <= mic_channel < resolved_ch:
+            raise ConfigurationError(f"mic_channel must be in [0, {resolved_ch})", operation="audio.vqe.init")
+        if (isinstance(raw_fallback_mic_channel, bool) or not isinstance(raw_fallback_mic_channel, int)
+                or not 0 <= raw_fallback_mic_channel < raw_fallback_ch):
+            raise ConfigurationError(f"raw_fallback_mic_channel must be in [0, {raw_fallback_ch})",
+                                     operation="audio.vqe.init")
+        return clean_device, clean_raw, resolved_ch
+
+    def __init__(
+        self,
+        device: str = DEFAULT_VQE_DEVICE,
+        *,
+        target_rate: int = 16000,
+        target_ch: int = 1,
+        capture_rate: int = 16000,
+        capture_ch: Optional[int] = None,
+        mic_channel: int = 0,
+        chunk_ms: int = 100,
+        arecord_bin: str = "arecord",
+        ffmpeg_bin: str = "ffmpeg",
+        audio_filter: Optional[str] = None,
+        fallback_raw: bool = False,
+        raw_fallback_device: str = "ai_asr",
+        raw_fallback_ch: int = 4,
+        raw_fallback_mic_channel: int = 0,
+        raw_fallback_audio_filter: Optional[str] = None,
+        open_timeout: float = 5.0,
+    ):
+        clean_device, clean_raw_device, resolved_ch = self._validate_vqe_args(
+            device, raw_fallback_device, fallback_raw, capture_ch, mic_channel,
+            target_rate, target_ch, capture_rate, chunk_ms,
+            raw_fallback_ch, raw_fallback_mic_channel,
+        )
+        if (isinstance(open_timeout, bool) or not isinstance(open_timeout, (int, float))
+                or not math.isfinite(open_timeout) or open_timeout <= 0):
+            raise ConfigurationError("open_timeout must be a positive finite number",
+                                     operation="audio.vqe.init")
+        super().__init__(
+            device=clean_device, target_rate=target_rate, target_ch=target_ch,
+            capture_rate=capture_rate, capture_ch=resolved_ch, mic_channel=mic_channel,
+            chunk_ms=chunk_ms, arecord_bin=arecord_bin, ffmpeg_bin=ffmpeg_bin,
+            audio_filter=audio_filter,
+        )
+        self.fallback_raw = fallback_raw
+        self.raw_fallback_device = clean_raw_device
+        self.raw_fallback_ch = raw_fallback_ch
+        self.raw_fallback_mic_channel = raw_fallback_mic_channel
+        self.raw_fallback_audio_filter = _normalize_filter(raw_fallback_audio_filter)
+        self.open_timeout = float(open_timeout)
+        self._active_device = self.device
+        self._active_capture_ch = self.capture_ch
+        self._active_mic_channel = self.mic_channel
+        self._active_audio_filter = self.audio_filter
+        self._using_vqe = False
+        self._stderr_buffers: dict[str, bytearray] = {}
+        self._stderr_threads: list[threading.Thread] = []
+
+    @property
+    def active_device(self) -> str:
+        """The ALSA PCM currently configured/open (requested VQE or raw fallback)."""
+        return self._active_device
+
+    @property
+    def using_vqe(self) -> bool:
+        """True while an enhanced VQE PCM is actively open (False on raw fallback, EOF, or closed).
+
+        Note: known firmware VQE PCMs are listed in :data:`VQE_PCM_CHANNELS`;
+        custom PCM names supplied with an explicit ``capture_ch`` are trusted
+        per caller declaration (known raw PCMs in :data:`RAW_PCM_DEVICES` are
+        always rejected).
+        """
+        return self._using_vqe
+
+    def _needs_ffmpeg(self) -> bool:
+        """Avoid ffmpeg unless an explicit filter or rate/channel conversion needs it."""
+        return bool(
+            self._active_audio_filter
+            or self.capture_rate != self.target_rate
+            or self.target_ch != 1
+        )
+
+    def _read_chunk_bytes(self) -> int:
+        if self._needs_ffmpeg():
+            return self._chunk_bytes
+        return max(
+            2 * self._active_capture_ch,
+            int(self.capture_rate * self.chunk_ms / 1000) * 2 * self._active_capture_ch,
+        )
+
+    def _arecord_cmd(self) -> list[str]:
+        return [
+            self.arecord_bin, "-D", self._active_device, "-f", "S16_LE",
+            "-r", str(self.capture_rate), "-c", str(self._active_capture_ch),
+            "-t", "raw", "-q", "-",
+        ]
+
+    def _ffmpeg_filtergraph(self) -> str:
+        parts = []
+        if self._active_capture_ch > 1:
+            parts.append(f"pan=mono|c0=c{self._active_mic_channel}")
+        if self._active_audio_filter:
+            parts.append(self._active_audio_filter)
+        return ",".join(parts)
+
+    def _ffmpeg_cmd(self) -> list[str]:
+        cmd = [
+            self.ffmpeg_bin, "-loglevel", "error", "-nostdin",
+            "-f", "s16le", "-ar", str(self.capture_rate),
+            "-ac", str(self._active_capture_ch), "-i", "-",
+        ]
+        fg = self._ffmpeg_filtergraph()
+        if fg:
+            cmd += ["-af", fg]
+        cmd += [
+            "-ac", str(self.target_ch), "-ar", str(self.target_rate),
+            "-f", "s16le", "-",
+        ]
+        return cmd
+
+    @staticmethod
+    def _is_permission_or_busy_error(msg: str) -> bool:
+        low = msg.lower()
+        return any(
+            token in low
+            for token in (
+                "permission denied",
+                "cannot get card index",
+                "device or resource busy",
+                "resource busy",
+                "card index",
+            )
+        )
+
+    @staticmethod
+    def _is_missing_pcm_error(msg: str) -> bool:
+        low = msg.lower()
+        return any(
+            token in low
+            for token in (
+                "unknown pcm",
+                "unable to find definition",
+                "cannot find pcm",
+            )
+        )
+
+    def _start_stderr_drainer(self, stage: str, proc: subprocess.Popen) -> None:
+        buf = bytearray()
+        self._stderr_buffers[stage] = buf
+        pipe = getattr(proc, "stderr", None)
+        if pipe is None:
+            return
+
+        def _drain() -> None:
+            try:
+                while True:
+                    chunk = pipe.read(512)
+                    if not chunk:
+                        break
+                    if len(buf) < _MAX_CAPTURE_STDERR_BYTES:
+                        buf.extend(chunk[: _MAX_CAPTURE_STDERR_BYTES - len(buf)])
+            except Exception:
+                pass
+
+        thread = threading.Thread(
+            target=_drain, name=f"recamera-vqe-stderr-{stage}", daemon=True
+        )
+        thread.start()
+        self._stderr_threads.append(thread)
+
+    def _collect_stage_errors(self) -> tuple[str, str]:
+        for thread in list(self._stderr_threads):
+            thread.join(timeout=0.3)
+        arec = self._stderr_buffers.get("arecord", bytearray()).decode("utf-8", "replace").strip()
+        ff = self._stderr_buffers.get("ffmpeg", bytearray()).decode("utf-8", "replace").strip()
+        return arec, ff
+
+    def _probe_first_chunk(self, n: int) -> Optional[bytes]:
+        """Read the initial ``n`` bytes within ``self.open_timeout``."""
+        proc = self._proc
+        if not proc or not proc.stdout:
+            return None
+        fileno_fn = getattr(proc.stdout, "fileno", None)
+        fd: Optional[int] = None
+        if callable(fileno_fn):
+            try:
+                fd = fileno_fn()
+            except (OSError, ValueError):
+                fd = None
+        if fd is None:
+            return self._read_exact(n)
+
+        deadline = time.monotonic() + self.open_timeout
+        buf = bytearray()
+        while len(buf) < n:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TransportError(
+                    f"timed out after {self.open_timeout:.2f}s waiting for initial "
+                    f"audio from ALSA '{self._active_device}'",
+                    operation="audio.vqe.open",
+                    code="startup_timeout",
+                    retryable=True,
+                    details={"device": self._active_device, "timeout": self.open_timeout},
+                )
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                continue
+            chunk = os.read(fd, n - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _open_active_pipeline(self) -> None:
+        if shutil.which(self.arecord_bin) is None:
+            raise FileNotFoundError(f"{self.arecord_bin} not found on device")
+        use_ffmpeg = self._needs_ffmpeg()
+        if use_ffmpeg and shutil.which(self.ffmpeg_bin) is None:
+            raise FileNotFoundError(f"{self.ffmpeg_bin} not found on device")
+
+        read_bytes = self._read_chunk_bytes()
+        self._stderr_buffers = {}
+        self._stderr_threads = []
+        try:
+            self._arecord = subprocess.Popen(
+                self._arecord_cmd(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=read_bytes,
+            )
+            self._start_stderr_drainer("arecord", self._arecord)
+            if use_ffmpeg:
+                self._ffmpeg = subprocess.Popen(
+                    self._ffmpeg_cmd(),
+                    stdin=self._arecord.stdout,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=self._chunk_bytes,
+                )
+                self._start_stderr_drainer("ffmpeg", self._ffmpeg)
+                if self._arecord.stdout:
+                    self._arecord.stdout.close()
+                self._proc = self._ffmpeg
+            else:
+                self._proc = self._arecord
+
+            first = self._probe_first_chunk(read_bytes)
+        except BaseException:
+            self.close()
+            raise
+
+        if first is None:
+            arec_err, ff_err = self._collect_stage_errors()
+            self.close()
+            combined = " ".join(
+                p for p in (
+                    f"[arecord] {arec_err}" if arec_err else "",
+                    f"[ffmpeg] {ff_err}" if ff_err else "",
+                ) if p
+            )
+            # Classify permission / busy BEFORE missing-PCM using stage-specific arecord stderr.
+            if self._is_permission_or_busy_error(arec_err):
+                raise AudioDeviceBusy(
+                    f"arecord could not open ALSA '{self._active_device}': {combined}. "
+                    "Verify /dev/snd permissions (root or 'audio' group) and that "
+                    "no exclusive hw:0,0 holder is active.",
+                    operation="audio.vqe.open",
+                    details={"device": self._active_device},
+                )
+            if self._is_missing_pcm_error(arec_err):
+                raise AudioDeviceNotFound(
+                    f"ALSA VQE/AEC PCM '{self._active_device}' is not available on "
+                    f"this firmware ({combined}). Firmware v1.3.x+ is required for "
+                    f"VQE/AEC capture; pass fallback_raw=True only if falling back "
+                    f"to raw non-AEC '{self.raw_fallback_device}' is acceptable.",
+                    operation="audio.vqe.open",
+                    code="vqe_pcm_unavailable",
+                    details={
+                        "device": self._active_device,
+                        "fallback_raw": self.fallback_raw,
+                    },
+                )
+            if "audio open error" in arec_err.lower():
+                raise AudioDeviceBusy(
+                    f"arecord could not open ALSA '{self._active_device}': {combined}. "
+                    "Verify /dev/snd permissions (root or 'audio' group) and device availability.",
+                    operation="audio.vqe.open",
+                    details={"device": self._active_device},
+                )
+            raise RuntimeError(
+                f"audio capture produced no audio from '{self._active_device}': "
+                f"{combined or 'stream ended'}"
+            )
+        self._pending = first
+
+    def open(self) -> "AiVqeAudioSource":
+        self.close()
+        self._active_device = self.device
+        self._active_capture_ch = self.capture_ch
+        self._active_mic_channel = self.mic_channel
+        self._active_audio_filter = self.audio_filter
+        try:
+            self._open_active_pipeline()
+            self._using_vqe = True
+            return self
+        except AudioDeviceNotFound as exc:
+            if not self.fallback_raw:
+                raise
+            log.warning(
+                "VQE/AEC ALSA PCM %r unavailable; falling back to raw non-AEC "
+                "%r (capture_ch=%d, mic_channel=%d) because fallback_raw=True: %s",
+                self.device,
+                self.raw_fallback_device,
+                self.raw_fallback_ch,
+                self.raw_fallback_mic_channel,
+                exc,
+            )
+            self._active_device = self.raw_fallback_device
+            self._active_capture_ch = self.raw_fallback_ch
+            self._active_mic_channel = self.raw_fallback_mic_channel
+            self._active_audio_filter = self.raw_fallback_audio_filter
+            self._open_active_pipeline()
+            self._using_vqe = False
+            return self
+
+    def read(self) -> Optional[PcmFrame]:
+        if self._pending is not None:
+            raw, self._pending = self._pending, None
+        else:
+            raw = self._read_exact(self._read_chunk_bytes())
+        if raw is None:
+            self._using_vqe = False
+            return None
+        if not self._needs_ffmpeg() and self._active_capture_ch > 1:
+            raw = _extract_s16le_channel(
+                raw, self._active_capture_ch, self._active_mic_channel
+            )
+        return PcmFrame(
+            pcm=raw, rate=self.target_rate, ch=self.target_ch, pts=time.monotonic()
+        )
+
+    def close(self) -> None:
+        super().close()
+        for thread in list(self._stderr_threads):
+            try:
+                if thread.is_alive():
+                    thread.join(timeout=0.2)
+            except RuntimeError:
+                pass
+        self._stderr_threads = []
+        self._stderr_buffers = {}
+        self._using_vqe = False
 
 
 # --- Test / replay backend: WAV file as an AudioSource ----------------------- #
@@ -846,10 +1371,13 @@ class WavFileAudioSource(AudioSource):
 
 # --- Factory ----------------------------------------------------------------- #
 def open_audio_source(**kw) -> AudioSource:
-    """Factory. Delegates to the capability registry, which returns
-    `OfficialPcmSource` when the R8 broker socket exists and otherwise the
-    `AlsaTakeoverSource` workaround. On today's firmware the socket is absent,
-    so the ALSA workaround is selected (and will raise `AudioDeviceBusy` on
-    shipping firmware -- see module verdict)."""
+    """Factory delegating to :func:`kit.adapters.registry.select_audio_source`.
+
+    Defaults to ``prefer="ai_asr"`` (raw shared dsnoop PCM) for backward
+    compatibility unless ``OfficialPcmSource`` is explicitly opted in.  On
+    firmware v1.3.x+ pass ``prefer="ai_asr_vqe"`` (or ``"ai_vqe"``,
+    ``"ai_kws_vqe"``, ``"ai_main_vqe"``) for AEC/VQE-cleaned capture, or pass
+    ``fallback_raw=True`` to opt into raw ``ai_asr`` fallback when VQE PCMs are
+    absent."""
     from .registry import select_audio_source
     return select_audio_source(**kw)
