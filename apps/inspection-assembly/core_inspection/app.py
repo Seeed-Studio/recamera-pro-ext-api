@@ -227,7 +227,8 @@ class InspectionApp:
             return False
         frame, meta = item
         # 无效画面上找不到缺陷不等于合格：不推理，直接给「没有结果」。
-        bad = unusable(frame)
+        no_model = getattr(self.detector, "no_result", "")
+        bad = no_model or unusable(frame)
         if bad:
             detections, inference_ms = [], 0.0
             assembly, dimension = AssemblyResult(), DimensionResult()
@@ -246,7 +247,8 @@ class InspectionApp:
                            meta.stream_id, meta.frame_id, age_s)
             return True
         if bad:
-            verdict = Verdict("PENDING", bad, (), pending_reason="picture_unusable")
+            verdict = Verdict("PENDING", bad, (), pending_reason=(
+                "no_model" if no_model else "picture_unusable"))
             self.unusable_frames += 1
             if not self.picture_problem:
                 LOGGER.warning("%s: %s; no result is given", meta.stream_id, bad)
@@ -271,7 +273,8 @@ class InspectionApp:
                             device=self.device_name, pipeline_ms=pipeline_ms,
                             assembly=assembly, dimension=dimension)
         try:
-            self.publisher.publish(event)
+            if not no_model:            # 消息必须写明模型，没有模型就不发
+                self.publisher.publish(event)
         except PayloadRejected as exc:
             self.publish_failures += 1
             LOGGER.error("payload rejected by contract: %s", exc)

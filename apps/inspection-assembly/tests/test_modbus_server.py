@@ -185,6 +185,7 @@ def test_inspection_app_starts_with_modbus_enabled(monkeypatch, fail_start):
     raw = shell.build_config()
     raw["sources"][0].update(kind="file", uri="controlled-frame", fps=0, loop=False)
     raw["web"]["enabled"] = False
+    raw["model"]["onnx_sha256"] = "ab" * 32
     raw["modbus"].update(bind="127.0.0.1", port=0)
     detector = Detector()
     capture = Capture()

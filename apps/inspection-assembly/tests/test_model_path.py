@@ -22,20 +22,12 @@ finally:
         sys.modules["rtsp_source"] = _old_rtsp
 
 
-def test_default_is_bundled_path_and_manifest_has_no_legacy_default():
+def test_default_is_no_model_and_manifest_has_no_legacy_default():
     app = module.InspectionAssemblyApp()
     app._manifest = json.loads((APP_DIR / "manifest.json").read_text(encoding="utf-8"))
     app._bind_params({})
-    assert app.model_path == module.DEFAULT_MODEL_PATH
+    assert app.select_model() is module.NO_MODEL
     assert "/userdata/local/models/inspection-assembly/" not in json.dumps(app._manifest)
-
-
-def test_explicit_config_path_overrides_bundled_default(tmp_path):
-    app = module.InspectionAssemblyApp()
-    app._manifest = json.loads((APP_DIR / "manifest.json").read_text(encoding="utf-8"))
-    custom = str(tmp_path / "custom.rknn")
-    app._bind_params({"model_path": custom})
-    assert app.model_path == custom
 
 
 def test_cleared_config_restores_bundled_path():

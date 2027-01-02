@@ -29,9 +29,9 @@ Orin(TensorRT) 与 Pi(Hailo) 两个运行镜像的同一个入口类：同一个
 `needs_frames = False`：帧不由 kit 的相机通道来，而是 core 自己的采集线程经
 ffmpeg 拉 RTSP 子码流（`rtsp_source.py`）。
 
-**模型已内嵌（bundled）。** `.rknn` 随应用安装在本应用目录的 `models/` 下，manifest
-的 `artifacts[]` 声明安装文件。配置里的 `model_path` 只有在用户明确填写时才覆盖
-这个随包路径；`model_id` 选用应用中心登记过的模型（`device_model.py`）。
+**用哪个模型只由用户决定。** 设置项 `model_id` 为空时应用照常启动，但不判定；`pcb-demo` 是随包的
+电路板演示模型；其他值是应用中心登记过的模型（`device_model.py`）。从 0.1.7 及更早版本升级的，
+继续用原来的模型，见 `choice_of_old_version`。
 """
 from __future__ import annotations
 
@@ -40,6 +40,7 @@ import logging
 import os
 import re
 import sys
+import textwrap
 import threading
 import time
 from contextlib import contextmanager
@@ -50,9 +51,17 @@ from kit.app import App, run_app
 import rtsp_source
 from core_inspection.checks import reject_url_as_file
 from core_inspection.sources import redact_uri
-from device_model import DeviceModel, registered_model
+from device_model import NO_MODEL, DeviceModel, ModelError, NoModel, is_registered, registered_model
 
 APP_ID = "inspection-assembly"
+
+#: 「已上传的模型」里填它，就使用随包的电路板演示模型。
+DEMO_ID = "pcb-demo"
+#: 从这个版本起，不选模型就不判定。更早的版本不选时用随包模型。
+CHOICE_REQUIRED_SINCE = (0, 1, 8)
+#: 正常运行这么久以后，才把沿用的模型写进设置。升级失败时应用中心会退回老版本并保留写过的设置，
+#: 而 0.1.7 不认识 `pcb-demo`，会启动不了。应用中心在应用就绪并稳定 5 秒后就不再退回。
+SAVE_CHOICE_AFTER_S = 20.0
 
 #: 应用包内随包模型目录。打包器把 manifest `artifacts[].file` 安装到这里。
 DEFAULT_MODEL_DIR = os.path.join(
@@ -104,17 +113,78 @@ def recovery_hint(model_id: str):
         raise SystemExit(
             f"模型 {model_id} 不能使用：{exc}\n"
             "恢复办法：打开「配置」→「运行时」，清空「已上传的模型」并保存，"
-            "再点应用卡片上的「重试」，就会使用随包模型。\n"
+            "再点应用卡片上的「重试」。应用会启动，但选定模型之前没有结果。\n"
             f"Model {model_id} cannot be used. To recover, open Configure > Runtime, "
             "clear \"Uploaded model\", save, and select "
-            "Retry on the app card. It then uses the bundled model.") from None
+            "Retry on the app card. The app then starts, but gives no result until a model is "
+            "selected.") from None
+
+
+def replaced_version() -> tuple[str, str]:
+    """(安装时被替换的版本, 这次安装的标识)。全新安装时版本为空。应用中心每次安装写一份记录。"""
+    from appmgr import paths, pythonenv
+
+    record = os.path.join(paths.venv_dir(APP_ID), pythonenv.ROLLBACK_RECORD)
+    try:
+        with open(record, encoding="utf-8") as fh:
+            release = json.load(fh).get("previous_release_id") or ""
+            return release.split("-")[0], str(os.fstat(fh.fileno()).st_mtime_ns)
+    except FileNotFoundError:
+        return "", ""
+
+
+def _marker() -> str:
+    from appmgr import paths
+
+    return os.path.join(paths.appdata_dir(APP_ID), "model-kept")
+
+
+def _mark(installed: str) -> None:
+    os.makedirs(os.path.dirname(_marker()), exist_ok=True)
+    with open(_marker(), "w", encoding="utf-8") as fh:
+        fh.write(installed)
+
+
+def choice_of_old_version() -> str:
+    """升级后，老版本用的模型在现在的「已上传的模型」里应该填什么。不用沿用时为空。
+
+    老版本没有选模型时用的是 `model_path` 里的文件，没填就用随包模型。每次安装只沿用一次：用户之后
+    清空设置，就是不要模型。不能只看有没有保存过设置：桌面应用部署时，全新安装的应用也会先写设置、
+    再启动。
+    """
+    from appmgr import config
+
+    version, installed = replaced_version()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version) or (
+            tuple(map(int, version.split("."))) >= CHOICE_REQUIRED_SINCE):
+        return ""
+    if os.path.isfile(_marker()):
+        with open(_marker(), encoding="utf-8") as fh:
+            if fh.read() == installed:
+                return ""
+    saved = config.load_user_config(APP_ID)
+    if str(saved.get("model_id") or "").strip():
+        _mark(installed)            # 已经选过，没有要沿用的；以后清空也不再沿用
+        return ""
+    path = resolve_model_path(saved.get("model_path"), bundled_path=DEFAULT_MODEL_PATH)
+    return DEMO_ID if path == DEFAULT_MODEL_PATH else path
+
+
+def save_choice(choice: str) -> None:
+    """把沿用的模型写进设置。先写标记：只写成一半时宁可没有模型，也不能在用户清空后又恢复。"""
+    from appmgr import config
+
+    _mark(replaced_version()[1])
+    if not str(config.load_user_config(APP_ID).get("model_id") or "").strip():
+        config.write_user_config(APP_ID, {"model_id": choice})
+        LOG.info("updated from an earlier version: still using the model %s", choice)
 
 
 class InspectionAssemblyApp(App):
     """appmgr / supervisor 侧的外壳。业务全在 `core_inspection.app.InspectionApp`。"""
 
     id = APP_ID
-    name = "Assembly Inspection"
+    name = "Industrial Inspection"
     owns_loop = True
     needs_model = False        # 模型不由 kit 加载，见模块 docstring
     needs_frames = False       # 帧由 core 的采集线程经 ffmpeg 拉 RTSP
@@ -125,7 +195,6 @@ class InspectionAssemblyApp(App):
         # config_schema 的默认值。`_bind_params` 在 start() 里按 config.json 覆盖，
         # apply:"live" 的项在 SIGHUP 时重新绑定到同名属性上。
         self.model_id = ""
-        self.model_path = DEFAULT_MODEL_PATH
         self.stream_url = DEFAULT_STREAM_URL
         self.stream_id = "recamera-pro"
         self.delay_check = True
@@ -144,6 +213,7 @@ class InspectionAssemblyApp(App):
         self.modbus_port = 502
         self.modbus_unit_id = 1
 
+        self._kept_choice = ""     # 升级后沿用、还没有写进设置的模型
         self._model: DeviceModel | None = None
         self._service = None                 # core_inspection.app.InspectionApp
         self._stop = threading.Event()
@@ -176,12 +246,23 @@ class InspectionAssemblyApp(App):
         return {k: data[k] for k in ("assembly", "dimension") if k in data}
 
     def select_model(self) -> DeviceModel:
-        """填了 model_id 用登记过的模型，否则用 model_path（默认随包）。"""
+        """只看 `model_id`，没有选就不判定。老版本的 `model_path` 只在升级时读一次。"""
         model_id = str(self.model_id or "").strip()
-        if model_id:
-            return registered_model(APP_ID, model_id)
-        return DeviceModel(path=resolve_model_path(str(self.model_path)), classes=CLASSES,
-                           size=640, onnx_sha256=ONNX_SHA256)
+        if not model_id:
+            return NO_MODEL
+        if model_id == DEMO_ID:
+            if is_registered(APP_ID, DEMO_ID):
+                raise ModelError(
+                    f"{DEMO_ID} is the name of the built-in demo, but an added model has this ID "
+                    f"too. Add that model again under another ID and remove this one. "
+                    f"{DEMO_ID} 是内置演示模型的名称，但有一个添加的模型也用了这个 ID。"
+                    f"请换一个 ID 重新添加，并移除这一个。")
+            return DeviceModel(path=DEFAULT_MODEL_PATH, classes=CLASSES, size=640,
+                               onnx_sha256=ONNX_SHA256, model_id=DEMO_ID)
+        if model_id.startswith("/"):        # 老版本的 `model_path`；登记的 ID 不会以 / 开头
+            return DeviceModel(path=model_id, classes=CLASSES, size=640,
+                               onnx_sha256=ONNX_SHA256, model_id=model_id)
+        return registered_model(APP_ID, model_id)
 
     def source_url(self) -> str:
         """取帧地址。密码里直接写的空格换成 %20：地址才合法，写日志时也才能去掉密码。"""
@@ -297,6 +378,16 @@ class InspectionAssemblyApp(App):
         LOG.info("rules reloaded: min_score=%s min_defects=%s consecutive=%s",
                  self.min_score, self.min_defects, self.consecutive_frames)
 
+    def model_label(self) -> str:
+        """卡片和「查看结果」里显示的模型名称。"""
+        if self._model is NO_MODEL:
+            return "没有选择模型 no model"
+        if self._model.model_id == DEMO_ID:
+            return f"{DEMO_ID} 电路板演示 circuit board demo"
+        if self._model.model_id.startswith("/"):
+            return os.path.basename(self._model.model_id)
+        return self._model.model_id
+
     def _install_stop_handlers(self) -> None:
         import signal
 
@@ -316,7 +407,7 @@ class InspectionAssemblyApp(App):
     def app_center_models(self) -> dict:
         """GET /app-center/models。能答上来，说明当前模型已经推理过一次。"""
         model = self._model
-        if model is None or not model.model_id:
+        if model is None or not model.sha256:      # 没有模型，或不是登记过的
             return {"validation": {}}
         return {"validation": {model.model_id: {
             "status": "ready", "sha256": model.sha256, "error": None}}}
@@ -328,9 +419,14 @@ class InspectionAssemblyApp(App):
             return {"service_only": False, "deployment": {"status": "starting"},
                     "video": None, "latest": None}
         health = service.health()
+        shown = self.model_label()
+        if model is not NO_MODEL:
+            shown = textwrap.shorten(f"{shown}: {', '.join(model.classes)}", 160, placeholder=" …")
         return {
             "service_only": False,
-            "deployment": {"status": "running", "target_fps": service.result_preview.fps},
+            # 控制台把 workflow_id 显示在应用卡片上。
+            "deployment": {"status": "running", "target_fps": service.result_preview.fps,
+                           "workflow_id": shown},
             "preview": service.result_preview.describe(),
             "video": None,
             "latest": None,
@@ -357,13 +453,18 @@ class InspectionAssemblyApp(App):
         """
         from core_inspection.config import apply_defaults, validate
 
+        try:
+            self._kept_choice = choice_of_old_version()
+            self.model_id = self._kept_choice or self.model_id
+        except Exception:  # noqa: BLE001 - 查不到就不判定，不能挡住启动
+            LOG.exception("could not check which version was replaced")
         with recovery_hint(str(self.model_id or "").strip()):
             self._model = self.select_model()
         raw = self.build_config()
         validate(raw)
         config = apply_defaults(raw)
 
-        if not os.path.isfile(self._model.path):
+        if self._model is not NO_MODEL and not os.path.isfile(self._model.path):
             raise SystemExit(
                 "no model at %s. The configured .rknn path does not exist; "
                 "the bundled model is at %s. "
@@ -377,7 +478,7 @@ class InspectionAssemblyApp(App):
         # 丢帧策略、失败重试仍然是 core 的（`rtsp_source.py`）。
         model = config["model"]
         with recovery_hint(self._model.model_id):
-            detector = RknnDetector(
+            detector = NoModel() if self._model is NO_MODEL else RknnDetector(
                 model["path"], classes=tuple(config["classes"]),
                 input_size=tuple(model["input_size"]),
                 score_threshold=model["score_threshold"],
@@ -386,7 +487,7 @@ class InspectionAssemblyApp(App):
             detector.warmup(1)
         self._service = PreviewingInspectionApp(
             config, device_name=APP_ID, detector=detector,
-            capture_factory=rtsp_source.capture_factory)
+            capture_factory=rtsp_source.capture_factory, model_label=self.model_label())
         self._service.web.json_routes.update({
             "/app-center/models": self.app_center_models,
             "/app-center/workflow-runtime": self.app_center_runtime})
@@ -397,18 +498,32 @@ class InspectionAssemblyApp(App):
         # `stop` 就走正常收尾。
         self._install_stop_handlers()
         LOG.info("inspection-assembly starting: model=%s source=%s modbus=%s",
-                 self._model.model_id or os.path.basename(self._model.path),
+                 self._model.model_id or "none",
                  redact_uri(self.source_url()),
                  "%s:%s" % (self.modbus_port, self.modbus_unit_id)
                  if self.modbus_enabled else "off")
+        stopped = threading.Event()
+        if self._kept_choice:
+            threading.Thread(target=self._save_choice_later, args=(self._service, stopped),
+                             daemon=True, name="save-choice").start()
         try:
             summary = self._service.run()
         finally:
+            stopped.set()
             self._service = None
         # 下次启动失败时，应用卡片会显示日志末尾，所以这里只留一行短的。
         LOG.info("inspection-assembly stopped: status=%(status)s "
                  "frames=%(frames_processed)s ng=%(ng_frames)s uptime=%(uptime_s)ss",
                  summary)
+
+    def _save_choice_later(self, service, stopped: threading.Event) -> None:
+        while not stopped.wait(SAVE_CHOICE_AFTER_S):
+            if service.inferences:          # 用这个模型判定过真实画面
+                try:
+                    save_choice(self._kept_choice)
+                except Exception:  # noqa: BLE001 - 下次启动再试
+                    LOG.exception("could not save the model of the earlier version")
+                return
 
     def finish(self) -> None:
         service = self._service

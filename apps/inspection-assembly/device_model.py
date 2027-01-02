@@ -1,4 +1,4 @@
-"""选择要运行的模型：随包模型，或应用中心登记过的模型。
+"""选择要运行的模型：不选、随包的演示模型，或应用中心登记过的模型。
 
 应用中心把上传的模型登记在自己的目录里，每个都带一份说明（`model.json`）：
 输入尺寸、类别、输出格式、来源 ONNX 的哈希。这里只接受本仓库转换脚本
@@ -21,9 +21,32 @@ class DeviceModel:
     classes: tuple[str, ...]
     size: int
     onnx_sha256: str
-    model_id: str = ""      # 空：随包模型
+    model_id: str = ""
     sha256: str = ""        # 应用中心登记时算的哈希；随包模型留空
     decoded: bool = False   # True：输入 RGB，输出已经是像素坐标
+
+
+#: 用户还没有选模型。应用照常启动，方便对准镜头，但不判定。
+NO_MODEL = DeviceModel(path="", classes=("none",), size=640, onnx_sha256="")
+
+
+class NoModel:
+    """`NO_MODEL` 的检测器。`no_result` 让 core 直接给「没有结果」，不会调用 `detect()`。"""
+
+    accelerator = "rknn"
+    no_result = "no model, see app card"     # 要能在画面顶上写完整；步骤写在应用说明里
+
+    def warmup(self, iterations: int = 1) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def is_registered(app_id: str, model_id: str) -> bool:
+    from appmgr.workflow_model_contract import bindings
+
+    return any(item["model_id"] == model_id for item in bindings(app_id))
 
 
 def registered_model(app_id: str, model_id: str) -> DeviceModel:

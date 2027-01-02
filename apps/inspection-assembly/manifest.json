@@ -1,15 +1,15 @@
 {
   "id": "inspection-assembly",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "manifest_version": 2,
   "release": {
-    "sequence": 6,
+    "sequence": 7,
     "channel": "stable"
   },
-  "name": "Assembly Inspection",
-  "name_zh": "装配检测",
-  "description": "The bundled model only knows bare circuit boards without components. For your own product, change the model first. Industrial printed circuit board defect detection and OK/NG quality inspection application. Executes YOLOX-tiny (640x640) on the RV1126B NPU to detect six PCB defect classes: open circuit, short circuit, mousebite, spur, excessive copper, and pin-hole. Emits frame-level pass/fail verdicts and bounding boxes via three synchronized interfaces: MQTT result topics, a Modbus TCP register block for industrial PLCs, and a local HTTP monitoring service with health metrics. Modbus coil 0 is NG and coil 1 is OK. The settings text in 0.1.4 and earlier had them swapped: if you wired a PLC from that text, check the wiring. To change the model, use the SenseCraft desktop app. This app has no workflow, so \"Edit workflow\" on its card does not work.",
-  "description_zh": "随包模型只认没装元件的裸电路板，用在自己的产品上要先换模型。工业印刷电路板（PCB）缺陷检测与 OK/NG 质量判定应用。在 RV1126B NPU 上运行 YOLOX-tiny 模型（640×640），检测开路、短路、缺口、毛刺、残铜及针孔等 6 类缺陷。判定引擎生成单帧综合裁决，并通过三种标准接口同步输出：MQTT 结果主题、面向工业 PLC 的 Modbus TCP 寄存器映射，以及提供健康指标的本地 HTTP 监控服务。Modbus 线圈 0 是 NG、线圈 1 是 OK；0.1.4 及更早版本的设置说明把两者写反了，如果按旧说明接过 PLC，请检查接线。更换模型请用 SenseCraft 桌面应用；本应用没有工作流，卡片上的「编辑工作流」不能用。",
+  "name": "Industrial Inspection",
+  "name_zh": "工业质检",
+  "description": "Finds defects, reports OK or NG. Choose a model first: Configure > Runtime > Uploaded model. Until then there is no result and both coils are 0. Results go out over MQTT and Modbus TCP. In Uploaded model, enter pcb-demo for the built-in demo (bare circuit boards without components), or the ID of a model you added. To add one, select Workflow models > Upload model > Advanced import on this card, or push it from the SenseCraft desktop app. The demo and evaluation models are for trying out; for production use a model trained on your own pictures. A part must be in the picture: without one, the result can still be OK. Turn off the time and text on the picture, or a covered lens can be judged OK too. Modbus coil 0 is NG and coil 1 is OK. The settings text in 0.1.4 and earlier had them swapped: if you wired a PLC from that text, check the wiring. This app has no workflow, so \"Edit workflows\" on its card does not work.",
+  "description_zh": "检测缺陷，输出 OK 或 NG。要先选模型：「配置」→「运行时」→「已上传的模型」。选定之前没有结果，两个线圈都为 0。结果通过 MQTT 和 Modbus TCP 输出。在「已上传的模型」里填 pcb-demo 使用内置演示模型（只认没装元件的裸电路板），或填你添加的模型 ID。添加模型：在本卡片上点「工作流模型」→「上传模型」→「高级导入」，或从 SenseCraft 桌面应用推送。演示和评估模型只供试用，正式使用请换成用自己的图片训练的模型。画面里必须有工件，没有工件也可能判为合格。请关掉画面上的时间和文字，否则盖住镜头也可能判为合格。Modbus 线圈 0 是 NG、线圈 1 是 OK；0.1.4 及更早版本的设置说明把两者写反了，如果按旧说明接过 PLC，请检查接线。本应用没有工作流，卡片上的「编辑工作流」不能用。",
   "author": "Seeed edge-inspection-assembly",
   "image": "/appcenter/apps/inspection-assembly.png",
   "icon": {
@@ -270,8 +270,8 @@
             "min": 0.05,
             "max": 0.99,
             "step": 0.05,
-            "help": "A box below this score is not counted as a defect. This is the number the published precision and recall are quoted at; the repository evaluation freezes it at 0.35.",
-            "help_zh": "低于这个分数的框不计为缺陷。对外报的精确率/召回率就是在这个阈值下算的，仓库的评测把它冻结在 0.35。"
+            "help": "A box below this score is not counted as a defect. 0.35 is the value the demo model was evaluated at. The right value depends on the model and your parts: try it with good and defective ones. Lower finds more defects, but also fails more good parts.",
+            "help_zh": "低于这个分数的框不计为缺陷。0.35 是评测演示模型时用的值。合适的值取决于模型和工件，请用合格品和不合格品试。调低能找到更多缺陷，但也会误判更多合格品。"
           },
           {
             "key": "min_defects",
@@ -416,8 +416,8 @@
             "title": "Uploaded model",
             "title_zh": "已上传的模型",
             "default": "",
-            "help": "ID of a model registered for this app in the App Center. Empty uses the bundled model. Pushing a model from the SenseCraft desktop app fills this in. To go back to the previous model, enter its ID again or clear the field. If the app fails to start with this model, clear the field, save, and select Retry on the app card.",
-            "help_zh": "在应用中心为本应用登记的模型 ID。留空使用随包模型。从 SenseCraft 桌面应用推送模型时会自动填写。要换回之前的模型，填回它的 ID，或清空此项。应用用这个模型启动失败时，清空此项并保存，再点应用卡片上的「重试」。"
+            "help": "Which model judges. Empty: none, so there is no result. pcb-demo: the built-in demo for bare circuit boards. Otherwise the ID of a model added under Workflow models on the app card; pushing one from the SenseCraft desktop app fills this in. If the app fails to start with a model, clear the field or enter another ID, save, and select Retry on the app card.",
+            "help_zh": "用哪个模型判定。留空：不选模型，没有结果。pcb-demo：内置的演示模型，只认裸电路板。其他：在应用卡片的「工作流模型」里添加的模型 ID，从 SenseCraft 桌面应用推送时会自动填写。应用用某个模型启动失败时，清空此项或改填另一个 ID 并保存，再点应用卡片上的「重试」。"
           },
           {
             "key": "model_path",
@@ -425,8 +425,8 @@
             "apply": "restart",
             "title": "Model file",
             "title_zh": "模型文件",
-            "help": "By default the app uses its bundled .rknn under the installed app's models/ directory. Set this only when you explicitly want a different existing model file.",
-            "help_zh": "默认使用应用安装目录 models/ 下随包提供的 .rknn。只有明确要使用设备上的其他已有模型文件时才填写此项。"
+            "help": "No longer used. The model is chosen only under Uploaded model. When the app is updated from 0.1.7 or earlier, a path entered here is taken over into that setting once.",
+            "help_zh": "不再使用，模型只在「已上传的模型」里选择。从 0.1.7 或更早版本升级时，这里填过的路径会转到那一项，只转一次。"
           },
           {
             "key": "stream_url",
@@ -446,7 +446,7 @@
             "title_zh": "检查画面延迟",
             "default": true,
             "help": "Stop judging when pictures arrive too late. Turn this off only if the app keeps reconnecting on a good network and a keyframe interval of 1-2 s does not help: the video clock of the camera may run slow. Late pictures are then no longer noticed, and after connecting the first result can take about three times as long.",
-            "help_zh": "画面晚到太多时停止判定。只有网络正常时仍反复重连，而且把关键帧间隔改成 1–2 秒也没有用，才关闭此项：摄像头的视频时钟可能偏慢。关闭后不再能发现画面晚到，连上后的第一个结果也可能要多等约两倍时间。"
+            "help_zh": "画面晚到太多时停止判定。只有网络正常时仍反复重连，而且把关键帧间隔改成 1–2 秒也没有用，才关闭此项：摄像头的视频时钟可能偏慢。关闭后不再能发现画面晚到，连上后等第一个结果的时间也可能变为约三倍。"
           },
           {
             "key": "assembly_file",

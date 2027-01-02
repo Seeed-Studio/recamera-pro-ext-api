@@ -1,4 +1,5 @@
 """The picture in the "View results" window of the App Center."""
+import glob
 import re
 import sys
 import time
@@ -145,6 +146,54 @@ def test_runtime_hands_over_each_verdict_without_encoding():
     assert app.result_preview._problem() == source.error
     assert app.result_preview._latest[3].verdict == "OK"
     assert app.preview._jpeg is None and app.result_preview._jpeg == b""
+
+
+def fonts():
+    return [f for f in (result_preview.FONT, *glob.glob(
+        "/usr/share/fonts/**/NotoSansCJK-Regular.ttc", recursive=True)) if Path(f).is_file()]
+
+
+@pytest.mark.parametrize("chinese", [True, False])
+def test_model_classes_and_warnings_are_always_below_the_picture(monkeypatch, chinese):
+    if chinese:
+        pytest.importorskip("PIL")
+        if not fonts():
+            pytest.skip("no Chinese font here")
+        monkeypatch.setattr(result_preview, "FONT", fonts()[0])
+    else:
+        monkeypatch.setattr(result_preview, "FONT", "/missing.ttf")
+    made = []
+    real = result_preview.footer
+    monkeypatch.setattr(result_preview, "footer", lambda *a: made.append(a) or real(*a))
+    shown = result_preview.ResultPreview(STALE_S, model="steel/1", classes=("crazing", "划痕"))
+    empty = cv2.imdecode(np.frombuffer(get(shown)[2], np.uint8), cv2.IMREAD_COLOR)
+    offer(shown, OK)
+    picture = cv2.imdecode(np.frombuffer(get(shown)[2], np.uint8), cv2.IMREAD_COLOR)
+    assert made == [("steel/1", ("crazing", "划痕"), 640)]      # drawn once
+    for image in (empty, picture):
+        assert image.shape[0] > 480 + 80 and image[480:].max() > 200
+    assert np.abs(empty[484:].astype(int) - picture[484:]).mean() < 3
+
+
+def test_without_a_chinese_font_the_english_text_is_complete(monkeypatch):
+    monkeypatch.setattr(result_preview, "FONT", "/missing.ttf")
+    written = []
+    monkeypatch.setattr(cv2, "putText", lambda image, text, *_: written.append(text))
+    result_preview.footer("应用自带 bundled (x)", ("open", "short"), 640)
+    text = " ".join(written)
+    assert text.isascii() and "Model: bundled (x) Finds: open, short A part must be" in text
+    assert text.startswith("Model:")
+
+
+def test_a_long_class_list_is_wrapped_and_complete():
+    class Font:
+        def getlength(self, text):
+            return 8 * len(text)
+
+    text = "能识别 Finds: " + ", ".join(f"class_{i}" for i in range(80))
+    rows = result_preview.wrap(text, Font(), 624)
+    assert all(len(row) * 8 <= 624 for row in rows)
+    assert " ".join(rows).replace(" ", "") == text.replace(" ", "")
 
 
 def test_unusable_picture_is_shown_without_a_result(preview):
