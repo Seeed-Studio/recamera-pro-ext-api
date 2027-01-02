@@ -146,9 +146,15 @@ By default **Frame source** is the camera's own stream, and no setting is needed
 
 - The app is now called Industrial Inspection and is meant for every kind of part.
 - **A new installation judges only after you have chosen a model.** Before, it used the circuit board model without asking.
-- **After an upgrade your model stays the same.** If you had not chosen one, the app goes on with the circuit board demo and
-  enters `pcb-demo` in **Uploaded model**. If you uninstall the app and install it again, choose the model again.
-- Clearing **Uploaded model** now means no model and no result.
+- **After an update your model stays the same.** If you had not chosen one, the app goes on with the circuit board demo. About
+  20 seconds after the first start it enters `pcb-demo` in **Uploaded model**.
+- Clearing **Uploaded model** now always means no model and no result. **Model file** is no longer used: a path you had
+  entered there is taken over into **Uploaded model** once, during the update.
+- Uninstalling keeps the settings. If you install 0.1.8 again, it goes on with the model you had chosen. If you uninstall an
+  earlier version and then install 0.1.8 instead of updating, and had not chosen a model, choose one.
+- **Before you go back to 0.1.7, clear Uploaded model** if it holds `pcb-demo` or a path, and save. Then uninstall the app and
+  install 0.1.7. Otherwise 0.1.7 does not start, because it does not know these entries. With the field empty, 0.1.7 uses the
+  circuit board model.
 - The name of the model and its classes are always shown in the results and on the app card.
 
 ### 0.1.7
@@ -316,8 +322,10 @@ Until you upgrade:
 
 - 应用改名为“工业质检”，适用于各种工件。
 - **全新安装后，选定模型才开始判定。**以前不选也会使用电路板模型。
-- **升级后模型保持不变。**以前没有选过模型的，继续使用电路板演示模型，并在**已上传的模型**里填上 `pcb-demo`。卸载后重新安装的，要重新选模型。
-- 清空**已上传的模型**，现在表示不选模型、没有结果。
+- **升级后模型保持不变。**以前没有选过模型的，继续使用电路板演示模型。第一次启动约 20 秒后，**已上传的模型**里会填上 `pcb-demo`。
+- 清空**已上传的模型**，现在一律表示不选模型、没有结果。**模型文件**不再使用：以前在那里填过的路径，升级时会转到**已上传的模型**，只转一次。
+- 卸载会保留设置。再次安装 0.1.8，会继续使用选过的模型。如果没有升级，而是先卸载旧版再安装 0.1.8，并且以前没有选过模型，就要选一个。
+- **退回 0.1.7 之前，如果「已上传的模型」里是 `pcb-demo` 或一个路径，要先清空并保存**，再卸载应用，安装 0.1.7。否则 0.1.7 不认识这些内容，启动不了。清空后，0.1.7 使用电路板模型。
 - 结果画面和应用卡片上一直显示模型名称和它能识别的类别。
 
 #### 0.1.7

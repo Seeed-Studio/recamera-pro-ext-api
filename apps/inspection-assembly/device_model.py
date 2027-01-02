@@ -43,6 +43,12 @@ class NoModel:
         pass
 
 
+def is_registered(app_id: str, model_id: str) -> bool:
+    from appmgr.workflow_model_contract import bindings
+
+    return any(item["model_id"] == model_id for item in bindings(app_id))
+
+
 def registered_model(app_id: str, model_id: str) -> DeviceModel:
     """按 ID 取一个登记过的模型。文件会重新算一次哈希。"""
     from appmgr.workflow_model_contract import bindings

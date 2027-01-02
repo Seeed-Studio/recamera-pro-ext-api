@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import threading
 import time
 import types
 import urllib.request
@@ -107,21 +108,13 @@ def make_app(app_module, **config):
     return app
 
 
-def test_model_file_of_an_old_version_is_still_used(app_module, tmp_path):
-    path = tmp_path / "own.rknn"
-    path.write_bytes(b"RKNN")
-    config = make_app(app_module, model_path=str(path)).build_config()
-    assert config["model"]["path"] == str(path)
-    assert config["classes"] == list(app_module.CLASSES)
-    assert config["model"]["input_size"] == [640, 640]
-
-
-def test_demo_model_is_used_only_when_it_is_chosen(app_module):
+def test_demo_model_is_used_only_when_it_is_chosen(app_module, upgraded):
     app = make_app(app_module, model_id=app_module.DEMO_ID)
     model = app.select_model()
     assert (model.path, model.classes) == (app_module.DEFAULT_MODEL_PATH, app_module.CLASSES)
     assert model.model_id == app_module.DEMO_ID and not model.decoded
-    for empty in ({}, {"model_id": ""}, {"model_id": "  "}, {"model_path": " "}):
+    # The setting of earlier versions never decides.
+    for empty in ({}, {"model_id": ""}, {"model_id": "  "}, {"model_path": "/own.rknn"}):
         assert make_app(app_module, **empty).select_model() is app_module.NO_MODEL
     default = json.loads((APP_DIR / "manifest.json").read_text())["config_schema"]["groups"]
     assert [i["default"] for g in default for i in g["items"] if i["key"] == "model_id"] == [""]
@@ -158,17 +151,24 @@ def upgraded(app_module, tmp_path, monkeypatch):
         def saved(self):
             return config.load_user_config(app_module.APP_ID)
 
-        def start(self):
-            """What the App Center does: defaults, then the saved settings."""
-            app = make_app(app_module, **self.saved())
+        def start(self, settled=True, judged=1):
+            """What the App Center does: defaults, then the saved settings. `settled`: the app
+            then runs for a while."""
+            app = self.app = make_app(app_module, **self.saved())
             app.prepare_runtime()
-            return app._model.model_id or app._model.path
+            stopped = threading.Event()
+            if settled and app._kept_choice:
+                monkeypatch.setattr(app_module, "SAVE_CHOICE_AFTER_S", 0.01)
+                threading.Timer(0.2, stopped.set).start()
+                app._save_choice_later(types.SimpleNamespace(inferences=judged), stopped)
+            return app._model.model_id
 
     return Camera()
 
 
 @pytest.mark.parametrize("previous", ["0.1.1-a1", "0.1.4-0123456789abcdef", "0.1.6-x", "0.1.7-y"])
-@pytest.mark.parametrize("saved", [{}, {"min_score": 0.5, "stream_id": "line1"}, {"model_path": ""}])
+@pytest.mark.parametrize("saved", [{}, {"min_score": 0.5, "stream_id": "line1"}, {"model_path": ""},
+                                   {"model_id": ""}])
 def test_upgrade_goes_on_with_the_model_used_before(upgraded, app_module, previous, saved):
     upgraded.save(**saved)
     upgraded.install(previous)
@@ -177,12 +177,39 @@ def test_upgrade_goes_on_with_the_model_used_before(upgraded, app_module, previo
     assert upgraded.start() == app_module.DEMO_ID
 
 
-def test_upgrade_keeps_what_was_chosen(upgraded, app_module, tmp_path):
+def test_old_default_path_means_the_bundled_model(upgraded, app_module):
+    upgraded.save(model_path=app_module.LEGACY_MODEL_PATH)
+    upgraded.install("0.1.4-a")
+    assert upgraded.start() == app_module.DEMO_ID
+
+
+def test_upgrade_keeps_a_pushed_model(upgraded, app_module, camera):
+    camera()
+    FakeRknn.channels = 7
+    upgraded.save(model_id="line/v2")
+    upgraded.install("0.1.7-a")
+    assert upgraded.start() == "line/v2" == upgraded.start()
+    assert upgraded.saved() == {"model_id": "line/v2"}
+    upgraded.save(model_id="")              # cleared later: nothing comes back
+    assert upgraded.start() == "" == upgraded.start()
+
+
+@pytest.mark.parametrize("other", ["pcb-demo", None])
+def test_own_file_is_kept_until_another_choice_and_never_comes_back(upgraded, tmp_path, other):
     own = tmp_path / "own.rknn"
     own.write_bytes(b"RKNN")
     upgraded.save(model_path=str(own))
     upgraded.install("0.1.4-a")
-    assert upgraded.start() == str(own) and "model_id" not in upgraded.saved()
+    assert upgraded.start() == str(own) == upgraded.saved()["model_id"]
+    assert upgraded.app.build_config()["model"]["path"] == str(own)
+    assert upgraded.app.app_center_models() == {"validation": {}}
+    assert upgraded.app.model_label() == "own.rknn"
+    if other:
+        upgraded.save(model_id=other)
+        assert upgraded.start() == other
+    upgraded.save(model_id="")
+    FakeRknn.inputs = []
+    assert upgraded.start() == "" == upgraded.start() and FakeRknn.inputs == []
 
 
 @pytest.mark.parametrize("cleared", ["", None])
@@ -193,6 +220,90 @@ def test_clearing_the_model_after_an_upgrade_is_final(upgraded, app_module, clea
     assert upgraded.start() == "" == upgraded.start()
     upgraded.install("0.1.8-b")                     # the next update does not bring it back
     assert upgraded.start() == ""
+
+
+@pytest.mark.parametrize("saved", [{}, {"stream_id": "line1"}, {"model_path": "own.rknn"}])
+@pytest.mark.parametrize("fault", ["model", "later"])
+def test_failed_upgrade_leaves_settings_that_0_1_7_understands(upgraded, app_module, tmp_path,
+                                                               saved, fault):
+    """The App Center goes back to 0.1.7 and keeps every setting saved in between. 0.1.7 uses the
+    bundled model while `model_id` is empty, and does not start with an ID it does not know."""
+    from appmgr import config
+    if "model_path" in saved:
+        own = tmp_path / saved["model_path"]
+        own.write_bytes(b"RKNN")
+        saved = {"model_path": str(own)}
+    upgraded.save(**saved)
+    before = config.snapshot_upgrade_config(app_module.APP_ID)
+    upgraded.install("0.1.7-a")
+    if fault == "model":
+        FakeRknn.bad_value = float("nan")
+        with pytest.raises(SystemExit):
+            upgraded.start()
+        FakeRknn.bad_value = None
+    else:                                           # ready, but then the port is in use, for example
+        upgraded.start(settled=False)
+    assert upgraded.saved() == saved
+    config.restore_upgrade_config(before)
+    assert upgraded.saved() == saved and not upgraded.saved().get("model_id")
+    upgraded.save(model_path="")
+    upgraded.install("0.1.7-a")                     # the second attempt keeps the model again
+    assert upgraded.start() == app_module.DEMO_ID
+
+
+def test_going_back_to_0_1_7_and_updating_again_keeps_its_model(upgraded, app_module):
+    upgraded.install("0.1.4-a")
+    assert upgraded.start() == app_module.DEMO_ID
+    upgraded.save(model_id="")                      # as the README says; 0.1.7 then uses its own
+    upgraded.install("0.1.7-a")
+    assert upgraded.start() == app_module.DEMO_ID
+
+
+def test_choice_is_saved_only_after_real_pictures_were_judged(upgraded, app_module):
+    upgraded.install("0.1.4-a")
+    assert upgraded.start(judged=0) == app_module.DEMO_ID and "model_id" not in upgraded.saved()
+
+
+def test_choice_waits_longer_than_the_app_center_can_go_back(app_module):
+    health = json.loads((APP_DIR / "manifest.json").read_text())["health"]
+    assert app_module.SAVE_CHOICE_AFTER_S >= 2 * health["stabilization_sec"] + 5
+
+
+@pytest.mark.parametrize("broken", ["_mark", "write"])
+def test_half_written_choice_never_restores_a_cleared_model(upgraded, app_module, monkeypatch,
+                                                            broken):
+    from appmgr import config
+
+    def fail(*_):
+        raise OSError("disk full")
+
+    upgraded.install("0.1.4-a")
+    with monkeypatch.context() as patch:
+        patch.setattr(*((app_module, "_mark") if broken == "_mark"
+                        else (config, "write_user_config")), fail)
+        assert upgraded.start() == app_module.DEMO_ID
+    if broken == "_mark":
+        assert "model_id" not in upgraded.saved()           # nothing yet, tried again
+        assert upgraded.start() == app_module.DEMO_ID == upgraded.saved()["model_id"]
+        upgraded.save(model_id="")
+    assert upgraded.start() == "" == upgraded.start()
+
+
+def test_a_model_chosen_meanwhile_is_not_overwritten(upgraded, app_module):
+    upgraded.install("0.1.4-a")
+    upgraded.start(settled=False)
+    upgraded.save(model_id="line/v2")
+    app_module.save_choice(app_module.DEMO_ID)
+    assert upgraded.saved()["model_id"] == "line/v2"
+
+
+def test_an_added_model_cannot_take_the_name_of_the_demo(upgraded, app_module, camera):
+    camera(model_id=app_module.DEMO_ID)
+    FakeRknn.inputs = []
+    upgraded.save(model_id=app_module.DEMO_ID)
+    with pytest.raises(SystemExit, match="is the name of the built-in demo") as stop:
+        upgraded.start()
+    assert "内置演示模型的名称" in str(stop.value) and FakeRknn.inputs == []
 
 
 @pytest.mark.parametrize("previous", [None, "0.1.8-a", "0.1.10-a", "0.2.0-a", "garbage"])

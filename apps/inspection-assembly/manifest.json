@@ -425,8 +425,8 @@
             "apply": "restart",
             "title": "Model file",
             "title_zh": "模型文件",
-            "help": "Only for settings of earlier versions: path of an .rknn file on the camera with the six circuit board classes. Used when Uploaded model is empty. Leave it empty otherwise.",
-            "help_zh": "只为兼容旧版本的设置：相机上一个 .rknn 文件的路径，类别须为六类电路板缺陷。「已上传的模型」为空时才使用。其他情况请留空。"
+            "help": "No longer used. The model is chosen only under Uploaded model. When the app is updated from 0.1.7 or earlier, a path entered here is taken over into that setting once.",
+            "help_zh": "不再使用，模型只在「已上传的模型」里选择。从 0.1.7 或更早版本升级时，这里填过的路径会转到那一项，只转一次。"
           },
           {
             "key": "stream_url",
@@ -446,7 +446,7 @@
             "title_zh": "检查画面延迟",
             "default": true,
             "help": "Stop judging when pictures arrive too late. Turn this off only if the app keeps reconnecting on a good network and a keyframe interval of 1-2 s does not help: the video clock of the camera may run slow. Late pictures are then no longer noticed, and after connecting the first result can take about three times as long.",
-            "help_zh": "画面晚到太多时停止判定。只有网络正常时仍反复重连，而且把关键帧间隔改成 1–2 秒也没有用，才关闭此项：摄像头的视频时钟可能偏慢。关闭后不再能发现画面晚到，连上后的第一个结果也可能要多等约两倍时间。"
+            "help_zh": "画面晚到太多时停止判定。只有网络正常时仍反复重连，而且把关键帧间隔改成 1–2 秒也没有用，才关闭此项：摄像头的视频时钟可能偏慢。关闭后不再能发现画面晚到，连上后等第一个结果的时间也可能变为约三倍。"
           },
           {
             "key": "assembly_file",
