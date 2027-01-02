@@ -1,0 +1,9 @@
+/dist/
+/webrtc-intercom
+/webrtc-intercom-*
+/app_wrapper/run
+/app_wrapper/bin/
+*.bin
+*.out
+__pycache__/
+*.pyc

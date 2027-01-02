@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>reCamera Pro · WebRTC Intercom Debug</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --panel: #17202a;
+      --border: #273545;
+      --text: #e6edf3;
+      --muted: #8b9bb0;
+      --accent: #3fb950;
+      --warn: #d29922;
+      --danger: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 16px;
+    }
+    .wrap { max-width: 980px; margin: 0 auto; display: grid; gap: 14px; }
+    .banner {
+      padding: 10px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--warn);
+      background: rgba(210, 153, 34, 0.12);
+      color: #f2cc60;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .banner.hidden { display: none; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 10px;
+      align-items: end;
+    }
+    label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+    input {
+      background: #0d1117;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 13px;
+    }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    button {
+      border: 1px solid var(--border);
+      background: #212c3a;
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 6px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button.primary { background: #238636; border-color: #2ea043; }
+    button.danger { background: #8b2020; border-color: var(--danger); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #000;
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    video, canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+    canvas { pointer-events: none; }
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 10px;
+    }
+    pre {
+      margin: 8px 0 0;
+      padding: 10px;
+      background: #0d1117;
+      border-radius: 6px;
+      font-size: 12px;
+      max-height: 180px;
+      overflow: auto;
+      color: #a5d6ff;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h2 style="margin:0;font-size:18px;">reCamera Pro · WebRTC Intercom + AI DataChannel Debug</h2>
+
+    <div id="secureWarn" class="banner hidden">
+      <strong>Browser Secure Context Restriction:</strong>
+      This page is loaded over plain <code>http://</code> on a non-loopback host, so
+      <code>navigator.mediaDevices.getUserMedia()</code> is blocked by browser security policy.
+      Video reception, camera microphone listening, and AI DataChannel overlays still work;
+      to test browser-to-camera talkback, serve this page over <strong>HTTPS</strong> (e.g., via nginx reverse proxy)
+      or tunnel to <code>http://127.0.0.1</code>.
+    </div>
+
+    <div class="card">
+      <div class="controls">
+        <label>
+          Bearer Token (required on non-loopback)
+          <input id="token" type="password" placeholder="Optional on 127.0.0.1" autocomplete="off" />
+        </label>
+        <label>
+          STUN URL (optional)
+          <input id="stun" type="text" placeholder="stun:stun.l.google.com:19302" />
+        </label>
+        <label>
+          TURN URL (optional)
+          <input id="turn" type="text" placeholder="turn:turn.example.com:3478?transport=udp" />
+        </label>
+        <label>
+          TURN Username / Credential
+          <input id="turnAuth" type="password" placeholder="user:pass" autocomplete="off" />
+        </label>
+      </div>
+      <div class="actions">
+        <button id="btnConnect" class="primary">Connect (Watch + Listen)</button>
+        <button id="btnTalk" disabled>Enable Mic Talkback</button>
+        <button id="btnHangup" class="danger" disabled>Hangup</button>
+      </div>
+      <div class="meta">
+        <span>Peer: <strong id="peerState">idle</strong></span>
+        <span>ICE: <strong id="iceState">new</strong></span>
+        <span>DataChannel: <strong id="dcState">closed</strong></span>
+        <span>AI msgs: <strong id="aiCount">0</strong></span>
+      </div>
+    </div>
+
+    <div class="card" style="padding:10px;">
+      <div class="stage">
+        <video id="remoteVideo" autoplay playsinline></video>
+        <canvas id="overlay"></canvas>
+      </div>
+      <pre id="logBox">Ready. Click Connect to negotiate H.264 + G.711 PCMU + ai-results DataChannel.</pre>
+    </div>
+  </div>
+
+  <script>
+    const els = {
+      secureWarn: document.getElementById("secureWarn"),
+      token: document.getElementById("token"),
+      stun: document.getElementById("stun"),
+      turn: document.getElementById("turn"),
+      turnAuth: document.getElementById("turnAuth"),
+      btnConnect: document.getElementById("btnConnect"),
+      btnTalk: document.getElementById("btnTalk"),
+      btnHangup: document.getElementById("btnHangup"),
+      peerState: document.getElementById("peerState"),
+      iceState: document.getElementById("iceState"),
+      dcState: document.getElementById("dcState"),
+      aiCount: document.getElementById("aiCount"),
+      video: document.getElementById("remoteVideo"),
+      canvas: document.getElementById("overlay"),
+      logBox: document.getElementById("logBox"),
+    };
+
+    const canCaptureMic = !!(window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+    if (!canCaptureMic) {
+      els.secureWarn.classList.remove("hidden");
+    }
+
+    let sessionSeq = 0;
+    let activeSession = null;
+    const overlaySources = new Map();
+
+    function log(msg) {
+      const ts = new Date().toISOString().slice(11, 23);
+      els.logBox.textContent = `[${ts}] ${msg}\n` + els.logBox.textContent.slice(0, 4000);
+    }
+
+    function buildIceServers() {
+      const servers = [];
+      const stun = els.stun.value.trim();
+      if (stun) servers.push({ urls: stun.split(",").map(s => s.trim()).filter(Boolean) });
+      const turn = els.turn.value.trim();
+      if (turn) {
+        const entry = { urls: turn };
+        const auth = els.turnAuth.value;
+        const sep = auth.indexOf(":");
+        if (sep > 0) {
+          entry.username = auth.slice(0, sep);
+          entry.credential = auth.slice(sep + 1);
+        }
+        servers.push(entry);
+      }
+      return servers;
+    }
+
+    function sourceKey(source) {
+      if (!source || typeof source !== "object") return "default";
+      const id = source.id || source.app_id || "default";
+      const inst = source.instance || "";
+      const gen = source.generation !== undefined ? String(source.generation) : "";
+      return `${id}:${inst}:${gen}`;
+    }
+
+    function clearOverlay() {
+      overlaySources.clear();
+      const ctx = els.canvas.getContext("2d");
+      ctx.clearRect(0, 0, els.canvas.width, els.canvas.height);
+    }
+
+    function videoContentRect() {
+      const cw = els.video.clientWidth || 640;
+      const ch = els.video.clientHeight || 360;
+      const vw = els.video.videoWidth || cw;
+      const vh = els.video.videoHeight || ch;
+      const scale = Math.min(cw / vw, ch / vh);
+      const dw = vw * scale;
+      const dh = vh * scale;
+      return { cw, ch, ox: (cw - dw) / 2, oy: (ch - dh) / 2, dw, dh };
+    }
+
+    function extractBox(r) {
+      if (Array.isArray(r.box) && r.box.length === 4) {
+        return r.box;
+      }
+      if (r.box && typeof r.box === "object" &&
+          typeof r.box.left === "number" && typeof r.box.top === "number" &&
+          typeof r.box.right === "number" && typeof r.box.bottom === "number") {
+        return [r.box.left, r.box.top, r.box.right, r.box.bottom];
+      }
+      return null;
+    }
+
+    function renderOverlay() {
+      const rect = videoContentRect();
+      if (els.canvas.width !== rect.cw || els.canvas.height !== rect.ch) {
+        els.canvas.width = rect.cw;
+        els.canvas.height = rect.ch;
+      }
+      const ctx = els.canvas.getContext("2d");
+      ctx.clearRect(0, 0, rect.cw, rect.ch);
+      ctx.lineWidth = 2;
+      ctx.font = "13px monospace";
+
+      for (const msg of overlaySources.values()) {
+        const results = Array.isArray(msg.results) ? msg.results : [];
+        const sw = (msg.stream && msg.stream.width) || 0;
+        const sh = (msg.stream && msg.stream.height) || 0;
+        const streamSpace = (msg.stream && msg.stream.coordinate_space) || "";
+
+        for (const r of results) {
+          const coords = extractBox(r);
+          if (!coords) continue;
+          const space = (r.spaces && r.spaces.box) || r.space || streamSpace;
+          let [x1, y1, x2, y2] = coords;
+          if (space === "normalized_xyxy") {
+            x1 = rect.ox + x1 * rect.dw;
+            x2 = rect.ox + x2 * rect.dw;
+            y1 = rect.oy + y1 * rect.dh;
+            y2 = rect.oy + y2 * rect.dh;
+          } else if (space === "pixel_xyxy" && sw > 0 && sh > 0) {
+            x1 = rect.ox + (x1 / sw) * rect.dw;
+            x2 = rect.ox + (x2 / sw) * rect.dw;
+            y1 = rect.oy + (y1 / sh) * rect.dh;
+            y2 = rect.oy + (y2 / sh) * rect.dh;
+          } else {
+            continue; // Unknown coordinate contract: fail closed without guessing.
+          }
+          ctx.strokeStyle = "#3fb950";
+          ctx.strokeRect(x1, y1, Math.max(1, x2 - x1), Math.max(1, y2 - y1));
+          const label = `${r.cls_name || r.label || "obj"} ${typeof r.score === "number" ? r.score.toFixed(2) : ""}`;
+          ctx.fillStyle = "rgba(15, 20, 25, 0.78)";
+          ctx.fillRect(x1, Math.max(0, y1 - 18), ctx.measureText(label).width + 8, 18);
+          ctx.fillStyle = "#3fb950";
+          ctx.fillText(label, x1 + 4, Math.max(13, y1 - 4));
+        }
+      }
+    }
+
+    function sendHangupBeacon(peerID) {
+      if (!peerID) return;
+      const headers = { "Content-Type": "application/json" };
+      const tok = els.token.value.trim();
+      if (tok) headers["Authorization"] = "Bearer " + tok;
+      fetch("/api/webrtc/hangup", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ peer_id: peerID }),
+      }).catch(() => {});
+    }
+
+    function teardownSession(session) {
+      if (!session || session.closed) return;
+      session.closed = true;
+      if (session.discTimer) {
+        clearTimeout(session.discTimer);
+        session.discTimer = null;
+      }
+      if (session.abortCtrl) {
+        session.abortCtrl.abort();
+      }
+      if (session.micStream) {
+        session.micStream.getTracks().forEach(t => t.stop());
+        session.micStream = null;
+        session.micTrack = null;
+      }
+      if (session.pc) {
+        session.pc.close();
+        session.pc = null;
+      }
+      const allocatedID = session.peerID;
+      session.peerID = "";
+      if (allocatedID) {
+        sendHangupBeacon(allocatedID);
+      }
+      if (activeSession === session) {
+        activeSession = null;
+        els.video.srcObject = null;
+        clearOverlay();
+        els.peerState.textContent = "idle";
+        els.iceState.textContent = "new";
+        els.dcState.textContent = "closed";
+        els.btnConnect.disabled = false;
+        els.btnHangup.disabled = true;
+        els.btnTalk.disabled = true;
+        els.btnTalk.textContent = "Enable Mic Talkback";
+      }
+    }
+
+    function isCurrent(session) {
+      return !session.closed && activeSession === session;
+    }
+
+    async function connect(withMic) {
+      if (activeSession) {
+        teardownSession(activeSession);
+      }
+
+      const session = {
+        seq: ++sessionSeq,
+        pc: null,
+        peerID: "",
+        micStream: null,
+        micTrack: null,
+        withMic: !!withMic,
+        aiCount: 0,
+        abortCtrl: new AbortController(),
+        closed: false,
+      };
+      activeSession = session;
+
+      els.btnConnect.disabled = true;
+      els.btnTalk.disabled = true;
+      els.btnHangup.disabled = false;
+      els.aiCount.textContent = "0";
+      els.peerState.textContent = "connecting";
+      clearOverlay();
+
+      try {
+        const pc = new RTCPeerConnection({ iceServers: buildIceServers() });
+        session.pc = pc;
+        const handleTerminalState = (reason) => {
+          if (!isCurrent(session)) return;
+          const id = session.peerID;
+          teardownSession(session);
+          log(`Connection ${reason}${id ? " (" + id + ")" : ""}; released mic and peer`);
+        };
+        pc.onconnectionstatechange = () => {
+          if (!isCurrent(session)) return;
+          const state = pc.connectionState;
+          els.peerState.textContent = state;
+          if (state === "connected") {
+            if (session.discTimer) {
+              clearTimeout(session.discTimer);
+              session.discTimer = null;
+            }
+          } else if (state === "disconnected") {
+            if (!session.discTimer) {
+              session.discTimer = setTimeout(() => {
+                session.discTimer = null;
+                if (isCurrent(session) && pc.connectionState !== "connected") {
+                  handleTerminalState("disconnected timeout");
+                }
+              }, 5000);
+            }
+          } else if (state === "failed" || state === "closed") {
+            handleTerminalState(state);
+          }
+        };
+        pc.oniceconnectionstatechange = () => {
+          if (!isCurrent(session)) return;
+          els.iceState.textContent = pc.iceConnectionState;
+          if (pc.iceConnectionState === "failed") {
+            handleTerminalState("ICE failed");
+          }
+        };
+
+        const remoteStream = new MediaStream();
+        els.video.srcObject = remoteStream;
+        pc.ontrack = (ev) => {
+          if (!isCurrent(session)) return;
+          remoteStream.addTrack(ev.track);
+          els.video.play().catch(() => {});
+        };
+
+        pc.addTransceiver("video", { direction: "recvonly" });
+
+        if (withMic && canCaptureMic) {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            video: false,
+          });
+          if (!isCurrent(session)) {
+            stream.getTracks().forEach(t => t.stop());
+            return;
+          }
+          session.micStream = stream;
+          session.micTrack = stream.getAudioTracks()[0] || null;
+          if (session.micTrack) {
+            pc.addTrack(session.micTrack, stream);
+          }
+        } else {
+          pc.addTransceiver("audio", { direction: "recvonly" });
+        }
+
+        const dc = pc.createDataChannel("ai-results");
+        dc.onopen = () => {
+          if (!isCurrent(session)) return;
+          els.dcState.textContent = "open";
+          log("DataChannel ai-results open");
+        };
+        dc.onclose = () => {
+          if (isCurrent(session)) {
+            els.dcState.textContent = "closed";
+            clearOverlay();
+          }
+        };
+        dc.onmessage = (ev) => {
+          if (!isCurrent(session)) return;
+          session.aiCount += 1;
+          els.aiCount.textContent = String(session.aiCount);
+          try {
+            const parsed = JSON.parse(ev.data);
+            if (parsed.type === "source_invalidated") {
+              overlaySources.delete(sourceKey(parsed.source));
+              renderOverlay();
+            } else if (parsed.type === "frame") {
+              overlaySources.set(sourceKey(parsed.source), parsed);
+              renderOverlay();
+            } else if (parsed.type === "event") {
+              log("AI event: " + ev.data);
+            }
+          } catch (_) {}
+        };
+
+        const offer = await pc.createOffer();
+        if (!isCurrent(session)) return;
+        await pc.setLocalDescription(offer);
+        await waitIceGathering(pc, 4000, session.abortCtrl.signal);
+        if (!isCurrent(session)) return;
+
+        const headers = { "Content-Type": "application/json" };
+        const tok = els.token.value.trim();
+        if (tok) headers["Authorization"] = "Bearer " + tok;
+
+        const resp = await fetch("/api/webrtc/offer", {
+          method: "POST",
+          headers,
+          signal: session.abortCtrl.signal,
+          body: JSON.stringify({ type: pc.localDescription.type, sdp: pc.localDescription.sdp }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!isCurrent(session)) {
+          if (resp.ok && data.peer_id) sendHangupBeacon(data.peer_id);
+          return;
+        }
+        if (!resp.ok) {
+          throw new Error(data.error || `HTTP ${resp.status}`);
+        }
+        session.peerID = data.peer_id;
+        await pc.setRemoteDescription({ type: data.type, sdp: data.sdp });
+        if (!isCurrent(session)) return;
+
+        els.btnConnect.disabled = false;
+        els.btnHangup.disabled = false;
+        els.btnTalk.disabled = !canCaptureMic;
+        els.btnTalk.textContent = session.micTrack ? "Disable Mic Talkback" : "Enable Mic Talkback";
+        log(`Connected as ${session.peerID} (talkback=${session.micTrack ? "on" : "off"})`);
+      } catch (err) {
+        teardownSession(session);
+        if (!err || err.name !== "AbortError") {
+          log("Connect failed: " + (err ? err.message : "unknown error"));
+        }
+      }
+    }
+
+    function waitIceGathering(peer, timeoutMs, signal) {
+      if (peer.iceGatheringState === "complete") return Promise.resolve();
+      return new Promise((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          peer.onicegatheringstatechange = null;
+          if (signal) signal.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, timeoutMs);
+        peer.onicegatheringstatechange = () => {
+          if (peer.iceGatheringState === "complete") done();
+        };
+        if (signal) signal.addEventListener("abort", done, { once: true });
+      });
+    }
+
+    els.btnConnect.addEventListener("click", () => { connect(false); });
+    els.btnTalk.addEventListener("click", () => {
+      const nextMic = !(activeSession && activeSession.micTrack);
+      connect(nextMic);
+    });
+    els.btnHangup.addEventListener("click", () => {
+      if (activeSession) {
+        const id = activeSession.peerID;
+        teardownSession(activeSession);
+        log(id ? `Hung up ${id}` : "Canceled connection attempt");
+      }
+    });
+  </script>
+</body>
+</html>
