@@ -33,7 +33,8 @@ class RknnDetector:
                  nms_threshold: float = 0.45,
                  onnx_sha256: str = "",
                  core_mask: int | None = None,
-                 strides: tuple[int, ...] = DEFAULT_STRIDES) -> None:
+                 strides: tuple[int, ...] = DEFAULT_STRIDES,
+                 decoded: bool = False) -> None:
         from rknnlite.api import RKNNLite
 
         self.model_path = Path(model_path)
@@ -44,6 +45,8 @@ class RknnDetector:
         self.score_threshold = float(score_threshold)
         self.nms_threshold = float(nms_threshold)
         self.strides = tuple(strides)
+        #: 模型输入 RGB，并自己把框解码成像素坐标（应用中心登记的模型）。
+        self.decoded = bool(decoded)
         self.artifact_sha256 = sha256_of(self.model_path)
         self.onnx_sha256 = onnx_sha256
         self.last_inference_ms = 0.0
@@ -66,6 +69,8 @@ class RknnDetector:
 
     def preprocess(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, float]:
         padded, ratio = letterbox(frame_bgr, self.input_size)
+        if self.decoded:
+            padded = padded[..., ::-1]
         # RKNNLite 的 set_inputs 要求 4 维 NHWC，补上 batch 维。
         return np.ascontiguousarray(padded[None]), ratio
 
@@ -80,9 +85,14 @@ class RknnDetector:
         if not outputs:
             raise DetectorError("rknn inference returned no outputs")
         raw = np.asarray(outputs[0], dtype=np.float32)
+        channels = 5 + len(self.classes)
+        if raw.ndim != 3 or raw.shape[0] != 1 or raw.shape[2] != channels:
+            raise DetectorError(
+                f"model output {raw.shape} does not fit {len(self.classes)} classes")
         return postprocess(raw, self.input_size, ratio, self.classes,
                            self.score_threshold, self.nms_threshold,
-                           orig_size=(width, height), strides=self.strides)
+                           orig_size=(width, height), strides=self.strides,
+                           decoded=self.decoded)
 
     def close(self) -> None:
         if self._closed:

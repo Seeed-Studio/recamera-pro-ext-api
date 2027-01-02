@@ -11,6 +11,7 @@ COLORS = ((60, 180, 75), (245, 130, 48), (0, 130, 200),
           (240, 50, 230), (255, 225, 25), (70, 240, 240))
 OK_COLOR = (80, 200, 80)
 NG_COLOR = (60, 60, 220)
+PENDING_COLOR = (0, 160, 230)
 MISSING_COLOR = (40, 160, 255)      # 缺件 ROI 用橙色，与 NG 边框区分
 
 
@@ -48,9 +49,10 @@ def draw(frame_bgr: np.ndarray, detections: list[Detection],
             cv2.putText(canvas, f"MISSING {item.item.name}", (x1 + 2, y2 - 6),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, MISSING_COLOR, 1,
                         cv2.LINE_AA)
-        color = NG_COLOR if verdict.is_ng else OK_COLOR
+        color = {"NG": NG_COLOR, "OK": OK_COLOR}.get(verdict.verdict, PENDING_COLOR)
         cv2.rectangle(canvas, (0, 0), (width - 1, height - 1), color, 4)
-        banner = f"{verdict.verdict}  {header}".strip()
+        result = "NO RESULT" if verdict.verdict == "PENDING" else verdict.verdict
+        banner = f"{result}  {header}".strip()
         cv2.rectangle(canvas, (0, 0), (width, 28), color, -1)
         cv2.putText(canvas, banner, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
                     (255, 255, 255), 2, cv2.LINE_AA)

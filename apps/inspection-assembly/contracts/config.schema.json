@@ -48,6 +48,11 @@
             "type": "number",
             "exclusiveMinimum": 0
           },
+          "delay_check": {
+            "type": "boolean",
+            "default": true,
+            "description": "rtsp only: stop judging frames that arrive late. Turn off only for cameras whose video clock runs at the wrong speed"
+          },
           "loop": {
             "type": "boolean",
             "default": false,

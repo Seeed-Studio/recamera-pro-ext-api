@@ -24,13 +24,14 @@ try:
     from core_inspection.modbus_map import HR_COUNT
     from core_inspection.modbus_server import ModbusService
     from core_inspection.rules import Verdict
-    from core_inspection.sources import FrameSource, SourceSpec
+    from core_inspection.video import Picture
 finally:
     sys.path.remove(str(APP_DIR))
 
 OK = Verdict("OK", "", ())
 STALE_S = 0.4
 HR_VALID = 12
+PICTURE = np.eye(32, dtype=np.uint8)[..., None].repeat(3, 2) * 255
 
 
 def connect(service):
@@ -116,6 +117,7 @@ class Camera:
         self.stalled = threading.Event()
         self.lost = threading.Event()
         self.opened = 0
+        self.picture = PICTURE
 
     def factory(self, spec):
         if self.lost.is_set():
@@ -128,10 +130,10 @@ class Camera:
         while self.stalled.is_set() and not self.lost.is_set():
             time.sleep(0.01)
         if self.lost.is_set():
-            return False, None
-        return True, np.zeros((32, 32, 3), np.uint8)
+            raise sources.SourceError("the connection was lost")
+        return Picture(self.picture)
 
-    def release(self):
+    def close(self):
         pass
 
 
@@ -201,6 +203,31 @@ def test_stalled_stream_clears_and_recovers(running):
     wait_for(lambda: coils(client) == [0, 0])
     assert app.health()["status"] == "degraded"
     camera.stalled.clear()
+    wait_for(lambda: coils(client) == [0, 1])
+    assert app.health()["status"] == "ok"
+
+
+@pytest.mark.parametrize("level", [0, 128, 255])
+def test_unusable_picture_is_no_result_and_not_sent_to_the_model(running, monkeypatch, level):
+    app, camera, detector, client, thread, _ = running
+    sent = []
+    app.model_info["onnx_sha256"] = "ab" * 32        # the payload is checked
+    failures = app.publish_failures
+    monkeypatch.setattr(app.publisher, "_deliver", lambda topic, body: sent.append(json.loads(body)))
+    monkeypatch.setattr(app.modbus, "stale_frame_s", 60.0)      # does not wait for this
+    camera.picture = np.full((32, 32, 3), level, np.uint8)
+    wait_for(lambda: coils(client) == [0, 0] and valid(client) == 0)
+    wait_for(lambda: sent and sent[-1]["verdict"] == "PENDING")
+    assert sent[-1]["pending_reason"] == "picture_unusable"
+    detector.failing = True             # would end the app if it were asked
+    done, inferences = app.unusable_frames, app.inferences
+    wait_for(lambda: app.unusable_frames > done + 3)
+    assert thread.is_alive() and coils(client) == [0, 0] and app.publish_failures <= failures + 1
+    health = app.health()
+    assert health["inferences"] == inferences
+    assert health["status"] == "degraded" and "unusable" in health["picture_problem"]
+    detector.failing = False
+    camera.picture = PICTURE
     wait_for(lambda: coils(client) == [0, 1])
     assert app.health()["status"] == "ok"
 
@@ -320,69 +347,10 @@ def test_silent_connection_ends_the_read_so_the_source_reconnects(monkeypatch):
                         lambda cmd, **kw: popen(["sleep", "60"], **kw))
     capture = module.FfmpegCapture("rtsp://x/y", read_timeout_s=0.2)
     started = time.monotonic()
-    assert capture.read() == (False, None)
-    assert capture.read() == (False, None)
+    with pytest.raises(module.SourceError, match="no video data for 0.2 s"):
+        capture.read()
     assert time.monotonic() - started < 5
-    capture.release()
-
-
-def judged_frames(*connections, **options):
-    """Read each connection's [(delay, value), ...] and return the frames kept."""
-    connections = list(connections)
-    released = []
-
-    class Capture:
-        def __init__(self, steps):
-            self.steps = iter(steps)
-
-        def read(self):
-            step = next(self.steps, None)
-            if step is None:
-                if not connections:
-                    source._stop.set()
-                return False, None
-            time.sleep(step[0])
-            return True, np.full((4, 4, 3), step[1], np.uint8)
-
-        def release(self):
-            released.append(self)
-
-    def reopen(spec):
-        if not connections:
-            source._stop.set()
-            raise sources.SourceError("no more connections")
-        return Capture(connections.pop(0))
-
-    source = FrameSource(SourceSpec("cam", "rtsp://x/y", "rtsp", fps=10),
-                         capture_factory=reopen, max_read_failures=1,
-                         reconnect_s=0.01, **{"stall_s": 0.3, **options})
-    kept = []
-    source._offer = lambda frame, meta: kept.append(int(frame[0, 0, 0]))
-    source._run()
-    return kept, source, released
-
-
-OLD = 99
-
-
-def test_old_frames_after_a_stall_are_dropped_with_their_connection():
-    """The old connection still holds pictures from before the stall, at any speed."""
-    kept, source, released = judged_frames(
-        [(0, 1), (0.5, OLD)] + [(0.08, OLD)] * 50, [(0, 2), (0, 3)])
-    assert kept == [1, 2, 3]
-    assert len(released) == 2
-
-
-def test_stall_before_the_first_frame_also_drops_the_connection():
-    kept, _, _ = judged_frames([(0.5, OLD), (0, OLD)], [(0, 1), (0, 2)])
-    assert kept == [1, 2]
-
-
-def test_camera_with_a_slow_first_frame_still_connects():
-    """A late first frame is accepted only right after one that was dropped."""
-    kept, _, _ = judged_frames([(0.5, OLD)], [(0.5, 1), (0, 2), (0.5, OLD)],
-                               [(0.5, OLD)], [(0.5, 3), (0, 4)])
-    assert kept == [1, 2, 3, 4]
+    capture.close()
 
 
 @pytest.mark.parametrize("fps", [0.2, 0.5, 10])

@@ -58,13 +58,14 @@ class Rules:
 
 @dataclass(frozen=True)
 class Verdict:
-    verdict: str          # "OK" / "NG"
+    verdict: str          # "OK" / "NG" / "PENDING"（没有结果，不给合格）
     reason: str
     defects: tuple[Detection, ...]
     reasons: tuple[str, ...] = ()                     # 命中的 reason code
     missing: tuple[MissingItem, ...] = ()
     extra: tuple[Detection, ...] = ()
     dimension_failures: tuple[MeasurementResult, ...] = ()
+    pending_reason: str = ""                          # PENDING 的原因
 
     @property
     def is_ng(self) -> bool:

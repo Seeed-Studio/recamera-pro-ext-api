@@ -63,7 +63,9 @@ class PreviewState:
 
 
 def _handler_factory(state: PreviewState, health: Callable[[], dict[str, Any]],
-                     preview_fps: float, index_html: str):
+                     preview_fps: float, index_html: str,
+                     json_routes: dict[str, Callable[[], dict[str, Any]]],
+                     raw_routes: dict[str, Callable[[str, str | None], tuple]]):
     min_interval = 1.0 / preview_fps if preview_fps > 0 else 0.0
 
     class Handler(BaseHTTPRequestHandler):
@@ -98,6 +100,18 @@ def _handler_factory(state: PreviewState, health: Callable[[], dict[str, Any]],
                                  "text/html; charset=utf-8")
             elif path in ("/healthz", "/health", "/api/health"):
                 self._send_json(health())
+            elif path in json_routes:
+                self._send_json(json_routes[path]())
+            elif path in raw_routes:
+                status, headers, body = raw_routes[path](
+                    self.path.partition("?")[2], self.headers.get("If-None-Match"))
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
             elif path in ("/events", "/api/events"):
                 self._send_json({"events": state.recent_events()})
             elif path in ("/snapshot.jpg", "/preview.jpg"):
@@ -150,6 +164,10 @@ class WebPanel:
         self.preview_fps = float(config.get("preview_fps", 5))
         self.state = state
         self._health = health
+        #: 平台外壳追加的只读 JSON 端点：路径 -> 取值函数。start() 前设置。
+        self.json_routes: dict[str, Callable[[], dict[str, Any]]] = {}
+        #: 同上，自己决定状态码、响应头和内容：(查询串, If-None-Match) -> 三元组。
+        self.raw_routes: dict[str, Callable[[str, str | None], tuple]] = {}
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -164,7 +182,8 @@ class WebPanel:
         if not self.enabled:
             return
         handler = _handler_factory(self.state, self._health, self.preview_fps,
-                                   self._index_html())
+                                   self._index_html(), self.json_routes,
+                                   self.raw_routes)
         self._server = ThreadingHTTPServer((self.bind, self.port), handler)
         self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever,
