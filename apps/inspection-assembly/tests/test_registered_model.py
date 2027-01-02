@@ -197,7 +197,7 @@ def test_clearing_the_model_after_an_upgrade_is_final(upgraded, app_module, clea
 
 @pytest.mark.parametrize("previous", [None, "0.1.8-a", "0.1.10-a", "0.2.0-a", "garbage"])
 def test_new_installation_has_no_model_even_with_saved_settings(upgraded, previous):
-    upgraded.save(stream_id="line1", mqtt_host="10.0.0.2")      # the desktop app saves these first
+    upgraded.save(stream_id="line1", min_score=0.5)      # the desktop app saves these first
     upgraded.install(previous)
     assert upgraded.start() == "" and "model_id" not in upgraded.saved()
     assert FakeRknn.inputs == []
